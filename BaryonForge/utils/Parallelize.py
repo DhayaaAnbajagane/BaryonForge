@@ -271,7 +271,8 @@ class SplitJoinParallel(object):
         #while the rest are just sitting idle.
         HaloCat     = HaloCat[np.random.default_rng(self.seed).choice(Ntotal, size = Ntotal, replace = False)] 
         
-        empty_shell = type(Shell)(map = np.zeros_like(Shell.map), cosmo = cosmo, redshift = Shell.redshift)
+        empty_shell = type(Shell)(map = np.zeros_like(Shell.map), cosmo = cosmo, redshift = Shell.redshift,
+                                  z_min = getattr(Shell, 'z_min', None), z_max = getattr(Shell, 'z_max', None))
         
         Runner_list = []
         for i in range(Nsplits):
