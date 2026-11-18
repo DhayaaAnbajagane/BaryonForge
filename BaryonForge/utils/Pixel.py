@@ -27,6 +27,14 @@ class ConvolvedProfile(BaseBFGProfiles):
         to return the window function in real space and harmonic space, respectively. It must also have an `isHarmonic` attribute,
         to specify where the pixel scale is defined in angular space or physical space.
 
+    fft_precision : dict, optional
+        Minimum FFTLog range and sampling of the convolutions (`padding_lo_fftlog`, `padding_hi_fftlog`, `n_per_decade`).
+        The convolutions use the wider range and the finer sampling of these values and those of the input `Profile`.
+        The default is the choice used for the P(k) calculations in the examples, `padding_lo_fftlog = 1e-8`,
+        `padding_hi_fftlog = 1e8`, `n_per_decade = 100`. A narrower range (eg. CCL's default) aliases compact, cuspy
+        components (eg. central galaxies) and profiles that are flat out to their cutoff (eg. the mean density in
+        two-halo terms) into a spurious constant at large radii. Pass `{}` to use the `Profile`'s precision unchanged.
+
     Attributes
     ----------
     Profile : object
@@ -66,11 +74,10 @@ class ConvolvedProfile(BaseBFGProfiles):
     """
 
     
-    def __init__(self, Profile, Pixel):
+    def __init__(self, Profile, Pixel, fft_precision = dict(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 100)):
 
         self.Profile    = Profile
         self.Pixel      = Pixel
-        self.fft_par    = Profile.precision_fftlog
         
         self.isHarmonic = Pixel.isHarmonic
 
@@ -79,7 +86,13 @@ class ConvolvedProfile(BaseBFGProfiles):
         cutoffs = {k : v for k, v in cutoffs.items() if v is not None}
         BaseBFGProfiles.__init__(self, mass_def = Profile.mass_def, **cutoffs)
 
-        self.update_precision_fftlog(**self.Profile.precision_fftlog.to_dict())
+        #Use the profile's FFTLog settings, but with at least the range and sampling of fft_precision. Only this
+        #wrapper's settings are changed (CCL's non-recursive update), so the wrapped profile is left untouched.
+        precision = self.Profile.precision_fftlog.to_dict()
+        for key, choose in [('padding_lo_fftlog', min), ('padding_hi_fftlog', max), ('n_per_decade', max)]:
+            if key in fft_precision: precision[key] = choose(precision[key], fft_precision[key])
+        ccl.halos.profiles.HaloProfile.update_precision_fftlog(self, **precision)
+        self.fft_par    = self.precision_fftlog
 
 
     def __str_prf__(self):
