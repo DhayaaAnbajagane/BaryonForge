@@ -62,6 +62,11 @@ class ConvolvedProfile(BaseBFGProfiles):
     - This class uses FFTLog for computing convolutions in Fourier space.
     - The `real` and `projected` methods perform clipping on the radius `r` to prevent artifacts like ringing at small scales.
     - The convolved profile is scaled by appropriate powers of \(2\pi\) to account for the transformations.
+    - Profiles with a uniform background (eg. the mean matter density in a two-halo term) are flat out to the
+      `cutoff`, which FFTLog cannot transform accurately. The background, `amplitude * B(r)`, is removed before the
+      convolution and added back after it (see `_background`), where `B` is the soft cutoff (real space) or its
+      projection over `proj_cutoff` (projected). `B` varies only on scales of order the cutoff, so it is unchanged
+      by the pixel window and adding it back unconvolved is exact up to (pixel size / cutoff)^2.
 
     """
 
@@ -116,6 +121,45 @@ class ConvolvedProfile(BaseBFGProfiles):
     def __setstate__(self, state): return self.__dict__.update(state)
 
     
+    def _background(self, r, prof, projected, n_los = 8001):
+        """
+        The uniform-background part of a profile sampled at radii `r` (comoving Mpc), as `amplitude * B(r)`.
+        `B` is the soft cutoff of `BaseBFGProfiles`, `1/(1 + exp(2 (r - cutoff)))`, and for projected profiles its
+        line-of-sight integral, `2 int_0^proj_cutoff B(sqrt(r^2 + l^2)) dl`. The amplitude is matched to the profile
+        at `0.3 * cutoff`, far outside any halo. Returns None (no subtraction) if the profile has no cutoff.
+        The result has the shape of `prof`.
+        """
+
+        cutoff = _get_parameter(self.Profile, 'cutoff')
+        if cutoff is None: return None
+
+        def soft_cutoff(x):
+            arg = x - cutoff
+            return 1/(1 + np.exp(2*np.where(arg > 30, np.inf, arg)))
+
+        if projected:
+            L     = _get_parameter(self.Profile, 'proj_cutoff')
+            L     = cutoff if L is None else L
+            l     = np.linspace(0, L, n_los)
+            shape = np.empty(r.size)
+            for i in range(0, r.size, 500): #Chunked to bound memory
+                shape[i:i + 500] = 2*np.trapz(soft_cutoff(np.sqrt(r[i:i + 500, None]**2 + l[None, :]**2)), l, axis = 1)
+        else:
+            shape = soft_cutoff(r)
+
+        i_ref = np.argmin(np.abs(np.log(r / (0.3 * cutoff))))
+        if shape[i_ref] <= 0: return None
+        amp = np.asarray(prof)[..., i_ref] / shape[i_ref]
+        return np.multiply.outer(amp, shape)
+
+
+    def _add_background(self, prof, bg, r_bg, r):
+        """Adds back the background `bg`, sampled at radii `r_bg`, interpolated (in log r) to the output radii `r`."""
+
+        if bg is None: return prof
+        return prof + interpolate.interp1d(np.log(r_bg), bg, axis = -1, bounds_error = False, fill_value = 0)(np.log(r))
+
+
     def _real(self, cosmo, r, M, a):
         """
         Computes the real-space profile convolved with the pixel window function.
@@ -154,6 +198,10 @@ class ConvolvedProfile(BaseBFGProfiles):
         #Generate the real-space profile, sampled at the points defined above.
         r_fft = np.geomspace(r_min, r_max, n)
         prof  = self.Profile.real(cosmo, r_fft, M, a)
+
+        #Remove the uniform background before the transform (it is added back, unconvolved, at the end)
+        bg    = self._background(r_fft, prof, projected = False)
+        if bg is not None: prof = prof - bg
         
         #Now convert it to fourier space, apply the window function, and transform back
         k_out, Pk   = fftlog(r_fft, prof, 3, 0, self.fft_par['plaw_fourier'])
@@ -166,6 +214,7 @@ class ConvolvedProfile(BaseBFGProfiles):
         r    = np.clip(r, self.Pixel.size / 5, None) #Set minimum radius according to pixel, to prevent ringing on small-scale outputs
         prof = interpolate.PchipInterpolator(np.log(r_out), prof, extrapolate = False, axis = -1)(np.log(r))
         prof = np.where(np.isnan(prof), 0, prof) * (2*np.pi)**3 #(2\pi)^3 is from the fourier transforms.
+        prof = self._add_background(prof, bg, r_fft, r)
         
         return prof
     
@@ -213,6 +262,11 @@ class ConvolvedProfile(BaseBFGProfiles):
         #Generate the real-space profile, sampled at the points defined above.
         r_fft = np.geomspace(r_min, r_max, n)
         prof  = self.Profile.projected(cosmo, r_fft, M, a)
+
+        #Remove the uniform background before the transform (it is added back, unconvolved, at the end)
+        r_bg  = r_fft.copy()
+        bg    = self._background(r_bg, prof, projected = True)
+        if bg is not None: prof = prof - bg
         
         #If we want harmonic space, then r_fft shouldn't be a distance, but an angle.
         if self.isHarmonic: r_fft = r_fft / D_A
@@ -233,6 +287,7 @@ class ConvolvedProfile(BaseBFGProfiles):
             
         prof = interpolate.PchipInterpolator(np.log(r_out), prof, extrapolate = False, axis = -1)(np.log(r))
         prof = np.where(np.isnan(prof), 0, prof) * (2*np.pi)**2
+        prof = self._add_background(prof, bg, r_bg, r)
         
         return prof
     

@@ -11,6 +11,7 @@ Test index:
     test_batched_table_readout_matches_per_halo_readout: checks the runners' batched readouts.
     test_wrappers_do_not_expose_the_batched_readout_of_their_input: checks the batched-readout guard.
     test_tables_built_in_worker_processes_are_identical: checks setup_interpolator(n_jobs = 2).
+    test_convolution_handles_a_uniform_background: checks ConvolvedProfile on profiles with a mean-density floor.
 """
 
 import numpy as np
@@ -310,3 +311,40 @@ def test_tables_built_in_worker_processes_are_identical():
 
     for serial, parallel in zip(*tables):
         np.testing.assert_array_equal(parallel, serial)
+
+
+class BackgroundGaussianProfile(BaseBFGProfiles):
+    """A uniform background (like the mean density in a two-halo term) plus a Gaussian of mass M and width `width`,
+    both with the soft cutoff. Projected with the default real-space projection, so over +-proj_cutoff."""
+
+    def __init__(self, width, **kwargs):
+        self.width = width
+        super().__init__(**kwargs)
+
+    def _real(self, cosmo, r, M, a):
+        r_use, m_use = np.atleast_1d(r), np.atleast_1d(M)
+        gauss  = m_use[:, None] / (2*np.pi*self.width**2)**1.5 * np.exp(-r_use[None, :]**2 / 2 / self.width**2)
+        result = (4e10 + gauss) * self._soft_cutoff(r_use[None, :])
+        if np.ndim(r) == 0: result = np.squeeze(result, axis=-1)
+        if np.ndim(M) == 0: result = np.squeeze(result, axis=0)
+        return result
+
+
+@pytest.mark.parametrize("method", ("real", "projected"))
+def test_convolution_handles_a_uniform_background(method):
+    cosmo  = ccl.Cosmology(**ccl_dict)
+    pixel  = bfg.utils.GridPixelApprox(0.5)
+    wide   = BackgroundGaussianProfile(1.0, cutoff = 1000, proj_cutoff = 80)
+    narrow = BackgroundGaussianProfile(0.7, cutoff = 1000, proj_cutoff = 80)
+    r, M   = np.geomspace(5, 300, 12), 1e14
+
+    #Far from the Gaussian, the pixel window changes nothing: the convolution must return the background itself
+    plain = getattr(wide, method)(cosmo, r, M, 0.8)
+    conv  = getattr(bfg.utils.ConvolvedProfile(wide, pixel), method)(cosmo, r, M, 0.8)
+    np.testing.assert_allclose(conv, plain, rtol = 1e-3)
+
+    #Two profiles with the same mass and background differ only near the center, also after the convolution.
+    #(Without the background subtraction their convolutions differed by a constant ~5% of the background.)
+    diff = (getattr(bfg.utils.ConvolvedProfile(wide, pixel),   method)(cosmo, r, M, 0.8) -
+            getattr(bfg.utils.ConvolvedProfile(narrow, pixel), method)(cosmo, r, M, 0.8))
+    assert np.max(np.abs(diff[r > 20])) < 1e-4 * np.min(plain)
