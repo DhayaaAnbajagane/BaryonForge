@@ -503,13 +503,20 @@ class BaryonifyShell(DefaultRunner):
         2026: the pixel containing a halo center is split into 16 tracers (its HEALPix children at 4 NSIDE), its 8
         neighbours into 4 tracers (children at 2 NSIDE), and all other pixels stay single tracers at their centers.
         Each pixel's mass is split among its tracers following the projected profile of its halo (the most massive
-        halo whose center is in, or next to, the pixel), every tracer is displaced by the displacement at its own
+        halo whose center is in, or next to, the pixel; see `tracer_levels` for other subdivisions), every tracer is
+        displaced by the displacement at its own
         position, and the tracers are deposited bilinearly. Unlike the paper, which deposits onto the map's pixels,
         each tracer is deposited bilinearly onto its own (finer) HEALPix grid and these fine pixels are summed into
         their parent pixels of the map. This approximates the overlap of each displaced sub-pixel cell with the map's
         pixels, so that the deposit keeps the sub-pixel information, and undisplaced tracers stay exactly in their
         pixel (a bilinear deposit onto the map's pixels from the off-center tracer positions would smooth the map
         even without any displacement). Default is False.
+    tracer_levels : tuple of int, optional
+        Subdivision level of each ring of pixels around a halo center, from the center outwards: ring 0 is the pixel
+        with the halo center, and ring k the pixels k HEALPix neighbour steps away. A pixel at level L is split into
+        4^L tracers (its children at 2^L NSIDE). The levels must be non-increasing. Default (2, 1) is the Kovac+26
+        scheme (16 tracers in the center pixel, 4 in its neighbours); eg. (3, 2) is deeper, (2, 1, 1) wider.
+        Where rings of different halos overlap, the pixel takes the highest level, and the most massive of its halos.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -523,7 +530,8 @@ class BaryonifyShell(DefaultRunner):
 
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
-                 *, shell_completeness = False, completeness_profile = None, subpixel_tracers = False, tracer_profile = None):
+                 *, shell_completeness = False, completeness_profile = None, subpixel_tracers = False, tracer_profile = None,
+                 tracer_levels = (2, 1)):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -532,6 +540,11 @@ class BaryonifyShell(DefaultRunner):
         self.completeness_profile = completeness_profile
         self.subpixel_tracers     = subpixel_tracers
         self.tracer_profile       = tracer_profile
+        self.tracer_levels        = tuple(int(L) for L in tracer_levels)
+
+        L = self.tracer_levels
+        if (len(L) == 0) or (L[0] < 1) or any(l < 0 for l in L) or any(a < b for a, b in zip(L[:-1], L[1:])):
+            raise ValueError(f"tracer_levels must be non-increasing, non-negative integers starting at >= 1, but got {tracer_levels}.")
 
         if shell_completeness:
             if completeness_profile is None:
@@ -653,16 +666,30 @@ class BaryonifyShell(DefaultRunner):
         owner  = np.full(npix, -1, dtype = np.int64)
         order  = np.argsort(H['M'], kind = 'stable') #Ascending mass, so the most massive halo is written last
         cpix   = hp.ang2pix(NSIDE, H['ra'][order], H['dec'][order], lonlat = True)
-        nbrs   = hp.get_all_neighbours(NSIDE, cpix) #(8, N_halo), -1 where a neighbour does not exist
-        for k in range(nbrs.shape[0]):
-            ok = nbrs[k] >= 0
-            level[nbrs[k][ok]], owner[nbrs[k][ok]] = 1, order[ok]
-        level[cpix], owner[cpix] = 2, order #Pixels with a halo center take precedence over neighbours
+
+        #Region k: the pixels within k neighbour steps of each halo's center pixel (one row per halo, padded with -1).
+        #Assigned from the outermost region inwards, so that inner rings (higher levels) and, within a ring, more
+        #massive halos (later rows) take precedence.
+        regions = [cpix[:, None]]
+        for k in range(1, len(self.tracer_levels)):
+            prev  = regions[-1]
+            nbrs  = hp.get_all_neighbours(NSIDE, np.where(prev >= 0, prev, 0).ravel()).T.reshape(prev.shape[0], -1)
+            nbrs  = np.where(np.repeat(prev >= 0, 8, axis = 1), nbrs, -1)
+            cand  = np.sort(np.concatenate([prev, nbrs], axis = 1), axis = 1)
+            cand[:, 1:][cand[:, 1:] == cand[:, :-1]] = -1 #Remove duplicates within each row
+            cand  = -np.sort(-cand, axis = 1) #Valid pixels first
+            regions.append(np.ascontiguousarray(cand[:, :int(np.max(np.sum(cand >= 0, axis = 1)))]))
+        for k in reversed(range(len(self.tracer_levels))):
+            flat = regions[k].ravel()
+            rows = np.repeat(order, regions[k].shape[1])
+            ok   = flat >= 0
+            level[flat[ok]], owner[flat[ok]] = self.tracer_levels[k], rows[ok]
+        del regions
         level[orig_map == 0] = 0 #Empty pixels have nothing to split
 
         start, count = np.full(npix, -1, dtype = np.int64), np.zeros(npix, dtype = np.int64)
         parent, vec, mass, n_done = [], [], [], 0
-        for L in [1, 2]:
+        for L in sorted(set(self.tracer_levels) - {0}):
             P = np.where(level == L)[0]
             if P.size == 0: continue
             n_child = 4**L
@@ -822,11 +849,11 @@ class BaryonifyShell(DefaultRunner):
         if (t_count is not None) and (t_parent.size > 0):
             t_moved = np.any(t_offsets != 0, axis = 1)
             _add_at(new_map, t_parent[~t_moved], t_mass[~t_moved])
-            t_level = np.where(t_count[t_parent] == 16, 2, 1)
+            t_level = np.rint(np.log2(t_count[t_parent]) / 2).astype(int) #count = 4^L
 
             def chunk_tracers(idx):
                 out = []
-                for L in [1, 2]:
+                for L in sorted(set(self.tracer_levels) - {0}):
                     sel = idx[t_level[idx] == L]
                     if sel.size == 0: continue
                     ang = np.stack(_vec2lonlat(t_vec[sel] + t_offsets[sel]), axis = 1)

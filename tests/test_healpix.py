@@ -17,6 +17,8 @@ Test index:
     test_subpixel_tracers_structure: checks tracer counts (16 / 4 / 1), mass split, and profile weighting.
     test_subpixel_tracers_null_and_conservation: checks zero displacement is exact, and mass is conserved.
     test_subpixel_tracers_match_high_resolution: checks tracers are closer than whole pixels to a 4x NSIDE reference.
+    test_subpixel_tracer_levels_structure: checks configurable rings/levels (eg. 64 / 16 / 4 tracers) and validation.
+    test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
 """
 
 import warnings
@@ -475,3 +477,58 @@ def test_subpixel_tracers_match_high_resolution():
     err_tracers = np.abs(tracers[near] - reference[near]).sum()
     err_plain   = np.abs(plain[near]   - reference[near]).sum()
     assert err_tracers < 0.5 * err_plain
+
+
+def test_subpixel_tracer_levels_structure():
+    NSIDE    = 256
+    original = np.random.default_rng(5).uniform(1, 2, hp.nside2npix(NSIDE))
+    center   = hp.ang2pix(NSIDE, 30.0, 10.0, lonlat=True)
+    ring1    = hp.get_all_neighbours(NSIDE, center)
+    region2  = np.unique(np.concatenate([[center], ring1, hp.get_all_neighbours(NSIDE, ring1).ravel()]))
+    ring2    = np.setdiff1d(region2, np.concatenate([[center], ring1]))
+
+    runner = _tracer_runner(NSIDE, original, ZeroDisplacement(), subpixel_tracers=True, tracer_levels=(3, 2, 1))
+    cosmo  = _cosmology()
+    D_a    = lambda z: ccl.angular_diameter_distance(cosmo, 1/(1 + np.asarray(z)))
+    H      = runner._halo_table(cosmo, D_a, [])
+    start, count, parent, vec, mass = runner._tracers(cosmo, H, NSIDE, original)
+    assert count[center] == 64 and np.all(count[ring1] == 16) and np.all(count[ring2] == 4)
+    assert np.sum(count > 0) == region2.size
+    np.testing.assert_allclose(np.bincount(parent, weights = mass, minlength = original.size)[count > 0], original[count > 0])
+    np.testing.assert_array_equal(hp.vec2pix(NSIDE, *vec.T), parent)
+
+    for bad in [(1, 2), (0,), (), (2, -1)]:
+        with pytest.raises(ValueError):
+            _tracer_runner(NSIDE, original, ZeroDisplacement(), subpixel_tracers=True, tracer_levels=bad)
+
+
+class BroadOutwardDisplacement:
+    """Radial displacement 0.2 r exp(-r / 3 Mpc), still varying within the pixels two rings from the halo center."""
+
+    def displacement(self, r, M, a):
+        r = np.atleast_1d(r)
+        return 0.2 * r * np.exp(-r / 3.0)
+
+
+def test_deeper_and_wider_tracers_converge():
+    def error(NSIDE, factor, levels, model):
+        original  = np.ones(hp.nside2npix(NSIDE))
+        fine      = _tracer_runner(factor*NSIDE, hp.ud_grade(original, factor*NSIDE, power=-2), model).process()
+        reference = hp.ud_grade(fine, NSIDE, power=-2)
+        center    = hp.ang2pix(NSIDE, 30.0, 10.0, lonlat=True)
+        ring1     = hp.get_all_neighbours(NSIDE, center)
+        near      = np.unique(np.concatenate([[center], ring1, hp.get_all_neighbours(NSIDE, ring1).ravel()]))
+        out = {}
+        for L in levels:
+            m = _tracer_runner(NSIDE, original, model, subpixel_tracers=True, tracer_levels=L).process() if L else \
+                _tracer_runner(NSIDE, original, model).process()
+            out[L] = np.abs(m[near] - reference[near]).sum()
+        print(NSIDE, factor, type(model).__name__, out)
+        return out
+
+    #Wider: with a displacement that varies within the second ring, subdividing it brings the map closer to the 4x reference
+    wide = error(512, 4, [None, (2, 1), (2, 1, 1)], BroadOutwardDisplacement())
+    assert wide[(2, 1, 1)] < wide[(2, 1)] < wide[None]
+    #Deeper: 8x / 4x subdivision is closer to the 8x reference than 4x / 2x
+    deep = error(256, 8, [None, (2, 1), (3, 2)], SmallOutwardDisplacement())
+    assert deep[(3, 2)] < deep[(2, 1)] < deep[None]
