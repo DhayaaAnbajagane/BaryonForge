@@ -1111,6 +1111,7 @@ class BaryonifyShell(DefaultRunner):
             for pix, offset, tid, t_off in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
                 add(pix_offsets, pix, offset)
                 if tid.size > 0: add(t_offsets, tid, t_off)
+        if getattr(self, 'keep_offsets', False): self.pixel_offsets = pix_offsets #Diagnostics: the total offset of every pixel
 
         #Model correction (second pass). For each (halo, pixel) pair: add the exactly transported model halo (its
         #pixel-averaged DMO -> DMB profile) and remove the whole-pixel transport of its pixel-averaged DMO profile by
@@ -1177,11 +1178,16 @@ class BaryonifyShell(DefaultRunner):
                     divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
                     c_idx  += [pix, tp.ravel(), cp.ravel(), pix]
                     c_val  += [Qu - Q0, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel(), -Q0 * divu]
+                    if keep_1h: c_idx += [pix + orig_map.size]; c_val += [P1] #Diagnostics: the model one-halo mass map
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
-            correction = _zeros(orig_map.size, n_threads)
+            keep_1h    = bool(getattr(self, 'keep_offsets', False) and self.correction_cross)
+            correction = _zeros(orig_map.size * (2 if keep_1h else 1), n_threads)
             for c_idx, c_val in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
                 if c_idx.size > 0: _add_at(correction, c_idx, c_val)
+            if keep_1h:
+                self.model_1h_map = np.array(correction[orig_map.size:])
+                correction = correction[:orig_map.size]
 
             if self.correction_tracers is not None:
                 #Correction-only halos (not displaced): one-halo cross term under the total offset
