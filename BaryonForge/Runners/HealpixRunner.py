@@ -806,10 +806,22 @@ class BaryonifyShell(DefaultRunner):
                     S = np.asarray(prof.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                     S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                     tabs[k, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
+        #The displacement the runner applies (zero beyond the cutout, epsilon_max R200c), in units of R200c. The exact
+        #transport of a profile is computed with it (`_transport_table`), so that it conserves mass like the map's
+        #transport, rather than taken as the DMB profile (which differs from it near and beyond the cutout).
+        self._c_disp = np.zeros([lnMg.size, zg.size, lnxg.size])
+        for j, zz in enumerate(zg):
+            a  = 1/(1 + zz)
+            Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
+            for i in range(lnMg.size):
+                d = np.asarray(self.model.displacement(np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float).reshape(-1) / Rg[i]
+                self._c_disp[i, j] = np.where(np.exp(lnxg) < self.epsilon_max, np.nan_to_num(d), 0.0)
+        self._c_raw0 = tabs[0].copy() #log Sigma_DMO on the grid (before the remap; used by the calibration)
+        tabs[1] = self._transport_table(lnxg, tabs[0])
+        tabs[0] = self._transport_table(lnxg, tabs[0], moved = False)
         if self.correction_cross:
             #One-halo DMO profile, and its exact transport by the halo's own displacement: f(x0(x)) Sigma_DMB(x)
             x     = np.exp(lnxg)
-            enc   = lambda lnS: np.pi * x[0]**2 * np.exp(lnS[0]) + integrate.cumulative_trapezoid(2*np.pi * x**2 * np.exp(lnS), lnxg, initial = 0)
             extra = np.zeros([2, lnMg.size, zg.size, lnxg.size])
             for j, zz in enumerate(zg):
                 a  = 1/(1 + zz)
@@ -818,10 +830,9 @@ class BaryonifyShell(DefaultRunner):
                     S  = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                     S  = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                     S  = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
-                    lf = np.log(S) - tabs[0, i, j]
-                    lnx0 = np.interp(np.log(enc(tabs[1, i, j])), np.log(enc(tabs[0, i, j])), lnxg)
                     extra[0, i, j] = np.log(S)
-                    extra[1, i, j] = tabs[1, i, j] + np.interp(lnx0, lnxg, lf)
+            extra[1] = self._transport_table(lnxg, extra[0])
+            extra[0] = self._transport_table(lnxg, extra[0], moved = False)
             tabs = np.concatenate([tabs, extra])
         return lnMg, zg, lnxg, tabs
 
@@ -890,15 +901,40 @@ class BaryonifyShell(DefaultRunner):
         x    = np.exp(lnxg)
         f    = np.clip(self._calibration_factor(fit, lnMg, lnxg), 1e-3, None)
         out  = tabs.copy() #Extra tables (correction_cross) are kept as they are
-        enc  = lambda S: np.pi * x[0]**2 * S[0] + integrate.cumulative_trapezoid(2*np.pi * x**2 * S, lnxg, initial = 0)
         for i in range(lnMg.size):
             for j in range(zg.size):
-                S0, S1 = np.exp(tabs[0, i, j]), np.exp(tabs[1, i, j])
-                lnx0   = np.interp(np.log(enc(S1)), np.log(enc(S0)), lnxg)
-                #Sigma_T(x) = Sigma_f(x0) x0 dx0 / (x dx), and S_DMO(x0) x0 dx0 = S_DMB(x) x dx, so Sigma_T(x) = f(x0) S_DMB(x)
-                out[0, i, j] = tabs[0, i, j] + np.log(f[i])
-                out[1, i, j] = tabs[1, i, j] + np.log(np.interp(lnx0, lnxg, f[i]))
+                out[0, i, j] = self._c_raw0[i, j] + np.log(f[i])
+        out[1] = self._transport_table(lnxg, out[0])
+        out[0] = self._transport_table(lnxg, out[0], moved = False)
         return lnMg, zg, lnxg, out
+
+
+    def _transport_table(self, lnxg, lnS, moved = True):
+        """
+        Conservative radial remap of the tabulated profiles `lnS` (log Sigma on [M, z, lnxg]) by the displacement
+        table `_c_disp` (in R200c; `moved = False` uses d = 0). The mass of each radial cell [x_k, x_k+1] moves to
+        [x_k + d_k, x_k+1 + d_k+1], spread uniformly in area, and the result is the mean surface density of each cell,
+        interpolated to the grid. Mass is conserved exactly (also across a discontinuity of d, eg. at the cutout),
+        and with the same remap (d = 0) for the untransported profile, the two agree exactly where d = 0.
+        """
+
+        x   = np.exp(lnxg)
+        out = np.empty_like(lnS)
+        xc  = np.sqrt(x[1:] * x[:-1])
+        A   = np.pi * (x[1:]**2 - x[:-1]**2)
+        for i in range(lnS.shape[0]):
+            for j in range(lnS.shape[1]):
+                S    = np.exp(lnS[i, j])
+                m    = 0.5 * (S[1:] + S[:-1]) * A                                  #Cell masses
+                d    = self._c_disp[i, j] if moved else np.zeros(x.size)
+                xn   = np.maximum(x + d, 0)
+                lo2  = np.minimum(xn[:-1], xn[1:])**2; hi2 = np.maximum(xn[:-1], xn[1:])**2
+                #Transported enclosed mass at the cell edges (inner disc, within x[0], stays)
+                w    = np.clip((x[:, None]**2 - lo2[None, :]) / np.maximum(hi2 - lo2, 1e-300)[None, :], 0, 1)
+                MT   = np.pi * x[0]**2 * S[0] + w @ m
+                ST   = np.maximum(np.diff(MT) / A, 1e-300)
+                out[i, j] = np.interp(lnxg, np.log(xc), np.log(ST))
+        return out
 
 
     @staticmethod
