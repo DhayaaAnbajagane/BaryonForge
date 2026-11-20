@@ -19,6 +19,7 @@ Test index:
     test_subpixel_tracers_match_high_resolution: checks tracers are closer than whole pixels to a 4x NSIDE reference.
     test_subpixel_tracer_levels_structure: checks configurable rings/levels (eg. 64 / 16 / 4 tracers) and validation.
     test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
+    test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
 """
 
 import warnings
@@ -532,3 +533,78 @@ def test_deeper_and_wider_tracers_converge():
     #Deeper: 8x / 4x subdivision is closer to the 8x reference than 4x / 2x
     deep = error(256, 8, [None, (2, 1), (3, 2)], SmallOutwardDisplacement())
     assert deep[(3, 2)] < deep[(2, 1)] < deep[None]
+
+
+class FloorGaussian(BaseBFGProfiles):
+    """Projected profile: a Gaussian of mass M and width `width` (comoving Mpc) on a uniform floor (Msun / Mpc^2)."""
+
+    def __init__(self, width, floor, **kwargs):
+        self.width, self.floor = width, floor
+        super().__init__(**kwargs)
+
+    def _real(self, cosmo, r, M, a):
+        r_use, m_use = np.atleast_1d(r), np.atleast_1d(M)
+        out = np.broadcast_to(m_use[:, None] / (2*np.pi)**1.5 / self.width**3 * np.exp(-r_use[None, :]**2/2/self.width**2), (m_use.size, r_use.size))
+        if np.ndim(r) == 0: out = np.squeeze(out, axis=-1)
+        if np.ndim(M) == 0: out = np.squeeze(out, axis=0)
+        return out
+
+    def projected(self, cosmo, r, M, a):
+        r_use, m_use = np.atleast_1d(r), np.atleast_1d(M)
+        out = m_use[:, None] / (2*np.pi*self.width**2) * np.exp(-r_use[None, :]**2/2/self.width**2) + self.floor
+        if np.ndim(r) == 0: out = np.squeeze(out, axis=-1)
+        if np.ndim(M) == 0: out = np.squeeze(out, axis=0)
+        return out
+
+
+def test_model_correction_recovers_exact_model_halo():
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE, M, z_h = 512, 1e15, 0.3
+    z_lo, z_hi    = 0.28, 0.32
+    chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
+    chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
+    #Floor chosen so the map's total mass is the shell's mean mass (the runner converts model masses with it)
+    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - M) / (4*np.pi*chi_h**2)
+    DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(2.5, floor)
+    for P in (DMO, DMB): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+
+    def pixel_mass(profile, level = 5):
+        pix   = hp.query_disc(NSIDE, hp.ang2vec(30.0, 10.0, lonlat=True), np.radians(3.0))
+        n     = 4**level
+        child = (hp.ring2nest(NSIDE, pix)[:, None] * n + np.arange(n)[None, :]).ravel()
+        cv    = np.stack(hp.pix2vec(NSIDE * 2**level, child, nest=True), axis=1)
+        R     = np.arccos(np.clip(cv @ hp.ang2vec(30.0, 10.0, lonlat=True), -1, 1)) * chi_h
+        out   = np.full(hp.nside2npix(NSIDE), floor) * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2
+        out[pix] = profile.projected(cosmo, R, M, 1/(1 + z_h)).reshape(pix.size, n).mean(axis=1) * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2
+        return out
+
+    original, exact = pixel_mass(DMO), pixel_mass(DMB)
+    Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+    Disp.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                            R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
+    catalog = bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z_h], params.copy())
+
+    def run(**kw):
+        shell = bfg.LightconeShell(map=original, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return bfg.BaryonifyShell(catalog, shell, epsilon_max=4, model=Disp, verbose=False, **kw).process()
+
+    near   = hp.query_disc(NSIDE, hp.ang2vec(30.0, 10.0, lonlat=True), np.radians(0.4))
+    err    = lambda m: np.abs(m[near] - exact[near]).sum()
+    plain  = err(run())
+    errs   = [err(run(model_correction=True, correction_epsilon=4, correction_level=L)) for L in (0, 1, 2)]
+    print('plain', plain, 'corrected (level 0, 1, 2)', errs)
+    assert errs[2] < 0.1 * plain
+    assert errs[2] <= errs[1] <= errs[0] * 1.0001
+
+    #Calibrated profile: f = 1 reproduces the model correction, and a fit on this map (the model halo) keeps it accurate
+    base = run(model_correction=True, correction_epsilon=4, correction_level=2)
+    one  = dict(lnM=np.log([M]), a=np.ones((1, 7)))
+    assert np.allclose(run(model_correction=True, correction_epsilon=4, correction_level=2, correction_calibration=one), base, rtol=1e-10, atol=0)
+    fitted = err(run(model_correction=True, correction_epsilon=4, correction_level=2, correction_calibration=True,
+                     calibration_knots=(0.05, 0.2, 0.8, 3.2)))
+    print('calibrated fit', fitted)
+    assert fitted < 0.2 * plain

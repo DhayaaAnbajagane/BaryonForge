@@ -5,7 +5,7 @@ import healpy as hp
 from numba import njit
 import warnings
 
-from scipy import interpolate
+from scipy import interpolate, integrate
 from tqdm import tqdm
 from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
@@ -517,6 +517,52 @@ class BaryonifyShell(DefaultRunner):
         4^L tracers (its children at 2^L NSIDE). The levels must be non-increasing. Default (2, 1) is the Kovac+26
         scheme (16 tracers in the center pixel, 4 in its neighbours); eg. (3, 2) is deeper, (2, 1, 1) wider.
         Where rings of different halos overlap, the pixel takes the highest level, and the most massive of its halos.
+    model_correction : bool, optional
+        If True, the discretization error of the whole-pixel transport is removed halo by halo, using the halo's own
+        model profile, for which the exact answer is known: transporting the projected DMO profile by the 2D
+        displacement gives the projected DMB profile. For every (halo, pixel) pair within `correction_epsilon` R of
+        the halo, the pixel-averaged model masses P_DMO, P_DMB are computed with 4^`correction_level` sub-pixel samples,
+        and the map receives `P_DMO + I (P_DMB - P_DMO)` minus the whole-pixel transport of `P_DMO` (moved by this halo's
+        displacement and deposited with the same bilinear weights), with I the shell completeness (1 if not used).
+        For every (halo, pixel) pair of the cutout, the pixel-averaged model masses are computed with sub-pixel samples
+        near the halo (see `correction_epsilon`, `correction_level`).
+        To linear order in the displacement this leaves only the discretization error of transporting the residual
+        (map minus the halo's expected profile), and the correction vanishes in the continuum limit. The model must
+        be a `Baryonification2D` (its `DMO` and `DMB` profiles are tabulated), and the shell edges are needed (to
+        convert model masses to map units with the shell's mean density). Not combined with `subpixel_tracers`.
+    correction_epsilon : float, optional
+        The correction is applied to every pixel of each halo's cutout (out to `epsilon_max`, where the displacement
+        vanishes, so that mass is conserved). Within `correction_epsilon` R200c (comoving) the pixel averages of the
+        model profiles use 4^`correction_level` sub-pixel samples; beyond, the pixel-center value. Default 4.
+    correction_level : int, optional
+        Pixel averages of the model profiles within `correction_epsilon` use the 4^level children of each pixel.
+        Default 2 (16 samples).
+    correction_cross : bool, optional
+        If True, the model correction also removes the discretization error of each halo's one-halo profile under the
+        displacement of the OTHER halos (eg. a group in the outskirts of a cluster, whose cusp is moved by the cluster's
+        displacement). The map is moved by the total offset of each pixel, while the per-halo correction above only
+        treats each halo's own displacement. With u = (total - own) offset at the pixel, and T_own(P_1h) the exact
+        transport of the halo's one-halo profile (`model.DMO.DarkMatter`) by its own displacement
+        (= f(x0(x)) Sigma_DMB(x), f = Sigma_1h / Sigma_DMO), the map receives [T_own(P_1h) translated by u - T_own(P_1h)]
+        minus [whole-pixel transport of P_1h by the total offset - that by the own offset]. Only the compact one-halo
+        part is treated this way: the model's two-halo / background part would be counted once per overlapping halo.
+        Default False.
+    correction_calibration : bool or dict, optional
+        If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
+        profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
+        (constant beyond them) and linear in log M between the `calibration_mass_edges` bins. In each mass bin, f is
+        a linear least-squares fit of the pixel values of the map within 1.25 max(knots) R200c of up to
+        `calibration_halos` halos, with the model averaged over 64 sub-pixel samples per pixel (so the fit
+        deconvolves the pixel). Its exact transport by the same 2D displacement is computed from the enclosed
+        masses: M_new(x) = M_f(x0(x)), where x0 maps to x under the displacement, M_DMB(x) = M_DMO(x0), ie.
+        Sigma_new(x) = f(x0(x)) Sigma_DMB(x) (the DMB profile for f = 1). The fit is stored in `correction_fit`; a fit (dict) can also be passed here, to
+        use it as is (eg. one fitted on the full map, for a subsample of its particles). Default False.
+    calibration_knots : sequence of float, optional
+        Knots of f, in units of R200c (comoving). Default (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2).
+    calibration_mass_edges : sequence of float, optional
+        log10 M200c [Msun] edges of the mass bins in which f is fitted. Default (13, 13.25, 13.5, 13.75, 14, 14.5, 16).
+    calibration_halos : int, optional
+        Maximum number of halos (randomly chosen, fixed seed) per mass bin used in the fit. Default 20000.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -531,7 +577,9 @@ class BaryonifyShell(DefaultRunner):
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, shell_completeness = False, completeness_profile = None, subpixel_tracers = False, tracer_profile = None,
-                 tracer_levels = (2, 1)):
+                 tracer_levels = (2, 1), model_correction = False, correction_epsilon = 4, correction_level = 2,
+                 correction_calibration = False, calibration_knots = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2),
+                 calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -541,6 +589,26 @@ class BaryonifyShell(DefaultRunner):
         self.subpixel_tracers     = subpixel_tracers
         self.tracer_profile       = tracer_profile
         self.tracer_levels        = tuple(int(L) for L in tracer_levels)
+        self.model_correction     = model_correction
+        self.correction_epsilon   = float(correction_epsilon)
+        self.correction_level     = int(correction_level)
+        self.correction_calibration = correction_calibration
+        self.calibration_knots      = np.asarray(calibration_knots, dtype = float)
+        self.calibration_mass_edges = np.asarray(calibration_mass_edges, dtype = float)
+        self.calibration_halos      = int(calibration_halos)
+        self.correction_cross       = correction_cross
+
+        if model_correction:
+            if subpixel_tracers:
+                raise ValueError("model_correction corrects the whole-pixel transport; it cannot be combined with subpixel_tracers.")
+            if getattr(LightconeShell, 'z_min', None) is None:
+                raise ValueError("model_correction needs the shell edges (to convert model masses to map units). Pass z_min and z_max to the LightconeShell.")
+            if not (hasattr(model, 'DMO') and hasattr(model, 'DMB')):
+                raise ValueError("model_correction needs a Baryonification2D model (with DMO and DMB profiles).")
+            if correction_cross and not hasattr(model.DMO, 'DarkMatter'):
+                raise ValueError("correction_cross needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly).")
+            if correction_cross and shell_completeness:
+                raise ValueError("correction_cross is not implemented with shell_completeness.")
 
         L = self.tracer_levels
         if (len(L) == 0) or (L[0] < 1) or any(l < 0 for l in L) or any(a < b for a, b in zip(L[:-1], L[1:])):
@@ -711,6 +779,140 @@ class BaryonifyShell(DefaultRunner):
             return start, count, np.zeros(0, dtype = np.int64), np.zeros((0, 3)), np.zeros(0)
         return start, count, np.concatenate(parent), np.concatenate(vec), np.concatenate(mass)
 
+    def _correction_tables(self, cosmo, H, n_x = 400, n_M = 32, n_z = 4):
+        """
+        log of the projected DMO and DMB model profiles (comoving surface density, Msun/Mpc^2) on a grid of
+        (log M, z, log x = log r/R200c), with r comoving. Returns the grids and the two tables.
+        """
+
+        lnM  = np.log(H['M']); z = 1/H['a'] - 1
+        lnMg = np.linspace(lnM.min(), lnM.max(), n_M) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
+        zg   = np.linspace(z.min(), z.max(), n_z) if z.max() > z.min() else z.min() + np.zeros(2)
+        lnxg = np.linspace(np.log(1e-3), np.log(1.05 * max(self.correction_epsilon, self.epsilon_max)), n_x)
+        tabs = np.zeros([2, lnMg.size, zg.size, lnxg.size])
+        for j, zz in enumerate(zg):
+            a  = 1/(1 + zz)
+            Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
+            for i in range(lnMg.size):
+                for k, prof in enumerate([self.model.DMO, self.model.DMB]):
+                    S = np.asarray(prof.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
+                    S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
+                    tabs[k, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
+        if self.correction_cross:
+            #One-halo DMO profile, and its exact transport by the halo's own displacement: f(x0(x)) Sigma_DMB(x)
+            x     = np.exp(lnxg)
+            enc   = lambda lnS: np.pi * x[0]**2 * np.exp(lnS[0]) + integrate.cumulative_trapezoid(2*np.pi * x**2 * np.exp(lnS), lnxg, initial = 0)
+            extra = np.zeros([2, lnMg.size, zg.size, lnxg.size])
+            for j, zz in enumerate(zg):
+                a  = 1/(1 + zz)
+                Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
+                for i in range(lnMg.size):
+                    S  = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
+                    S  = np.where(np.isfinite(S) & (S > 0), S, np.nan)
+                    S  = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
+                    lf = np.log(S) - tabs[0, i, j]
+                    lnx0 = np.interp(np.log(enc(tabs[1, i, j])), np.log(enc(tabs[0, i, j])), lnxg)
+                    extra[0, i, j] = np.log(S)
+                    extra[1, i, j] = tabs[1, i, j] + np.interp(lnx0, lnxg, lf)
+            tabs = np.concatenate([tabs, extra])
+        return lnMg, zg, lnxg, tabs
+
+
+    def _calibration_factor(self, fit, lnM, lnx):
+        """f(x, M) of a calibration fit: linear in log x between the knots and in log M between the bin nodes, clamped."""
+
+        lnk  = np.log(self.calibration_knots)
+        f_x  = np.stack([np.interp(lnx, lnk, a) for a in fit['a']])           #(n_bins, n_x)
+        out  = np.empty((np.size(lnM), np.size(lnx)))
+        for i, m in enumerate(np.atleast_1d(lnM)):
+            out[i] = [np.interp(m, fit['lnM'], f_x[:, k]) for k in range(f_x.shape[1])]
+        return out
+
+
+    def _calibrate_correction(self, H, NSIDE, orig_map, grids, q_unit, c_R, c_chi, c_area, level = 3, chunk = 500_000):
+        """
+        Least-squares fit of the map's mean profile around halos, Sigma = f Sigma_DMO, in mass bins (see
+        `correction_calibration`). Returns dict(lnM = bin nodes (mean log M of the fitted halos), a = f at the knots
+        per bin, n = number of halos per bin).
+        """
+
+        lnMg, zg, lnxg, tabs = grids
+        lnk   = np.log(self.calibration_knots)
+        x_fit = 1.25 * self.calibration_knots.max()
+        rng   = np.random.default_rng(0)
+        logM  = np.log10(H['M'])
+        nodes, amps, nums = [], [], []
+        for lo, hi in zip(self.calibration_mass_edges[:-1], self.calibration_mass_edges[1:]):
+            inbin = np.where((logM >= lo) & (logM < hi))[0]
+            if inbin.size == 0: continue
+            hsel  = rng.choice(inbin, size = min(self.calibration_halos, inbin.size), replace = False)
+            pix   = [hp.query_disc(NSIDE, H['vec'][h], x_fit * c_R[h] / c_chi[h]) for h in hsel]
+            hid   = np.repeat(hsel, [p.size for p in pix]); pix = np.concatenate(pix)
+            AtA, Aty = np.zeros((lnk.size, lnk.size)), np.zeros(lnk.size)
+            n_ch  = 4**level
+            for s0 in range(0, pix.size, chunk):
+                p, h  = pix[s0:s0 + chunk], hid[s0:s0 + chunk]
+                child = (hp.ring2nest(NSIDE, p)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
+                cv    = np.stack(hp.pix2vec(NSIDE * 2**level, child, nest = True), axis = 1)
+                hs    = np.repeat(h, n_ch)
+                lnx   = np.log(np.clip(np.arccos(np.clip(np.einsum('ij,ij->i', cv, H['vec'][hs]), -1, 1)) * c_chi[hs] / c_R[hs], 1e-3, None))
+                P0    = np.exp(self._trilinear(tabs[0], (lnMg, zg, lnxg), [np.log(H['M'][hs]), 1/H['a'][hs] - 1, lnx]))
+                #Hat functions in log x (a partition of unity, constant beyond the end knots)
+                t     = np.interp(lnx, lnk, np.arange(lnk.size)); i0 = np.minimum(t.astype(int), lnk.size - 2); w1 = t - i0
+                A     = np.zeros((p.size * n_ch, lnk.size))
+                A[np.arange(A.shape[0]), i0] = P0 * (1 - w1); A[np.arange(A.shape[0]), i0 + 1] += P0 * w1
+                A     = A.reshape(p.size, n_ch, lnk.size).mean(axis = 1) * (c_area * c_chi[h]**2 * q_unit)[:, None]
+                y     = np.asarray(orig_map[p], dtype = float)
+                AtA  += A.T @ A; Aty += A.T @ y
+            amps.append(np.linalg.lstsq(AtA, Aty, rcond = None)[0]); nodes.append(np.log(H['M'][hsel]).mean()); nums.append(hsel.size)
+        if len(amps) == 0: #No halos in the mass bins: the model profile (f = 1)
+            return dict(lnM = np.log(H['M'][:1]), a = np.ones((1, lnk.size)), n = np.zeros(1, dtype = int))
+        return dict(lnM = np.array(nodes), a = np.array(amps), n = np.array(nums))
+
+
+    def _calibrated_tables(self, grids, fit):
+        """
+        Tables of the calibrated profile Sigma_f = f Sigma_DMO and of its exact transport by the 2D displacement, in
+        place of the DMO / DMB tables: with enclosed masses M(x) = int 2 pi x^2 Sigma dlnx (x = r/R200c), a ring at
+        x0 moves to x with M_DMB(x) = M_DMO(x0), so the transported enclosed mass is M_f(x0(x)), and its profile is
+        f(x0(x)) Sigma_DMB(x).
+        """
+
+        lnMg, zg, lnxg, tabs = grids
+        x    = np.exp(lnxg)
+        f    = np.clip(self._calibration_factor(fit, lnMg, lnxg), 1e-3, None)
+        out  = tabs.copy() #Extra tables (correction_cross) are kept as they are
+        enc  = lambda S: np.pi * x[0]**2 * S[0] + integrate.cumulative_trapezoid(2*np.pi * x**2 * S, lnxg, initial = 0)
+        for i in range(lnMg.size):
+            for j in range(zg.size):
+                S0, S1 = np.exp(tabs[0, i, j]), np.exp(tabs[1, i, j])
+                lnx0   = np.interp(np.log(enc(S1)), np.log(enc(S0)), lnxg)
+                #Sigma_T(x) = Sigma_f(x0) x0 dx0 / (x dx), and S_DMO(x0) x0 dx0 = S_DMB(x) x dx, so Sigma_T(x) = f(x0) S_DMB(x)
+                out[0, i, j] = tabs[0, i, j] + np.log(f[i])
+                out[1, i, j] = tabs[1, i, j] + np.log(np.interp(lnx0, lnxg, f[i]))
+        return lnMg, zg, lnxg, out
+
+
+    @staticmethod
+    def _trilinear(tab, grids, pts):
+        """Trilinear interpolation of `tab` (shape of the three regular `grids`) at points `pts` (3 arrays), clamped."""
+
+        idx, frac = [], []
+        for g, p in zip(grids, pts):
+            step = g[1] - g[0]
+            t    = np.zeros(p.size) if step == 0 else np.clip((p - g[0]) / step, 0, g.size - 1 - 1e-9)
+            i0   = t.astype(int); idx.append(i0); frac.append(t - i0)
+        out = 0
+        for c in range(8):
+            b = [(c >> d) & 1 for d in range(3)]
+            w = np.ones(pts[0].size)
+            ii = []
+            for d in range(3):
+                w  = w * (frac[d] if b[d] else 1 - frac[d])
+                ii.append(np.minimum(idx[d] + b[d], grids[d].size - 1))
+            out = out + w * tab[ii[0], ii[1], ii[2]]
+        return out
+
     def process(self):
         """
         Applies baryonification to the lightcone shell using the halo catalog.
@@ -772,6 +974,23 @@ class BaryonifyShell(DefaultRunner):
         self._check_projection_depth(cosmo)
         I_shell = self._completeness(cosmo, H) if self.shell_completeness else None
 
+        #Model correction of the whole-pixel discretization error: profile tables, map units per Msun, halo radii
+        if self.model_correction:
+            c_grids = self._correction_tables(cosmo, H)
+            chi_lo, chi_hi = self._shell_edges(cosmo)
+            rho_m   = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+            q_unit  = _sum(orig_map, n_threads) / (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3)) #Map units per Msun
+            c_R     = _halo_radius(self.mass_def, cosmo, H['M'], H['a']) / H['a']               #Comoving R200c
+            c_chi   = H['D'] / H['a']                                                        #Comoving distance
+            c_area  = 4*np.pi / orig_map.size                                                #Pixel solid angle
+            c_lvl   = self.correction_level
+            if isinstance(self.correction_calibration, dict): #A previous fit (eg. from the full map, for a subsample of it)
+                self.correction_fit = self.correction_calibration
+                c_grids = self._calibrated_tables(c_grids, self.correction_fit)
+            elif self.correction_calibration:
+                self.correction_fit = self._calibrate_correction(H, NSIDE, orig_map, c_grids, q_unit, c_R, c_chi, c_area)
+                c_grids = self._calibrated_tables(c_grids, self.correction_fit)
+
         #Sub-pixel tracers near halo centers (pixels with count > 0 are represented by their tracers)
         if self.subpixel_tracers:
             t_start, t_count, t_parent, t_vec, t_mass = self._tracers(cosmo, H, NSIDE, orig_map)
@@ -820,6 +1039,74 @@ class BaryonifyShell(DefaultRunner):
             for pix, offset, tid, t_off in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
                 add(pix_offsets, pix, offset)
                 if tid.size > 0: add(t_offsets, tid, t_off)
+
+        #Model correction (second pass). For each (halo, pixel) pair: add the exactly transported model halo (its
+        #pixel-averaged DMO -> DMB profile) and remove the whole-pixel transport of its pixel-averaged DMO profile by
+        #this halo's displacement (the same bilinear deposit as used for the map). The halo's own displacement is used
+        #(not the pixel's total one) since the model profiles include the background and 2-halo term, whose exact
+        #transport is only known under the halo's own displacement.
+        correction = None
+        if self.model_correction:
+            lnMg, zg, lnxg, tabs = c_grids
+            def pixel_average(pix, hidx, lvl, k, shift = None):
+                #Pixel average of table k, optionally of the profile translated by `shift` (unit-vector offsets, per pixel)
+                n_ch  = 4**lvl
+                child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
+                cv    = np.stack(hp.pix2vec(NSIDE * 2**lvl, child, nest = True), axis = 1)
+                hs    = np.repeat(hidx, n_ch)
+                if shift is None:
+                    cosg = np.einsum('ij,ij->i', cv, H['vec'][hs])
+                else:
+                    cv   = cv - np.repeat(shift, n_ch, axis = 0)
+                    cosg = np.einsum('ij,ij->i', cv, H['vec'][hs]) / np.sqrt(np.einsum('ij,ij->i', cv, cv))
+                xs    = np.arccos(np.clip(cosg, -1, 1)) * c_chi[hs] / c_R[hs]
+                pts   = [np.log(H['M'][hs]), 1/H['a'][hs] - 1, np.log(np.clip(xs, 1e-3, None))]
+                unit  = c_area * c_chi[hidx]**2 * q_unit
+                return np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
+
+            def chunk_correction(halos):
+                pix, hid = self._chunk_pixels(halos, H, NSIDE, min_pixels = 4)
+                if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
+                x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
+                own   = offsets(halos, hid, x, y, z)
+                hidx  = np.asarray(halos)[hid]
+                ang   = np.arccos(np.clip(x*H['vec'][hidx, 0] + y*H['vec'][hidx, 1] + z*H['vec'][hidx, 2], -1, 1))
+                inner = ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]
+                P0, Pb = np.zeros(pix.size), np.zeros(pix.size)
+                for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
+                    if sel.size == 0: continue
+                    P0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 0)
+                    Pb[sel] = pixel_average(pix[sel], hidx[sel], lvl, 1)
+                I     = I_shell[hidx] if I_shell is not None else 1.0
+                #Whole-pixel transport of P0 by this halo's offset (pixels with no offset stay in place, as for the map)
+                moved = np.any(own != 0, axis = 1)
+                na    = np.stack(_vec2lonlat(np.stack([x, y, z], axis = 1) + own), axis = 1)
+                cp, cw = hp.get_interp_weights(NSIDE, na[:, 0], na[:, 1], lonlat = True)
+                cp, cw = cp.T.copy(), cw.T.copy()
+                cp[~moved] = pix[~moved, None]; cw[~moved] = np.array([1.0, 0, 0, 0])
+                c_idx = [pix, cp.ravel()]
+                c_val = [P0 + I * (Pb - P0), -(P0[:, None] * cw).ravel()]
+                if self.correction_cross:
+                    tot = pix_offsets[pix]
+                    u   = tot - own
+                    P1, Q0, Qu = np.zeros(pix.size), np.zeros(pix.size), np.zeros(pix.size)
+                    for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
+                        if sel.size == 0: continue
+                        P1[sel] = pixel_average(pix[sel], hidx[sel], lvl, 2)
+                        Q0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3)
+                        Qu[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3, shift = u[sel])
+                    moved_t = np.any(tot != 0, axis = 1)
+                    nt      = np.stack(_vec2lonlat(np.stack([x, y, z], axis = 1) + tot), axis = 1)
+                    tp, tw  = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
+                    tp, tw  = tp.T.copy(), tw.T.copy()
+                    tp[~moved_t] = pix[~moved_t, None]; tw[~moved_t] = np.array([1.0, 0, 0, 0])
+                    c_idx  += [pix, tp.ravel(), cp.ravel()]
+                    c_val  += [Qu - Q0, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()]
+                return np.concatenate(c_idx), np.concatenate(c_val)
+
+            correction = _zeros(orig_map.size, n_threads)
+            for c_idx, c_val in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
+                if c_idx.size > 0: _add_at(correction, c_idx, c_val)
 
         #Only select regions with non-zero map-values. Zero value pixels don't matter.
         #Pixels split into tracers are handled separately below.
@@ -871,7 +1158,11 @@ class BaryonifyShell(DefaultRunner):
         new_sum = _sum(new_map, n_threads)
         old_sum = _sum(orig_map, n_threads)
         assert np.isclose(new_sum, old_sum), "ERROR in pixel regridding, sum(new_map) [%0.14e] != sum(oldmap) [%0.14e]" % (new_sum, old_sum)
-        
+
+        #Model correction (its net mass is the model's DMB - DMO mass within the correction radii, ~0 for large radii)
+        if self.model_correction:
+            self.correction_net_mass = float(np.sum(correction))
+            new_map += correction
         
         return new_map
     
