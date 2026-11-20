@@ -922,7 +922,8 @@ class BaryonifyShell(DefaultRunner):
         A    = np.einsum('kni,knj->nij', e, e)
         B    = np.einsum('kni,knj->nij', du, e)
         #The radial direction is not sampled: regularize it (the offsets are tangential to first order)
-        A   += np.einsum('ni,nj->nij', vec, vec) * (np.trace(A, axis1 = 1, axis2 = 2) / 2)[:, None, None] + 1e-30 * np.eye(3)[None]
+        tr   = np.trace(A, axis1 = 1, axis2 = 2)
+        A   += np.einsum('ni,nj->nij', vec, vec) * (tr / 2)[:, None, None] + (1e-6 * tr + (tr == 0))[:, None, None] * np.eye(3)[None]
         G    = np.einsum('nij,njk->nik', B, np.linalg.inv(A))
         div  = np.trace(G, axis1 = 1, axis2 = 2) - np.einsum('ni,nij,nj->n', vec, G, vec)
         return np.where(ok.sum(axis = 0) >= 3, div, 0.0)
