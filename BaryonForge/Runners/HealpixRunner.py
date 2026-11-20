@@ -547,6 +547,10 @@ class BaryonifyShell(DefaultRunner):
         minus [whole-pixel transport of P_1h by the total offset - that by the own offset]. Only the compact one-halo
         part is treated this way: the model's two-halo / background part would be counted once per overlapping halo.
         Default False.
+    correction_tracers : HaloLightConeCatalog, optional
+        Halos below the catalog's mass cut, which are not displaced, but whose one-halo profiles are moved by the
+        catalog halos' displacements. Each gets the `correction_cross` term with its own displacement set to zero
+        (u = the pixel's total offset), within `correction_epsilon` of its center. Needs `correction_cross`. Default None.
     correction_calibration : bool or dict, optional
         If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
         profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
@@ -579,7 +583,8 @@ class BaryonifyShell(DefaultRunner):
                  *, shell_completeness = False, completeness_profile = None, subpixel_tracers = False, tracer_profile = None,
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 4, correction_level = 2,
                  correction_calibration = False, calibration_knots = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2),
-                 calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False):
+                 calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
+                 correction_tracers = None):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -597,6 +602,7 @@ class BaryonifyShell(DefaultRunner):
         self.calibration_mass_edges = np.asarray(calibration_mass_edges, dtype = float)
         self.calibration_halos      = int(calibration_halos)
         self.correction_cross       = correction_cross
+        self.correction_tracers     = correction_tracers
 
         if model_correction:
             if subpixel_tracers:
@@ -607,6 +613,8 @@ class BaryonifyShell(DefaultRunner):
                 raise ValueError("model_correction needs a Baryonification2D model (with DMO and DMB profiles).")
             if correction_cross and not hasattr(model.DMO, 'DarkMatter'):
                 raise ValueError("correction_cross needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly).")
+            if (correction_tracers is not None) and not correction_cross:
+                raise ValueError("correction_tracers needs correction_cross = True.")
             if correction_cross and shell_completeness:
                 raise ValueError("correction_cross is not implemented with shell_completeness.")
 
@@ -1137,6 +1145,61 @@ class BaryonifyShell(DefaultRunner):
             correction = _zeros(orig_map.size, n_threads)
             for c_idx, c_val in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
                 if c_idx.size > 0: _add_at(correction, c_idx, c_val)
+
+            if self.correction_tracers is not None:
+                #Correction-only halos (not displaced): one-halo cross term under the total offset
+                main = self.HaloLightConeCatalog
+                self.HaloLightConeCatalog = self.correction_tracers
+                try:
+                    Ht = self._halo_table(cosmo, D_a, [])
+                finally:
+                    self.HaloLightConeCatalog = main
+                Rt   = _halo_radius(self.mass_def, cosmo, Ht['M'], Ht['a'])
+                Ht['radius'] = Rt * self.correction_epsilon / Ht['D']
+                t_R, t_chi = Rt / Ht['a'], Ht['D'] / Ht['a']
+                lnMt = np.log(Ht['M']); zt = 1/Ht['a'] - 1
+                lnMgt = np.linspace(lnMt.min(), lnMt.max(), 16) if lnMt.max() > lnMt.min() else lnMt.min() + np.zeros(2)
+                zgt   = np.linspace(zt.min(), zt.max(), 3) if zt.max() > zt.min() else zt.min() + np.zeros(2)
+                tabt  = np.zeros([lnMgt.size, zgt.size, lnxg.size])
+                for j, zz in enumerate(zgt):
+                    a  = 1/(1 + zz)
+                    Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMgt), np.full(lnMgt.shape, a)) / a
+                    for i in range(lnMgt.size):
+                        S = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMgt[i]), a), dtype = float)
+                        S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
+                        tabt[i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
+
+                def tracer_average(pix, hidx, shift = None):
+                    n_ch  = 4**c_lvl
+                    child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
+                    cv    = np.stack(hp.pix2vec(NSIDE * 2**c_lvl, child, nest = True), axis = 1)
+                    hs    = np.repeat(hidx, n_ch)
+                    if shift is not None: cv = cv - np.repeat(shift, n_ch, axis = 0)
+                    cosg  = np.einsum('ij,ij->i', cv, Ht['vec'][hs]) / np.sqrt(np.einsum('ij,ij->i', cv, cv))
+                    xs    = np.arccos(np.clip(cosg, -1, 1)) * t_chi[hs] / t_R[hs]
+                    pts   = [np.log(Ht['M'][hs]), 1/Ht['a'][hs] - 1, np.log(np.clip(xs, 1e-3, None))]
+                    unit  = c_area * t_chi[hidx]**2 * q_unit
+                    return np.exp(self._trilinear(tabt, (lnMgt, zgt, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
+
+                def chunk_tracers(halos):
+                    pix, hid = self._chunk_pixels(halos, Ht, NSIDE, min_pixels = 4)
+                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
+                    tot  = pix_offsets[pix]
+                    keep = np.any(tot != 0, axis = 1)
+                    pix, hid, tot = pix[keep], hid[keep], tot[keep]
+                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
+                    hidx = np.asarray(halos)[hid]
+                    vec  = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
+                    P1   = tracer_average(pix, hidx)
+                    Qu   = tracer_average(pix, hidx, shift = tot)
+                    divu = self._pair_divergence(NSIDE, pix, hidx, tot, vec)
+                    nt   = np.stack(_vec2lonlat(vec + tot), axis = 1)
+                    tp, tw = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
+                    #[T_tot(P1) - P1] - [WP_tot(P1) - P1]
+                    return np.concatenate([pix, tp.T.ravel()]), np.concatenate([Qu - P1 * divu, -(P1[:, None] * tw.T).ravel()])
+
+                for c_idx, c_val in self._run_chunks(chunk_tracers, self._halo_chunks(Ht, NSIDE), 'Tracer correction'):
+                    if c_idx.size > 0: _add_at(correction, c_idx, c_val)
 
         #Only select regions with non-zero map-values. Zero value pixels don't matter.
         #Pixels split into tracers are handled separately below.
