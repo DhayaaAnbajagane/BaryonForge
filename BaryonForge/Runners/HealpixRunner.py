@@ -894,6 +894,33 @@ class BaryonifyShell(DefaultRunner):
 
 
     @staticmethod
+    def _pair_divergence(NSIDE, pix, hidx, u, vec):
+        """
+        Divergence (on the unit sphere) of the per-pair offset field `u` (rows, unit-vector shifts) at each (halo, pixel)
+        pair, from a least-squares fit of u over the pixel's 8 neighbours that are pairs of the same halo.
+        """
+
+        npix = 12 * NSIDE**2
+        keys = hidx.astype(np.int64) * npix + pix
+        srt  = np.argsort(keys); sk = keys[srt]
+        nb   = hp.get_all_neighbours(NSIDE, pix)                              #(8, n), -1 if missing
+        nk   = hidx[None, :].astype(np.int64) * npix + nb
+        j    = np.clip(np.searchsorted(sk, nk), 0, sk.size - 1)
+        ok   = (nb >= 0) & (sk[j] == nk)
+        jj   = srt[j]
+        du   = np.where(ok[..., None], u[jj] - u[None], 0.0)                 #(8, n, 3)
+        nv   = np.stack(hp.pix2vec(NSIDE, np.where(nb >= 0, nb, pix[None, :])), axis = -1)
+        e    = np.where(ok[..., None], nv - vec[None], 0.0)                  #(8, n, 3)
+        A    = np.einsum('kni,knj->nij', e, e)
+        B    = np.einsum('kni,knj->nij', du, e)
+        #The radial direction is not sampled: regularize it (the offsets are tangential to first order)
+        A   += np.einsum('ni,nj->nij', vec, vec) * (np.trace(A, axis1 = 1, axis2 = 2) / 2)[:, None, None] + 1e-30 * np.eye(3)[None]
+        G    = np.einsum('nij,njk->nik', B, np.linalg.inv(A))
+        div  = np.trace(G, axis1 = 1, axis2 = 2) - np.einsum('ni,nij,nj->n', vec, G, vec)
+        return np.where(ok.sum(axis = 0) >= 3, div, 0.0)
+
+
+    @staticmethod
     def _trilinear(tab, grids, pts):
         """Trilinear interpolation of `tab` (shape of the three regular `grids`) at points `pts` (3 arrays), clamped."""
 
@@ -1100,8 +1127,11 @@ class BaryonifyShell(DefaultRunner):
                     tp, tw  = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
                     tp, tw  = tp.T.copy(), tw.T.copy()
                     tp[~moved_t] = pix[~moved_t, None]; tw[~moved_t] = np.array([1.0, 0, 0, 0])
-                    c_idx  += [pix, tp.ravel(), cp.ravel()]
-                    c_val  += [Qu - Q0, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()]
+                    #Compression by u (continuity: -Q div u), which the translation by u does not include. div u from a
+                    #least-squares gradient of u over the 8 neighbours of the pixel within this halo's cutout
+                    divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
+                    c_idx  += [pix, tp.ravel(), cp.ravel(), pix]
+                    c_val  += [Qu - Q0, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel(), -Q0 * divu]
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
             correction = _zeros(orig_map.size, n_threads)

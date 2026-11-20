@@ -608,3 +608,16 @@ def test_model_correction_recovers_exact_model_halo():
                      calibration_knots=(0.05, 0.2, 0.8, 3.2)))
     print('calibrated fit', fitted)
     assert fitted < 0.2 * plain
+
+
+def test_pair_divergence_of_a_linear_field():
+    #u = alpha * (tangential part of vec - c) has a 2D divergence of 2 alpha on the unit sphere near c
+    NSIDE = 256
+    c     = hp.ang2vec(40.0, 20.0, lonlat=True)
+    pix   = hp.query_disc(NSIDE, c, np.radians(2.0))
+    vec   = np.stack(hp.pix2vec(NSIDE, pix), axis=1)
+    d     = vec - c[None]
+    u     = 0.01 * (d - np.einsum('ni,ni->n', d, vec)[:, None] * vec)
+    div   = bfg.BaryonifyShell._pair_divergence(NSIDE, pix, np.zeros(pix.size, dtype=int), u, vec)
+    inner = np.arccos(np.clip(vec @ c, -1, 1)) < np.radians(1.5)
+    assert np.allclose(div[inner], 0.02, rtol=1e-3)
