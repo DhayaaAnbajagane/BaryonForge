@@ -559,6 +559,14 @@ class BaryonifyShell(DefaultRunner):
         `correction_epsilon`, pixel centers beyond). Needs `correction_cross`. Default None.
     tracer_epsilon : float, optional
         Extent of the `correction_tracers` cross term, in R200c. Default 4.
+    tracer_transport : str, optional
+        'translate' (default): the cross term of `correction_tracers` uses the translation by the local offset plus the
+        first-order compression. 'exact': each pixel of the halo (within `correction_epsilon` R200c) is split into
+        4^`tracer_level` sub-pixel samples carrying the model one-halo mass, each sample is moved by the total offset
+        interpolated at its own position, and the samples are binned into the pixels where they land; the whole-pixel
+        transport of the same profile is subtracted as before. Exactly mass-conserving, and converges with `tracer_level`.
+    tracer_level : int, optional
+        Sub-pixel level of the 'exact' tracer transport. Default 2.
     correction_calibration : bool or dict, optional
         If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
         profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
@@ -592,7 +600,7 @@ class BaryonifyShell(DefaultRunner):
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 4, correction_level = 2,
                  correction_calibration = False, calibration_knots = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2),
                  calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
-                 correction_tracers = None, tracer_epsilon = 4):
+                 correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -612,6 +620,8 @@ class BaryonifyShell(DefaultRunner):
         self.correction_cross       = correction_cross
         self.correction_tracers     = correction_tracers
         self.tracer_epsilon         = float(tracer_epsilon)
+        self.tracer_transport       = tracer_transport
+        self.tracer_level           = int(tracer_level)
 
         if model_correction:
             if subpixel_tracers:
@@ -1237,6 +1247,35 @@ class BaryonifyShell(DefaultRunner):
                     unit  = c_area * t_chi[hidx]**2 * q_unit
                     return np.exp(self._trilinear(tabt, (lnMgt, zgt, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
 
+                def chunk_tracers_exact(halos):
+                    #Exact sampled transport of the halos' one-halo profiles by the total offsets (within correction_epsilon)
+                    pix, hid = self._chunk_pixels(halos, Ht, NSIDE, min_pixels = 4)
+                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
+                    tot  = pix_offsets[pix]
+                    keep = np.any(tot != 0, axis = 1)
+                    pix, hid, tot = pix[keep], hid[keep], tot[keep]
+                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
+                    hidx = np.asarray(halos)[hid]
+                    vec  = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
+                    L    = self.tracer_level; n_ch = 4**L
+                    child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
+                    cv    = np.stack(hp.pix2vec(NSIDE * 2**L, child, nest = True), axis = 1)
+                    hs    = np.repeat(hidx, n_ch)
+                    xs    = np.arccos(np.clip(np.einsum('ij,ij->i', cv, Ht['vec'][hs]), -1, 1)) * t_chi[hs] / t_R[hs]
+                    pts   = [np.log(Ht['M'][hs]), 1/Ht['a'][hs] - 1, np.log(np.clip(xs, 1e-3, None))]
+                    mc    = np.exp(self._trilinear(tabt, (lnMgt, zgt, lnxg), pts)) * np.repeat(c_area * t_chi[hidx]**2 * q_unit, n_ch) / n_ch
+                    P1    = mc.reshape(pix.size, n_ch).sum(axis = 1)
+                    #Total offset at each sample: bilinear interpolation of the pixel offsets
+                    th, ph = hp.vec2ang(cv)
+                    ip, iw = hp.get_interp_weights(NSIDE, th, ph)
+                    uc    = np.einsum('kn,kni->ni', iw, pix_offsets[ip])
+                    q     = cv + uc; q /= np.linalg.norm(q, axis = 1)[:, None]
+                    tgt   = hp.vec2pix(NSIDE, q[:, 0], q[:, 1], q[:, 2])
+                    nt    = np.stack(_vec2lonlat(vec + tot), axis = 1)
+                    tp, tw = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
+                    #[T_tot(P1)] - [WP_tot(P1)]
+                    return np.concatenate([tgt, tp.T.ravel()]), np.concatenate([mc, -(P1[:, None] * tw.T).ravel()])
+
                 def chunk_tracers(halos):
                     pix, hid = self._chunk_pixels(halos, Ht, NSIDE, min_pixels = 4)
                     if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
@@ -1262,7 +1301,9 @@ class BaryonifyShell(DefaultRunner):
                     #[T_tot(P1) - P1] - [WP_tot(P1) - P1]
                     return np.concatenate([pix, tp.T.ravel()]), np.concatenate([T, -(P1[:, None] * tw.T).ravel()])
 
-                for c_idx, c_val in self._run_chunks(chunk_tracers, self._halo_chunks(Ht, NSIDE), 'Tracer correction'):
+                if self.tracer_transport == 'exact': Ht['radius'] = Rt * self.correction_epsilon / Ht['D']
+                fn = chunk_tracers_exact if self.tracer_transport == 'exact' else chunk_tracers
+                for c_idx, c_val in self._run_chunks(fn, self._halo_chunks(Ht, NSIDE), 'Tracer correction'):
                     if c_idx.size > 0: _add_at(correction, c_idx, c_val)
 
         #Only select regions with non-zero map-values. Zero value pixels don't matter.
