@@ -65,6 +65,11 @@ def _unit_vector_shift(x, y, z, pos, diff, r, disp):
     return out
 
 
+def _per_group_sum(group, values):
+    """Sum of `values` over each group id (non-negative ints), indexed by group id."""
+    return np.bincount(group, weights = values, minlength = int(group.max()) + 1 if group.size else 0)
+
+
 @njit(nogil = True)
 def _split_moved(pix, pix_offsets, values):
     """
@@ -550,7 +555,10 @@ class BaryonifyShell(DefaultRunner):
     correction_tracers : HaloLightConeCatalog, optional
         Halos below the catalog's mass cut, which are not displaced, but whose one-halo profiles are moved by the
         catalog halos' displacements. Each gets the `correction_cross` term with its own displacement set to zero
-        (u = the pixel's total offset), within `correction_epsilon` of its center. Needs `correction_cross`. Default None.
+        (u = the pixel's total offset), out to `tracer_epsilon` R200c of its center (sub-pixel samples within
+        `correction_epsilon`, pixel centers beyond). Needs `correction_cross`. Default None.
+    tracer_epsilon : float, optional
+        Extent of the `correction_tracers` cross term, in R200c. Default 4.
     correction_calibration : bool or dict, optional
         If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
         profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
@@ -584,7 +592,7 @@ class BaryonifyShell(DefaultRunner):
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 4, correction_level = 2,
                  correction_calibration = False, calibration_knots = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2),
                  calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
-                 correction_tracers = None):
+                 correction_tracers = None, tracer_epsilon = 4):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -603,6 +611,7 @@ class BaryonifyShell(DefaultRunner):
         self.calibration_halos      = int(calibration_halos)
         self.correction_cross       = correction_cross
         self.correction_tracers     = correction_tracers
+        self.tracer_epsilon         = float(tracer_epsilon)
 
         if model_correction:
             if subpixel_tracers:
@@ -1176,8 +1185,11 @@ class BaryonifyShell(DefaultRunner):
                     #Compression by u (continuity: -Q div u), which the translation by u does not include. div u from a
                     #least-squares gradient of u over the 8 neighbours of the pixel within this halo's cutout
                     divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
-                    c_idx  += [pix, tp.ravel(), cp.ravel(), pix]
-                    c_val  += [Qu - Q0, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel(), -Q0 * divu]
+                    dQ      = Qu - Q0 - Q0 * divu
+                    #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to Q0
+                    dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, Q0), 1e-300))[hid] * Q0
+                    c_idx  += [pix, tp.ravel(), cp.ravel()]
+                    c_val  += [dQ, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()]
                     if keep_1h: c_idx += [pix + orig_map.size]; c_val += [P1] #Diagnostics: the model one-halo mass map
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
@@ -1198,7 +1210,7 @@ class BaryonifyShell(DefaultRunner):
                 finally:
                     self.HaloLightConeCatalog = main
                 Rt   = _halo_radius(self.mass_def, cosmo, Ht['M'], Ht['a'])
-                Ht['radius'] = Rt * self.correction_epsilon / Ht['D']
+                Ht['radius'] = Rt * max(self.tracer_epsilon, self.correction_epsilon) / Ht['D']
                 t_R, t_chi = Rt / Ht['a'], Ht['D'] / Ht['a']
                 lnMt = np.log(Ht['M']); zt = 1/Ht['a'] - 1
                 lnMgt = np.linspace(lnMt.min(), lnMt.max(), 16) if lnMt.max() > lnMt.min() else lnMt.min() + np.zeros(2)
@@ -1212,10 +1224,11 @@ class BaryonifyShell(DefaultRunner):
                         S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                         tabt[i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
 
-                def tracer_average(pix, hidx, shift = None):
-                    n_ch  = 4**c_lvl
+                def tracer_average(pix, hidx, shift = None, lvl = None):
+                    lvl   = c_lvl if lvl is None else lvl
+                    n_ch  = 4**lvl
                     child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                    cv    = np.stack(hp.pix2vec(NSIDE * 2**c_lvl, child, nest = True), axis = 1)
+                    cv    = np.stack(hp.pix2vec(NSIDE * 2**lvl, child, nest = True), axis = 1)
                     hs    = np.repeat(hidx, n_ch)
                     if shift is not None: cv = cv - np.repeat(shift, n_ch, axis = 0)
                     cosg  = np.einsum('ij,ij->i', cv, Ht['vec'][hs]) / np.sqrt(np.einsum('ij,ij->i', cv, cv))
@@ -1233,13 +1246,21 @@ class BaryonifyShell(DefaultRunner):
                     if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
                     hidx = np.asarray(halos)[hid]
                     vec  = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
-                    P1   = tracer_average(pix, hidx)
-                    Qu   = tracer_average(pix, hidx, shift = tot)
+                    ang  = np.arccos(np.clip(np.einsum('ij,ij->i', vec, Ht['vec'][hidx]), -1, 1))
+                    inner = ang * t_chi[hidx] < self.correction_epsilon * t_R[hidx]
+                    P1, Qu = np.zeros(pix.size), np.zeros(pix.size)
+                    for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
+                        if sel.size == 0: continue
+                        P1[sel] = tracer_average(pix[sel], hidx[sel], lvl = lvl)
+                        Qu[sel] = tracer_average(pix[sel], hidx[sel], shift = tot[sel], lvl = lvl)
                     divu = self._pair_divergence(NSIDE, pix, hidx, tot, vec)
+                    T    = Qu - P1 * divu
+                    #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to P1
+                    T   -= (_per_group_sum(hid, T - P1) / np.maximum(_per_group_sum(hid, P1), 1e-300))[hid] * P1
                     nt   = np.stack(_vec2lonlat(vec + tot), axis = 1)
                     tp, tw = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
                     #[T_tot(P1) - P1] - [WP_tot(P1) - P1]
-                    return np.concatenate([pix, tp.T.ravel()]), np.concatenate([Qu - P1 * divu, -(P1[:, None] * tw.T).ravel()])
+                    return np.concatenate([pix, tp.T.ravel()]), np.concatenate([T, -(P1[:, None] * tw.T).ravel()])
 
                 for c_idx, c_val in self._run_chunks(chunk_tracers, self._halo_chunks(Ht, NSIDE), 'Tracer correction'):
                     if c_idx.size > 0: _add_at(correction, c_idx, c_val)
