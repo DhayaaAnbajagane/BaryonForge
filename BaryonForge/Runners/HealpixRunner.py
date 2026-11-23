@@ -567,6 +567,14 @@ class BaryonifyShell(DefaultRunner):
         transport of the same profile is subtracted as before. Exactly mass-conserving, and converges with `tracer_level`.
     tracer_level : int, optional
         Sub-pixel level of the 'exact' tracer transport. Default 2.
+    cross_transport : str, optional
+        'translate' (default): the `correction_cross` term uses the translation by the other halos' offset u plus the
+        first-order compression. 'exact': within `correction_epsilon` R200c, each pixel's one-halo model mass is split
+        into 4^`cross_level` sub-pixel samples, each moved by the halo's own displacement at the sample plus u (the
+        pair's), and binned; the exact part of the cross term is [binned at own + u] - [binned at own]. Exactly
+        mass-conserving and converges with `cross_level`; the translation is kept beyond `correction_epsilon`.
+    cross_level : int, optional
+        Sub-pixel level of the 'exact' cross transport. Default 2.
     correction_calibration : bool or dict, optional
         If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
         profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
@@ -600,7 +608,8 @@ class BaryonifyShell(DefaultRunner):
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 4, correction_level = 2,
                  correction_calibration = False, calibration_knots = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2),
                  calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
-                 correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2):
+                 correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2,
+                 cross_transport = 'translate', cross_level = 2):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -622,6 +631,8 @@ class BaryonifyShell(DefaultRunner):
         self.tracer_epsilon         = float(tracer_epsilon)
         self.tracer_transport       = tracer_transport
         self.tracer_level           = int(tracer_level)
+        self.cross_transport        = cross_transport
+        self.cross_level            = int(cross_level)
 
         if model_correction:
             if subpixel_tracers:
@@ -1196,10 +1207,30 @@ class BaryonifyShell(DefaultRunner):
                     #least-squares gradient of u over the 8 neighbours of the pixel within this halo's cutout
                     divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
                     dQ      = Qu - Q0 - Q0 * divu
+                    ex_idx, ex_val = [], []
+                    if self.cross_transport == 'exact':
+                        #Exact sampled transport within correction_epsilon: samples moved by own(sample) + u vs own(sample)
+                        sel  = np.where(inner)[0]
+                        if sel.size > 0:
+                            Lx   = self.cross_level; n_ch = 4**Lx
+                            ch   = (hp.ring2nest(NSIDE, pix[sel])[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
+                            cv   = np.stack(hp.pix2vec(NSIDE * 2**Lx, ch, nest = True), axis = 1)
+                            hl   = np.repeat(hid[sel], n_ch); hg = np.repeat(hidx[sel], n_ch)
+                            xs   = np.arccos(np.clip(np.einsum('ij,ij->i', cv, H['vec'][hg]), -1, 1)) * c_chi[hg] / c_R[hg]
+                            pts  = [np.log(H['M'][hg]), 1/H['a'][hg] - 1, np.log(np.clip(xs, 1e-3, None))]
+                            mc   = np.exp(self._trilinear(tabs[2], (lnMg, zg, lnxg), pts)) * np.repeat(c_area * c_chi[hidx[sel]]**2 * q_unit, n_ch) / n_ch
+                            oc   = offsets(halos, hl, cv[:, 0].copy(), cv[:, 1].copy(), cv[:, 2].copy())
+                            uc   = np.repeat(u[sel], n_ch, axis = 0)
+                            q1   = cv + oc + uc; q0 = cv + oc
+                            t1   = hp.vec2pix(NSIDE, q1[:, 0], q1[:, 1], q1[:, 2]); t0 = hp.vec2pix(NSIDE, q0[:, 0], q0[:, 1], q0[:, 2])
+                            ex_idx, ex_val = [t1, t0], [mc, -mc]
+                            P1[sel] = mc.reshape(sel.size, n_ch).sum(axis = 1) #Same sampled mass in the whole-pixel parts
+                        dQ[inner] = 0.0
                     #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to Q0
-                    dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, Q0), 1e-300))[hid] * Q0
-                    c_idx  += [pix, tp.ravel(), cp.ravel()]
-                    c_val  += [dQ, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()]
+                    wQ      = Q0 * (~inner) if self.cross_transport == 'exact' else Q0
+                    dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, wQ), 1e-300))[hid] * wQ
+                    c_idx  += [pix, tp.ravel(), cp.ravel()] + ex_idx
+                    c_val  += [dQ, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()] + ex_val
                     if keep_1h: c_idx += [pix + orig_map.size]; c_val += [P1] #Diagnostics: the model one-halo mass map
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
