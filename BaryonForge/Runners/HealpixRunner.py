@@ -65,6 +65,15 @@ def _unit_vector_shift(x, y, z, pos, diff, r, disp):
     return out
 
 
+def _fine_deposit(NSIDE, L, q, m):
+    """Bilinear deposit of sample masses `m` at unit vectors `q` onto the HEALPix grid at NSIDE * 2^L, mapped to their parent
+    pixels at NSIDE (RING). Returns (parent pixel indices, values); linear in sub-sample shifts, unlike a nearest-pixel binning."""
+    th, ph = hp.vec2ang(q)
+    fp, fw = hp.get_interp_weights(NSIDE * 2**L, th, ph)
+    par    = hp.nest2ring(NSIDE, hp.ring2nest(NSIDE * 2**L, fp.ravel()) >> (2 * L))
+    return par, (fw * m[None, :]).ravel()
+
+
 def _per_group_sum(group, values):
     """Sum of `values` over each group id (non-negative ints), indexed by group id."""
     return np.bincount(group, weights = values, minlength = int(group.max()) + 1 if group.size else 0)
@@ -563,7 +572,8 @@ class BaryonifyShell(DefaultRunner):
         'translate' (default): the cross term of `correction_tracers` uses the translation by the local offset plus the
         first-order compression. 'exact': each pixel of the halo (within `correction_epsilon` R200c) is split into
         4^`tracer_level` sub-pixel samples carrying the model one-halo mass, each sample is moved by the total offset
-        interpolated at its own position, and the samples are binned into the pixels where they land; the whole-pixel
+        interpolated at its own position, and deposited bilinearly on the grid at NSIDE 2^`tracer_level` (summed to the
+        parent pixels); the whole-pixel
         transport of the same profile is subtracted as before. Exactly mass-conserving, and converges with `tracer_level`.
     tracer_level : int, optional
         Sub-pixel level of the 'exact' tracer transport. Default 2.
@@ -571,7 +581,9 @@ class BaryonifyShell(DefaultRunner):
         'translate' (default): the `correction_cross` term uses the translation by the other halos' offset u plus the
         first-order compression. 'exact': within `correction_epsilon` R200c, each pixel's one-halo model mass is split
         into 4^`cross_level` sub-pixel samples, each moved by the halo's own displacement at the sample plus u (the
-        pair's), and binned; the exact part of the cross term is [binned at own + u] - [binned at own]. Exactly
+        pair's), and deposited bilinearly on the grid at NSIDE 2^`cross_level` (summed to the parent pixels); the exact
+        part of the cross term is [deposit at own + u] - [deposit at own]. (A nearest-pixel binning of the samples cannot
+        resolve offsets smaller than the sample spacing.) Exactly
         mass-conserving and converges with `cross_level`; the translation is kept beyond `correction_epsilon`.
     cross_level : int, optional
         Sub-pixel level of the 'exact' cross transport. Default 2.
@@ -1222,8 +1234,8 @@ class BaryonifyShell(DefaultRunner):
                             oc   = offsets(halos, hl, cv[:, 0].copy(), cv[:, 1].copy(), cv[:, 2].copy())
                             uc   = np.repeat(u[sel], n_ch, axis = 0)
                             q1   = cv + oc + uc; q0 = cv + oc
-                            t1   = hp.vec2pix(NSIDE, q1[:, 0], q1[:, 1], q1[:, 2]); t0 = hp.vec2pix(NSIDE, q0[:, 0], q0[:, 1], q0[:, 2])
-                            ex_idx, ex_val = [t1, t0], [mc, -mc]
+                            i1, v1 = _fine_deposit(NSIDE, Lx, q1, mc); i0, v0 = _fine_deposit(NSIDE, Lx, q0, mc)
+                            ex_idx, ex_val = [i1, i0], [v1, -v0]
                             P1[sel] = mc.reshape(sel.size, n_ch).sum(axis = 1) #Same sampled mass in the whole-pixel parts
                         dQ[inner] = 0.0
                     #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to Q0
@@ -1301,11 +1313,11 @@ class BaryonifyShell(DefaultRunner):
                     ip, iw = hp.get_interp_weights(NSIDE, th, ph)
                     uc    = np.einsum('kn,kni->ni', iw, pix_offsets[ip])
                     q     = cv + uc; q /= np.linalg.norm(q, axis = 1)[:, None]
-                    tgt   = hp.vec2pix(NSIDE, q[:, 0], q[:, 1], q[:, 2])
+                    tgt, mcd = _fine_deposit(NSIDE, L, q, mc)
                     nt    = np.stack(_vec2lonlat(vec + tot), axis = 1)
                     tp, tw = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
                     #[T_tot(P1)] - [WP_tot(P1)]
-                    return np.concatenate([tgt, tp.T.ravel()]), np.concatenate([mc, -(P1[:, None] * tw.T).ravel()])
+                    return np.concatenate([tgt, tp.T.ravel()]), np.concatenate([mcd, -(P1[:, None] * tw.T).ravel()])
 
                 def chunk_tracers(halos):
                     pix, hid = self._chunk_pixels(halos, Ht, NSIDE, min_pixels = 4)
