@@ -4,6 +4,7 @@ import pyccl as ccl
 import healpy as hp
 from numba import njit
 import warnings
+from contextlib import contextmanager
 
 from scipy import interpolate, integrate
 from tqdm import tqdm
@@ -77,6 +78,43 @@ def _fine_deposit(NSIDE, L, q, m):
 def _per_group_sum(group, values):
     """Sum of `values` over each group id (non-negative ints), indexed by group id."""
     return np.bincount(group, weights = values, minlength = int(group.max()) + 1 if group.size else 0)
+
+
+class _TabulatedXi(object):
+    """`ccl.correlation_3d(cosmo, r, a)`, computed once per scale factor on a log grid in r and interpolated linearly in
+    log r (relative error ~1e-6). Radii outside the grid are computed directly. Same call signature as `xi_mm`."""
+
+    def __init__(self, cosmo, r_min = 1e-4, r_max = 1e4, n = 4000):
+        self.cosmo, self.lnr, self.tabs = cosmo, np.linspace(np.log(r_min), np.log(r_max), n), {}
+
+    def __call__(self, r, a):
+        if a not in self.tabs: self.tabs[a] = ccl.correlation_3d(self.cosmo, r = np.exp(self.lnr), a = a)
+        r   = np.asarray(r, dtype = float)
+        lnr = np.log(r)
+        out = np.interp(lnr, self.lnr, self.tabs[a])
+        far = (lnr < self.lnr[0]) | (lnr > self.lnr[-1])
+        if np.any(far): out[far] = ccl.correlation_3d(self.cosmo, r = r[far], a = a)
+        return out
+
+
+@contextmanager
+def _shared_xi(profiles, xi):
+    """Within the context, every (sub-)profile of `profiles` with `xi_mm = None` uses the callable `xi` for the matter
+    correlation function of its two-halo term (rather than calling `ccl.correlation_3d` on every evaluation)."""
+    seen, changed = set(), []
+    def walk(p):
+        if isinstance(p, (list, tuple, dict)):
+            for v in (p.values() if isinstance(p, dict) else p): walk(v)
+            return
+        if id(p) in seen or not isinstance(p, ccl.halos.HaloProfile): return
+        seen.add(id(p))
+        if getattr(p, 'xi_mm', 0) is None: p.xi_mm = xi; changed.append(p)
+        for v in vars(p).values(): walk(v)
+    for p in profiles: walk(p)
+    try:
+        yield
+    finally:
+        for p in changed: p.xi_mm = None
 
 
 @njit(nogil = True)
@@ -840,14 +878,16 @@ class BaryonifyShell(DefaultRunner):
         zg   = np.linspace(z.min(), z.max(), n_z) if z.max() > z.min() else z.min() + np.zeros(2)
         lnxg = np.linspace(np.log(1e-3), np.log(1.05 * max(self.correction_epsilon, self.epsilon_max)), n_x)
         tabs = np.zeros([2, lnMg.size, zg.size, lnxg.size])
-        for j, zz in enumerate(zg):
-            a  = 1/(1 + zz)
-            Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
-            for i in range(lnMg.size):
-                for k, prof in enumerate([self.model.DMO, self.model.DMB]):
-                    S = np.asarray(prof.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
-                    S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
-                    tabs[k, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
+        #The two-halo term's correlation function depends only on z: tabulate it once per z node, not once per (M, z) node
+        with _shared_xi([self.model.DMO, self.model.DMB], _TabulatedXi(cosmo)):
+            for j, zz in enumerate(zg):
+                a  = 1/(1 + zz)
+                Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
+                for i in range(lnMg.size):
+                    for k, prof in enumerate([self.model.DMO, self.model.DMB]):
+                        S = np.asarray(prof.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
+                        S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
+                        tabs[k, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
         #The displacement the runner applies (zero beyond the cutout, epsilon_max R200c), in units of R200c. The exact
         #transport of a profile is computed with it (`_transport_table`), so that it conserves mass like the map's
         #transport, rather than taken as the DMB profile (which differs from it near and beyond the cutout).
