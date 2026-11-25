@@ -625,6 +625,26 @@ class BaryonifyShell(DefaultRunner):
         mass-conserving and converges with `cross_level`; the translation is kept beyond `correction_epsilon`.
     cross_level : int, optional
         Sub-pixel level of the 'exact' cross transport. Default 2.
+    correction_min_size : float, optional
+        Halos whose angular R200c is smaller than this many pixel sizes (sqrt of the pixel area) get no model correction
+        (own or cross term); they are only displaced by whole pixels. Default 0 (all halos are corrected).
+    correction_mass_fix : bool, optional
+        If True, the net mass of each halo's own-term correction, sum over its pixels of I (P_b - P_0) (zero for the exact
+        pixel averages, but not for their sampled estimates when the halo is not resolved by the samples), is removed in
+        proportion to P_0. Default False.
+    correction_inner_pixels : float, optional
+        Pixels whose centres are within this many pixel sizes of the halo centre are also pixel-averaged with
+        4^`correction_level` samples (in addition to those within `correction_epsilon` R200c). Default 0.
+    correction_twohalo : bool, optional
+        If False, the profiles of the model correction are built without the two-halo clustering (xi = 0: the one-halo
+        term plus the excluded mean background), eg. when the neighbouring halos are treated explicitly by the cross
+        term. The displacement is not changed. Default True.
+    correction_background_total : bool, optional
+        If True, the whole-pixel transport of the uniform background b (the map mean) is removed from every halo's
+        correction, sum_h (W_h[b] - b), and applied once with the total offsets, -(W_tot[b] - b). The whole-pixel
+        transport is not linear in the offset (its numerical diffusion goes as |u|), so the per-halo terms, with
+        |u_h| summed over the halos overlapping a pixel, overcount the background's diffusion where offsets partly
+        cancel. The exact transport of the background (linear in u) stays per halo. Default False.
     correction_calibration : bool or dict, optional
         If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
         profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
@@ -659,7 +679,8 @@ class BaryonifyShell(DefaultRunner):
                  correction_calibration = False, calibration_knots = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2),
                  calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
                  correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2,
-                 cross_transport = 'translate', cross_level = 2):
+                 cross_transport = 'translate', cross_level = 2, correction_min_size = 0, correction_mass_fix = False,
+                 correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -683,6 +704,11 @@ class BaryonifyShell(DefaultRunner):
         self.tracer_level           = int(tracer_level)
         self.cross_transport        = cross_transport
         self.cross_level            = int(cross_level)
+        self.correction_min_size    = float(correction_min_size)
+        self.correction_mass_fix    = bool(correction_mass_fix)
+        self.correction_inner_pixels = float(correction_inner_pixels)
+        self.correction_twohalo     = bool(correction_twohalo)
+        self.correction_background_total = bool(correction_background_total)
 
         if model_correction:
             if subpixel_tracers:
@@ -879,7 +905,8 @@ class BaryonifyShell(DefaultRunner):
         lnxg = np.linspace(np.log(1e-3), np.log(1.05 * max(self.correction_epsilon, self.epsilon_max)), n_x)
         tabs = np.zeros([2, lnMg.size, zg.size, lnxg.size])
         #The two-halo term's correlation function depends only on z: tabulate it once per z node, not once per (M, z) node
-        with _shared_xi([self.model.DMO, self.model.DMB], _TabulatedXi(cosmo)):
+        xi = _TabulatedXi(cosmo) if self.correction_twohalo else (lambda r, a: np.zeros(np.shape(r)))
+        with _shared_xi([self.model.DMO, self.model.DMB], xi):
             for j, zz in enumerate(zg):
                 a  = 1/(1 + zz)
                 Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
@@ -1138,6 +1165,7 @@ class BaryonifyShell(DefaultRunner):
             c_chi   = H['D'] / H['a']                                                        #Comoving distance
             c_area  = 4*np.pi / orig_map.size                                                #Pixel solid angle
             c_lvl   = self.correction_level
+            c_bkg   = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
             if isinstance(self.correction_calibration, dict): #A previous fit (eg. from the full map, for a subsample of it)
                 self.correction_fit = self.correction_calibration
                 c_grids = self._calibrated_tables(c_grids, self.correction_fit)
@@ -1219,14 +1247,18 @@ class BaryonifyShell(DefaultRunner):
                 unit  = c_area * c_chi[hidx]**2 * q_unit
                 return np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
 
+            c_pixsize = np.sqrt(c_area)
+            c_use     = c_R / c_chi >= self.correction_min_size * c_pixsize #Halos resolved enough to be corrected
             def chunk_correction(halos):
                 pix, hid = self._chunk_pixels(halos, H, NSIDE, min_pixels = 4)
+                if self.correction_min_size > 0:
+                    keep = c_use[np.asarray(halos)[hid]]; pix, hid = pix[keep], hid[keep]
                 if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
                 x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
                 own   = offsets(halos, hid, x, y, z)
                 hidx  = np.asarray(halos)[hid]
                 ang   = np.arccos(np.clip(x*H['vec'][hidx, 0] + y*H['vec'][hidx, 1] + z*H['vec'][hidx, 2], -1, 1))
-                inner = ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]
+                inner = (ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]) | (ang < self.correction_inner_pixels * c_pixsize)
                 P0, Pb = np.zeros(pix.size), np.zeros(pix.size)
                 for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
                     if sel.size == 0: continue
@@ -1239,8 +1271,13 @@ class BaryonifyShell(DefaultRunner):
                 cp, cw = hp.get_interp_weights(NSIDE, na[:, 0], na[:, 1], lonlat = True)
                 cp, cw = cp.T.copy(), cw.T.copy()
                 cp[~moved] = pix[~moved, None]; cw[~moved] = np.array([1.0, 0, 0, 0])
+                dP    = I * (Pb - P0)
+                if self.correction_mass_fix: #Net of the sampled own term (zero for exact pixel averages), removed in proportion to P0
+                    dP = dP - (_per_group_sum(hid, dP) / np.maximum(_per_group_sum(hid, P0), 1e-300))[hid] * P0
                 c_idx = [pix, cp.ravel()]
-                c_val = [P0 + I * (Pb - P0), -(P0[:, None] * cw).ravel()]
+                c_val = [P0 + dP, -(P0[:, None] * cw).ravel()]
+                if self.correction_background_total: #Undo this halo's whole-pixel transport of the background: + (W_h[b] - b)
+                    c_idx += [cp.ravel(), pix]; c_val += [(c_bkg * cw).ravel(), np.full(pix.size, -c_bkg)]
                 if self.correction_cross:
                     tot = pix_offsets[pix]
                     u   = tot - own
@@ -1281,8 +1318,16 @@ class BaryonifyShell(DefaultRunner):
                     #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to Q0
                     wQ      = Q0 * (~inner) if self.cross_transport == 'exact' else Q0
                     dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, wQ), 1e-300))[hid] * wQ
+                    #Diagnostics (`_cross_parts`): 'exact' keeps only the exact part (dQ), 'whole' only the whole-pixel part
+                    #(W_own - W_tot of P1), 'nocomp' drops the compression term from dQ
+                    parts   = getattr(self, '_cross_parts', 'all')
+                    if parts == 'nocomp':
+                        dQ += Q0 * divu
+                        dQ -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, wQ), 1e-300))[hid] * wQ
+                    W1      = 0.0 if parts == 'exact' else 1.0
+                    dQ      = 0.0 * dQ if parts == 'whole' else dQ
                     c_idx  += [pix, tp.ravel(), cp.ravel()] + ex_idx
-                    c_val  += [dQ, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()] + ex_val
+                    c_val  += [dQ, -W1 * (P1[:, None] * tw).ravel(), W1 * (P1[:, None] * cw).ravel()] + ex_val
                     if keep_1h: c_idx += [pix + orig_map.size]; c_val += [P1] #Diagnostics: the model one-halo mass map
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
@@ -1290,6 +1335,13 @@ class BaryonifyShell(DefaultRunner):
             correction = _zeros(orig_map.size * (2 if keep_1h else 1), n_threads)
             for c_idx, c_val in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
                 if c_idx.size > 0: _add_at(correction, c_idx, c_val)
+            if self.correction_background_total: #The background's whole-pixel transport, once, with the total offsets: - (W_tot[b] - b)
+                moved_all = np.where(np.any(pix_offsets != 0, axis = 1))[0]
+                for s0 in range(0, moved_all.size, 2_000_000):
+                    mp  = moved_all[s0:s0 + 2_000_000]
+                    na  = np.stack(_vec2lonlat(np.stack(hp.pix2vec(NSIDE, mp), axis = 1) + pix_offsets[mp]), axis = 1)
+                    tp, tw = hp.get_interp_weights(NSIDE, na[:, 0], na[:, 1], lonlat = True)
+                    _add_at(correction, np.concatenate([tp.T.ravel(), mp]), np.concatenate([-(c_bkg * tw.T).ravel(), np.full(mp.size, c_bkg)]))
             if keep_1h:
                 self.model_1h_map = np.array(correction[orig_map.size:])
                 correction = correction[:orig_map.size]
