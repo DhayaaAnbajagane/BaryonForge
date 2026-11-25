@@ -645,6 +645,10 @@ class BaryonifyShell(DefaultRunner):
         transport is not linear in the offset (its numerical diffusion goes as |u|), so the per-halo terms, with
         |u_h| summed over the halos overlapping a pixel, overcount the background's diffusion where offsets partly
         cancel. The exact transport of the background (linear in u) stays per halo. Default False.
+    cross_min_size : float, optional
+        The one-halo cross term is applied only to halos whose angular R200c is at least this many pixel sizes. Its
+        translation of the halo's one-halo profile by the other halos' offset at the pixel centre assumes the profile
+        is spread over pixels; for a halo within a pixel it is not consistent with the whole-pixel part. Default 0.
     correction_calibration : bool or dict, optional
         If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
         profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
@@ -680,7 +684,7 @@ class BaryonifyShell(DefaultRunner):
                  calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
                  correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2,
                  cross_transport = 'translate', cross_level = 2, correction_min_size = 0, correction_mass_fix = False,
-                 correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False):
+                 correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -709,6 +713,7 @@ class BaryonifyShell(DefaultRunner):
         self.correction_inner_pixels = float(correction_inner_pixels)
         self.correction_twohalo     = bool(correction_twohalo)
         self.correction_background_total = bool(correction_background_total)
+        self.cross_min_size         = float(cross_min_size)
 
         if model_correction:
             if subpixel_tracers:
@@ -1326,8 +1331,11 @@ class BaryonifyShell(DefaultRunner):
                         dQ -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, wQ), 1e-300))[hid] * wQ
                     W1      = 0.0 if parts == 'exact' else 1.0
                     dQ      = 0.0 * dQ if parts == 'whole' else dQ
+                    if self.cross_min_size > 0: #Only halos resolved by the pixels
+                        res = (c_R[hidx] / c_chi[hidx] >= self.cross_min_size * c_pixsize).astype(float)
+                        dQ  = dQ * res; W1 = W1 * res[:, None]
                     c_idx  += [pix, tp.ravel(), cp.ravel()] + ex_idx
-                    c_val  += [dQ, -W1 * (P1[:, None] * tw).ravel(), W1 * (P1[:, None] * cw).ravel()] + ex_val
+                    c_val  += [dQ, -(W1 * P1[:, None] * tw).ravel(), (W1 * P1[:, None] * cw).ravel()] + ex_val
                     if keep_1h: c_idx += [pix + orig_map.size]; c_val += [P1] #Diagnostics: the model one-halo mass map
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
