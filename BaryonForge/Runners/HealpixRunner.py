@@ -1444,7 +1444,7 @@ class BaryonifyShell(DefaultRunner):
                         #-Q0 div u' term). A point node would cross a pixel edge all at once, so that for |u'| below the node
                         #spacing the change would be quantized (erratic with the halo's position in its pixel). Each node is
                         #instead its cell's mass spread along a segment of length h (the cell size) in the direction of u'_c:
-                        #for each candidate pixel c (the node's own and its 8 neighbours), moving the segment by |u'_c| adds
+                        #for each candidate pixel c (the node's own, and those its stretches reach), moving the segment by |u'_c| adds
                         #the mass of its leading stretch [h/2, h/2 + |u'_c|] in c and removes that of its trailing stretch
                         #[-h/2, -h/2 + |u'_c|] in c (exact for any |u'_c|; each stretch by a 2-point midpoint rule): continuous
                         #and linear in u' for small u', a whole-cell move for large u', the point-node limit as h -> 0.
