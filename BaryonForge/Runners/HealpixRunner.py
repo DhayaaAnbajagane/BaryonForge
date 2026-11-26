@@ -681,8 +681,8 @@ class BaryonifyShell(DefaultRunner):
         a quarter pixel apart beyond, angles a quarter pixel apart; each node given to the pixel it is in) resolves
         how the transport moves mass within and around the pixel holding a halo smaller than it, at any resolution.
         The DMO and transported DMO profiles are integrated as their excess over the background (added exactly), and
-        the cross term's translation by u' is taken to second order from the pixel integrals of the gradient and
-        Hessian of the transported one-halo profile. Larger halos (resolved by the sub-pixel samples) keep them.
+        the cross term's translation of each pixel by its u' is done on the quadrature nodes (a node counts for a
+        pixel when moved by that pixel's u' it falls in it), so that thin features are translated whole. Larger halos (resolved by the sub-pixel samples) keep them.
         Default False.
     polar_max_size : float, optional
         Halos with R200c below this many pixels use the polar quadrature (correction_polar). Default 4.
@@ -1367,8 +1367,8 @@ class BaryonifyShell(DefaultRunner):
                 #Tables 0, 1 (DMO, transported DMO) are integrated as their excess over the halo's background b (their value at
                 #the largest radius), b c_area being added exactly per pixel. With
                 #`upair` (u' of each pair, unit-vector offsets): also tables 2, 3 (one-halo, transported one-halo) and the
-                #translation of table 3 by u', to second order: Qu - Q0 = -u'.G + u' H u' / 2 with G, H the pixel integrals
-                #of grad Q and of its Hessian. Returns a dict of per-pair masses (map units).
+                #translation of table 3 by each pixel's u' (Qu - Q0), with the nodes moved. Returns a dict of per-pair masses
+                #(map units).
                 cross = upair is not None
                 out   = {k: np.zeros(pix.size) for k in (['P0', 'Pb'] + (['P1', 'Q0', 'dQu'] if cross else []))}
                 uh, inv_h = np.unique(hidx, return_inverse = True)
@@ -1408,10 +1408,7 @@ class BaryonifyShell(DefaultRunner):
                         return (Mc(hi * xr) - Mc(lo * xr)) * c_R[hg]**2
                     m0, m1 = ring_mass(0), ring_mass(1)
                     if cross:
-                        S3 = tab(3, hg, lnx); m2, m3 = ring_mass(2), ring_mass(3)
-                        Qp, Qm = tab(3, hg, lnx + 0.05), tab(3, hg, lnx - 0.05)
-                        d1 = (Qp - Qm) / 0.1; d2 = (Qp - 2*S3 + Qm) / 0.0025                  #dQ/dlnr, d2Q/dlnr2
-                        Q1 = d1 / r; Q2 = (d2 - d1) / r**2                                     #Q', Q''
+                        m2, m3 = ring_mass(2), ring_mass(3)
                     #Nodes
                     nh    = np.repeat(np.arange(r.size), nt)                                   #node -> ring
                     j     = np.arange(nh.size) - np.repeat(np.cumsum(nt) - nt, nt)
@@ -1438,15 +1435,27 @@ class BaryonifyShell(DefaultRunner):
                     if cross:
                         out['P1'][sel] = acc(perring(m2)) * q_unit
                         out['Q0'][sel] = acc(perring(m3)) * q_unit
-                        rhat = -np.sin(r)[nh, None] * v[nh] + np.cos(r)[nh, None] * dirn       #radial direction at the node
-                        G    = np.stack([acc(Q1[nh] * rhat[:, a] * dA) for a in range(3)], axis = 1)
-                        Hm   = np.zeros((sel.size, 3, 3))
-                        for a in range(3):
-                            for b in range(a, 3):
-                                proj = (a == b) - q[:, a] * q[:, b] - rhat[:, a] * rhat[:, b]   #tangent, perpendicular to rhat
-                                Hm[:, a, b] = Hm[:, b, a] = acc((Q2[nh] * rhat[:, a] * rhat[:, b] + Q1[nh] / np.maximum(r[nh], 1e-12) * proj) * dA)
-                        u = upair[sel]
-                        out['dQu'][sel] = (-np.einsum('ni,ni->n', u, G) + 0.5 * np.einsum('ni,nij,nj->n', u, Hm, u)) * unit
+                        #Translation of the transported one-halo mass by each pixel's u' (as the sub-sampled pixel averages:
+                        #Qu(p) = mass of Q in the pixel p translated by -u'_p): a node (carrying its exact ring mass, so thin
+                        #features are moved whole) counts for each candidate pixel c (its own and the 8 neighbours) with
+                        #x + u'_c in c. The compression by u' is the separate -Q0 div u' term.
+                        upix = np.zeros((uk.size, 3)); upix[loc[ok]] = upair[sel][ok]          #u' by (halo, pixel) key
+                        hk   = rh[nh].astype(np.int64) * npx
+                        cand = np.vstack([npix_[None, :], hp.get_all_neighbours(NSIDE, npix_)])  #(9, nodes), -1 if none
+                        wq   = perring(m3); Qkeys, Qw = [], []
+                        for c in cand:
+                            valid = c >= 0
+                            kk = hk + np.where(valid, c, 0)
+                            ll = np.clip(np.searchsorted(uk, kk), 0, uk.size - 1)
+                            uc = np.where((valid & (uk[ll] == kk))[:, None], upix[ll], 0.0)
+                            qq = q + uc; qq /= np.linalg.norm(qq, axis = 1)[:, None]
+                            hit = valid & (hp.vec2pix(NSIDE, qq[:, 0], qq[:, 1], qq[:, 2]) == c)
+                            Qkeys.append(kk[hit]); Qw.append(wq[hit])
+                        Qkeys, Qw = np.concatenate(Qkeys), np.concatenate(Qw)
+                        uk2, ik2 = np.unique(Qkeys, return_inverse = True)
+                        l2  = np.clip(np.searchsorted(uk2, pk), 0, max(uk2.size - 1, 0)); ok2 = (uk2.size > 0) & (uk2[l2] == pk) if uk2.size else np.zeros(pk.size, dtype = bool)
+                        Qu  = np.where(ok2, np.bincount(ik2, weights = Qw, minlength = uk2.size)[l2], 0.0) * q_unit if uk2.size else np.zeros(pk.size)
+                        out['dQu'][sel] = Qu - out['Q0'][sel]
                 return out
 
             #The correction's pairs extend 1.5 pixels beyond the cutout: the displacement applied at its edge (small but
