@@ -1461,10 +1461,10 @@ class BaryonifyShell(DefaultRunner):
                             uc  = upix[ll[idx]]; un = np.linalg.norm(uc, axis = 1)
                             mv  = un > 0; idx, uc, un = idx[mv], uc[mv], un[mv]
                             if idx.size == 0: continue
-                            uh  = uc / un[:, None]; h = hn[idx]; g = np.zeros(idx.size)
+                            ud  = uc / un[:, None]; h = hn[idx]; g = np.zeros(idx.size)
                             for f in (0.25, 0.75):
                                 for s0, sg in ((0.5, 1.0), (-0.5, -1.0)):
-                                    pp = q[idx] + (s0 * h + f * un)[:, None] * uh; pp /= np.linalg.norm(pp, axis = 1)[:, None]
+                                    pp = q[idx] + (s0 * h + f * un)[:, None] * ud; pp /= np.linalg.norm(pp, axis = 1)[:, None]
                                     g += 0.5 * sg * (hp.vec2pix(NSIDE, pp[:, 0], pp[:, 1], pp[:, 2]) == c[idx])
                             Qkeys.append(kk[idx]); Qw.append(wq[idx] * (un / h) * g)
                         Qkeys = np.concatenate(Qkeys) if Qkeys else np.zeros(0, dtype = np.int64)
