@@ -1453,23 +1453,36 @@ class BaryonifyShell(DefaultRunner):
                         ntc  = np.maximum(ntmin, np.ceil(2*np.pi * r / du)).astype(int)
                         nhc, q, npix_ = ring_nodes(ntc)
                         hk   = rh[nhc].astype(np.int64) * npx
-                        cand = np.vstack([npix_[None, :], hp.get_all_neighbours(NSIDE, npix_)])  #(9, nodes), -1 if none
                         wq   = (m3 / ntc)[nhc]; hn = np.maximum(dr, 2*np.pi * r / ntc)[nhc]  #node mass, segment length
-                        Qkeys, Qw = [], []
-                        for c in cand:
-                            kk  = hk + np.where(c >= 0, c, 0)
-                            ll  = np.clip(np.searchsorted(uk, kk), 0, uk.size - 1)
-                            idx = np.where((c >= 0) & (uk[ll] == kk))[0]
-                            if idx.size == 0: continue
-                            uc  = upix[ll[idx]]; un = np.linalg.norm(uc, axis = 1)
-                            mv  = un > 0; idx, uc, un = idx[mv], uc[mv], un[mv]
-                            if idx.size == 0: continue
-                            ud  = uc / un[:, None]; h = hn[idx]; g = np.zeros(idx.size)
+                        def lookup(c, idx):   #u' of candidate pixels c (of the nodes idx): keys, u', found
+                            kk = hk[idx] + c; ll = np.clip(np.searchsorted(uk, kk), 0, uk.size - 1)
+                            return kk, upix[ll], uk[ll] == kk
+                        def stretches(idx, uc):   #pixels of the stretch midpoints (lead, trail at 1/4, 3/4 of |u'|), |u'| / h
+                            un = np.linalg.norm(uc, axis = 1); ud = uc / un[:, None]; h = hn[idx]; P = []
                             for f in (0.25, 0.75):
-                                for s0, sg in ((0.5, 1.0), (-0.5, -1.0)):
+                                for s0 in (0.5, -0.5):
                                     pp = q[idx] + (s0 * h + f * un)[:, None] * ud; pp /= np.linalg.norm(pp, axis = 1)[:, None]
-                                    g += 0.5 * sg * (hp.vec2pix(NSIDE, pp[:, 0], pp[:, 1], pp[:, 2]) == c[idx])
-                            Qkeys.append(kk[idx]); Qw.append(wq[idx] * (un / h) * g)
+                                    P.append(hp.vec2pix(NSIDE, pp[:, 0], pp[:, 1], pp[:, 2]))
+                            return np.stack(P, axis = 1), un / h
+                        sgn  = np.array([0.5, -0.5, 0.5, -0.5])
+                        Qkeys, Qw = [], []
+                        #Candidates: the node's own pixel (with its u'), and any other pixel a stretch midpoint reaches with
+                        #that u' (re-evaluated with its own u'_c; a pixel reached only through u'_c - u'_own is missed, a
+                        #second-order omission). Nodes whose stretches stay in their own pixel contribute nothing.
+                        idx0 = np.arange(nhc.size); kk0, u0, f0 = lookup(npix_, idx0)
+                        f0  &= np.any(u0 != 0, axis = 1); idx0, kk0, u0 = idx0[f0], kk0[f0], u0[f0]
+                        P0, a0 = stretches(idx0, u0)
+                        Qkeys.append(kk0); Qw.append(wq[idx0] * a0 * ((P0 == npix_[idx0, None]) * sgn).sum(axis = 1))
+                        for k in range(4):
+                            ck  = P0[:, k]; new = ck != npix_[idx0]
+                            for jj in range(k): new &= ck != P0[:, jj]
+                            idx = idx0[new]; ck = ck[new]
+                            if idx.size == 0: continue
+                            kk, uc, fc = lookup(ck, idx); fc &= np.any(uc != 0, axis = 1)
+                            idx, ck, kk, uc = idx[fc], ck[fc], kk[fc], uc[fc]
+                            if idx.size == 0: continue
+                            P, a = stretches(idx, uc)
+                            Qkeys.append(kk); Qw.append(wq[idx] * a * ((P == ck[:, None]) * sgn).sum(axis = 1))
                         Qkeys = np.concatenate(Qkeys) if Qkeys else np.zeros(0, dtype = np.int64)
                         Qw    = np.concatenate(Qw) if Qw else np.zeros(0)
                         if Qkeys.size:
