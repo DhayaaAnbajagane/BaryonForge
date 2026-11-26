@@ -1393,7 +1393,11 @@ class BaryonifyShell(DefaultRunner):
                     rh    = np.repeat(np.arange(nb), nr)                                       #ring -> local halo
                     lo    = np.concatenate([e[:-1] for e in edges]); hi = np.concatenate([e[1:] for e in edges])
                     r     = np.where(lo > 0, np.sqrt(lo * hi), 0.5 * hi); dr = hi - lo           #ring radius, width
-                    nt    = np.maximum(ntmin, np.ceil(2*np.pi * r / du)).astype(int)
+                    #Angles: a quarter pixel apart on the uniform rings; on the (narrower) log-spaced rings, which carry the
+                    #core's mass, a sixteenth of a pixel, since a ring crossing a pixel edge is split between the pixels
+                    #to within one node's mass (ring mass / nt), whatever its radius
+                    dang  = np.where(dr < 0.999 * du, getattr(self, '_polar_dt_log', 0.25) * du, du)
+                    nt    = np.maximum(ntmin, np.ceil(2*np.pi * r / dang)).astype(int)
                     hg    = hb[rh]
                     lnx   = np.log(r * c_chi[hg] / c_R[hg])
                     bkg   = tab(0, hb, np.full(nb, lnxg[-1]))[rh]
@@ -1436,26 +1440,39 @@ class BaryonifyShell(DefaultRunner):
                         out['P1'][sel] = acc(perring(m2)) * q_unit
                         out['Q0'][sel] = acc(perring(m3)) * q_unit
                         #Translation of the transported one-halo mass by each pixel's u' (as the sub-sampled pixel averages:
-                        #Qu(p) = mass of Q in the pixel p translated by -u'_p): a node (carrying its exact ring mass, so thin
-                        #features are moved whole) counts for each candidate pixel c (its own and the 8 neighbours) with
-                        #x + u'_c in c. The compression by u' is the separate -Q0 div u' term.
+                        #Qu(p) = mass of Q in the pixel p translated by -u'_p; the compression by u' is the separate
+                        #-Q0 div u' term). A point node would cross a pixel edge all at once, so that for |u'| below the node
+                        #spacing the change would be quantized (erratic with the halo's position in its pixel). Each node is
+                        #instead its cell's mass spread along a segment of length h (the cell size) in the direction of u'_c:
+                        #for each candidate pixel c (the node's own and its 8 neighbours), moving the segment by |u'_c| adds
+                        #the mass of its leading stretch [h/2, h/2 + |u'_c|] in c and removes that of its trailing stretch
+                        #[-h/2, -h/2 + |u'_c|] in c (exact for any |u'_c|; each stretch by a 2-point midpoint rule): continuous
+                        #and linear in u' for small u', a whole-cell move for large u', the point-node limit as h -> 0.
                         upix = np.zeros((uk.size, 3)); upix[loc[ok]] = upair[sel][ok]          #u' by (halo, pixel) key
                         hk   = rh[nh].astype(np.int64) * npx
                         cand = np.vstack([npix_[None, :], hp.get_all_neighbours(NSIDE, npix_)])  #(9, nodes), -1 if none
-                        wq   = perring(m3); Qkeys, Qw = [], []
+                        wq   = perring(m3); hn = np.maximum(dr, 2*np.pi * r / nt)[nh]       #node mass, segment length
+                        Qkeys, Qw = [], []
                         for c in cand:
-                            valid = c >= 0
-                            kk = hk + np.where(valid, c, 0)
-                            ll = np.clip(np.searchsorted(uk, kk), 0, uk.size - 1)
-                            uc = np.where((valid & (uk[ll] == kk))[:, None], upix[ll], 0.0)
-                            qq = q + uc; qq /= np.linalg.norm(qq, axis = 1)[:, None]
-                            hit = valid & (hp.vec2pix(NSIDE, qq[:, 0], qq[:, 1], qq[:, 2]) == c)
-                            Qkeys.append(kk[hit]); Qw.append(wq[hit])
-                        Qkeys, Qw = np.concatenate(Qkeys), np.concatenate(Qw)
-                        uk2, ik2 = np.unique(Qkeys, return_inverse = True)
-                        l2  = np.clip(np.searchsorted(uk2, pk), 0, max(uk2.size - 1, 0)); ok2 = (uk2.size > 0) & (uk2[l2] == pk) if uk2.size else np.zeros(pk.size, dtype = bool)
-                        Qu  = np.where(ok2, np.bincount(ik2, weights = Qw, minlength = uk2.size)[l2], 0.0) * q_unit if uk2.size else np.zeros(pk.size)
-                        out['dQu'][sel] = Qu - out['Q0'][sel]
+                            kk  = hk + np.where(c >= 0, c, 0)
+                            ll  = np.clip(np.searchsorted(uk, kk), 0, uk.size - 1)
+                            idx = np.where((c >= 0) & (uk[ll] == kk))[0]
+                            if idx.size == 0: continue
+                            uc  = upix[ll[idx]]; un = np.linalg.norm(uc, axis = 1)
+                            mv  = un > 0; idx, uc, un = idx[mv], uc[mv], un[mv]
+                            if idx.size == 0: continue
+                            uh  = uc / un[:, None]; h = hn[idx]; g = np.zeros(idx.size)
+                            for f in (0.25, 0.75):
+                                for s0, sg in ((0.5, 1.0), (-0.5, -1.0)):
+                                    pp = q[idx] + (s0 * h + f * un)[:, None] * uh; pp /= np.linalg.norm(pp, axis = 1)[:, None]
+                                    g += 0.5 * sg * (hp.vec2pix(NSIDE, pp[:, 0], pp[:, 1], pp[:, 2]) == c[idx])
+                            Qkeys.append(kk[idx]); Qw.append(wq[idx] * (un / h) * g)
+                        Qkeys = np.concatenate(Qkeys) if Qkeys else np.zeros(0, dtype = np.int64)
+                        Qw    = np.concatenate(Qw) if Qw else np.zeros(0)
+                        if Qkeys.size:
+                            uk2, ik2 = np.unique(Qkeys, return_inverse = True)
+                            l2  = np.clip(np.searchsorted(uk2, pk), 0, uk2.size - 1)
+                            out['dQu'][sel] = np.where(uk2[l2] == pk, np.bincount(ik2, weights = Qw, minlength = uk2.size)[l2], 0.0) * q_unit
                 return out
 
             #The correction's pairs extend 1.5 pixels beyond the cutout: the displacement applied at its edge (small but
