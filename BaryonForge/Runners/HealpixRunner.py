@@ -660,6 +660,27 @@ class BaryonifyShell(DefaultRunner):
         displacement fields vary within it. Default 'center'.
     cross_field_level : int, optional
         Sub-pixel level of the averages for cross_field = 'average'. Default 3.
+    correction_richardson : bool, optional
+        If True, the sub-sampled pixel averages of the model profiles (4^`correction_level` child-centre samples) are
+        Richardson-extrapolated with those at the level below, (4 P_L - P_(L-1)) / 3: the child-centre (midpoint)
+        average has an error ~ h^2 (curvature of the profile), which is not small for the cuspy DMO profile in the pixel
+        holding the halo when the halo is about a pixel in size (eg. +0.7% of that pixel's mass at level 3 for
+        R200c = 0.75 pixel), and over-estimates the mass the whole-pixel transport moves out of it. Default False.
+    correction_adaptive_level : bool, optional
+        If True, the pixels within max(2.5 R200c, 1 pixel) of a halo are pixel-averaged with sub-samples spaced by
+        ~`correction_adaptive_spacing` R200c (level ceil(log2(pixel / spacing)), between `correction_level` and 6), the others with
+        `correction_level`. For a halo smaller than the pixel the transport moves mass within the pixel holding it on
+        scales of R200c, which a fixed level does not resolve (eg. at level 3 the centre of a halo of 0.3 pixel keeps
+        ~24% too much of the mass it loses). Default False.
+    correction_adaptive_spacing : float, optional
+        Target sample spacing of correction_adaptive_level, in units of R200c. Default 0.1.
+    correction_polar : bool, optional
+        If True, for halos with R200c below 1.5 pixels, the own term's pixel masses (untransported and transported model
+        profiles) in the pixels within max(2.5 R200c, 1 pixel) of the halo are computed exactly with a polar quadrature
+        centred on the halo (96 log-spaced radii from 1e-3 R200c, 64 angles; each node given to the pixel it is in)
+        rather than by sub-sampling each pixel: the profiles are radial about the halo, so one grid gives all these
+        pixels, resolving how the transport moves mass within the pixel holding the halo (which a fixed sub-pixel level
+        does not) at a small cost. Default False.
     cross_field_radius : float, optional
         For cross_field = 'average': each halo's displacement and divergence are averaged over sub-samples in the pixels
         within this many R200c of it (where its field varies within a pixel) or within `correction_inner_pixels`,
@@ -700,7 +721,8 @@ class BaryonifyShell(DefaultRunner):
                  correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2,
                  cross_transport = 'translate', cross_level = 2, correction_min_size = 0, correction_mass_fix = False,
                  correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0,
-                 cross_field = 'center', cross_field_level = 3, cross_field_radius = 3):
+                 cross_field = 'center', cross_field_level = 3, cross_field_radius = 3, correction_richardson = False,
+                 correction_adaptive_level = False, correction_adaptive_spacing = 0.1, correction_polar = False):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -733,6 +755,10 @@ class BaryonifyShell(DefaultRunner):
         self.cross_field            = cross_field
         self.cross_field_level      = int(cross_field_level)
         self.cross_field_radius     = float(cross_field_radius)
+        self.correction_richardson  = bool(correction_richardson)
+        self.correction_adaptive_level = bool(correction_adaptive_level)
+        self.correction_adaptive_spacing = float(correction_adaptive_spacing)
+        self.correction_polar       = bool(correction_polar)
 
         if model_correction:
             if subpixel_tracers:
@@ -1292,7 +1318,13 @@ class BaryonifyShell(DefaultRunner):
         if self.model_correction:
             lnMg, zg, lnxg, tabs = c_grids
             def pixel_average(pix, hidx, lvl, k, shift = None):
-                #Pixel average of table k, optionally of the profile translated by `shift` (unit-vector offsets, per pixel)
+                #Pixel average of table k, optionally of the profile translated by `shift` (unit-vector offsets, per pixel);
+                #Richardson-extrapolated with the level below if correction_richardson (the midpoint error is ~ 4^-level)
+                if self.correction_richardson and lvl >= 1:
+                    return (4 * pixel_average_level(pix, hidx, lvl, k, shift) - pixel_average_level(pix, hidx, lvl - 1, k, shift)) / 3
+                return pixel_average_level(pix, hidx, lvl, k, shift)
+
+            def pixel_average_level(pix, hidx, lvl, k, shift = None):
                 n_ch  = 4**lvl
                 child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
                 cv    = np.stack(hp.pix2vec(NSIDE * 2**lvl, child, nest = True), axis = 1)
@@ -1309,6 +1341,50 @@ class BaryonifyShell(DefaultRunner):
 
             c_pixsize = np.sqrt(c_area)
             c_use     = c_R / c_chi >= self.correction_min_size * c_pixsize #Halos resolved enough to be corrected
+            p_nr, p_nt = 96, 64                                              #polar quadrature: radial and angular nodes
+            def polar_integrals(pix, hidx):
+                #Pixel masses of tables 0 and 1 for (pixel, halo) pairs, from a polar grid centred on each halo: radii
+                #log-spaced from 1e-3 R200c to (the farthest pair's pixel centre + 0.8 pixel, so its pixels are covered),
+                #p_nt angles (staggered by half a step between rings); each node's mass, Sigma r^2 dlnr dtheta, is given
+                #to the pixel it falls in. The disc inside the first radius is given to the halo's pixel. Vectorized over
+                #halos, in batches.
+                out0, out1 = np.zeros(pix.size), np.zeros(pix.size)
+                uh, inv_h  = np.unique(hidx, return_inverse = True)
+                npx  = 12 * NSIDE**2
+                pv   = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
+                dist = np.arccos(np.clip(np.einsum('ij,ij->i', pv, H['vec'][hidx]), -1, 1))
+                rmax = np.zeros(uh.size); np.maximum.at(rmax, inv_h, dist); rmax += 0.8 * c_pixsize
+                th0  = 2*np.pi * (np.arange(p_nt)[None, :] + 0.5 * (np.arange(p_nr)[:, None] % 2)) / p_nt       #(nr, nt)
+                for b0 in range(0, uh.size, 400):
+                    hb   = uh[b0:b0 + 400]; nb = hb.size
+                    v    = H['vec'][hb]
+                    Rang = c_R[hb] / c_chi[hb]
+                    lnr  = np.log(1e-3 * Rang)[:, None] + (np.log(rmax[b0:b0 + 400] / (1e-3 * Rang)))[:, None] * np.linspace(0, 1, p_nr + 1)[None, :]
+                    dl   = lnr[:, 1] - lnr[:, 0]
+                    r    = np.exp(0.5 * (lnr[:, 1:] + lnr[:, :-1]))                                            #(nb, nr)
+                    pts  = [np.repeat(np.log(H['M'][hb]), p_nr), np.repeat(1/H['a'][hb] - 1, p_nr), np.log((r * (c_chi[hb] / c_R[hb])[:, None]).ravel())]
+                    S    = [np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), pts)).reshape(nb, p_nr) for k in (0, 1)]
+                    ref  = np.where(np.abs(v[:, 2:3]) < 0.9, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
+                    e1   = np.cross(v, ref); e1 /= np.linalg.norm(e1, axis = 1)[:, None]; e2 = np.cross(v, e1)
+                    cr, sr = np.cos(r)[..., None], np.sin(r)[..., None]                                        #(nb, nr, 1)
+                    ct, st = np.cos(th0)[None], np.sin(th0)[None]                                               #(1, nr, nt)
+                    q    = (cr[..., None] * v[:, None, None, :] + sr[..., None] * (ct[..., None] * e1[:, None, None, :] + st[..., None] * e2[:, None, None, :]))
+                    npix_ = hp.vec2pix(NSIDE, q[..., 0].ravel(), q[..., 1].ravel(), q[..., 2].ravel())
+                    dA   = np.broadcast_to((r**2 * dl[:, None] * 2*np.pi / p_nt)[..., None], (nb, p_nr, p_nt)).ravel()
+                    unit = np.repeat(c_chi[hb]**2 * q_unit, p_nr * p_nt)
+                    hl   = np.repeat(np.arange(nb), p_nr * p_nt)
+                    cen  = hp.vec2pix(NSIDE, v[:, 0], v[:, 1], v[:, 2])
+                    keys = np.concatenate([hl.astype(np.int64) * npx + npix_, np.arange(nb, dtype = np.int64) * npx + cen])
+                    uk, ik = np.unique(keys, return_inverse = True)
+                    sel  = np.where((inv_h >= b0) & (inv_h < b0 + nb))[0]
+                    pk   = (inv_h[sel] - b0).astype(np.int64) * npx + pix[sel]
+                    loc  = np.clip(np.searchsorted(uk, pk), 0, uk.size - 1); ok = uk[loc] == pk
+                    for k, o in ((0, out0), (1, out1)):
+                        w = np.concatenate([np.repeat(S[k].ravel(), p_nt) * dA * unit, S[k][:, 0] * np.pi * r[:, 0]**2 * c_chi[hb]**2 * q_unit])
+                        m = np.bincount(ik, weights = w, minlength = uk.size)
+                        o[sel] = np.where(ok, m[loc], 0.0)
+                return out0, out1
+
             def chunk_correction(halos):
                 pix, hid = self._chunk_pixels(halos, H, NSIDE, min_pixels = 4)
                 if self.correction_min_size > 0:
@@ -1319,11 +1395,25 @@ class BaryonifyShell(DefaultRunner):
                 hidx  = np.asarray(halos)[hid]
                 ang   = np.arccos(np.clip(x*H['vec'][hidx, 0] + y*H['vec'][hidx, 1] + z*H['vec'][hidx, 2], -1, 1))
                 inner = (ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]) | (ang < self.correction_inner_pixels * c_pixsize)
+                #Sub-pixel sampling level of each pair: correction_level in the inner pixels (0 outside); with
+                #correction_adaptive_level, finer in the pixels within max(2.5 R200c, 1 pixel) of a halo that is small
+                #compared with the pixel (sample spacing ~ correction_adaptive_spacing R200c, at most level 6)
+                lv = np.where(inner, c_lvl, 0)
+                if self.correction_adaptive_level:
+                    Rang = c_R[hidx] / c_chi[hidx]
+                    lv_a = np.clip(np.ceil(np.log2(c_pixsize / (self.correction_adaptive_spacing * Rang))), c_lvl, 6).astype(int)
+                    lv   = np.where(inner & (ang < np.maximum(2.5 * Rang, c_pixsize)), lv_a, lv)
+                groups = [(np.where(lv == L)[0], int(L)) for L in np.unique(lv)]
                 P0, Pb = np.zeros(pix.size), np.zeros(pix.size)
-                for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
+                for sel, lvl in groups:
                     if sel.size == 0: continue
                     P0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 0)
                     Pb[sel] = pixel_average(pix[sel], hidx[sel], lvl, 1)
+                if self.correction_polar: #Exact pixel integrals near halos smaller than the pixel scale (polar quadrature)
+                    core = np.where(inner & (c_R[hidx] / c_chi[hidx] < 1.5 * c_pixsize)
+                                    & (ang < np.maximum(2.5 * c_R[hidx] / c_chi[hidx], c_pixsize)))[0]
+                    if core.size > 0:
+                        P0[core], Pb[core] = polar_integrals(pix[core], hidx[core])
                 I     = I_shell[hidx] if I_shell is not None else 1.0
                 #Whole-pixel transport of P0 by this halo's offset (pixels with no offset stay in place, as for the map)
                 moved = np.any(own != 0, axis = 1)
@@ -1347,7 +1437,7 @@ class BaryonifyShell(DefaultRunner):
                     else:
                         u_x = u
                     P1, Q0, Qu = np.zeros(pix.size), np.zeros(pix.size), np.zeros(pix.size)
-                    for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
+                    for sel, lvl in groups:
                         if sel.size == 0: continue
                         P1[sel] = pixel_average(pix[sel], hidx[sel], lvl, 2)
                         Q0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3)

@@ -599,6 +599,11 @@ def test_model_correction_recovers_exact_model_halo():
     print('plain', plain, 'corrected (level 0, 1, 2)', errs)
     assert errs[2] < 0.1 * plain
     assert errs[2] <= errs[1] <= errs[0] * 1.0001
+    #Adaptive sampling level (finer sub-samples near the halo) is at least as accurate as the fixed level
+    adaptive = err(run(model_correction=True, correction_epsilon=4, correction_level=2, correction_adaptive_level=True,
+                       correction_adaptive_spacing=0.05))
+    print('adaptive level', adaptive)
+    assert adaptive <= errs[2] * 1.0001
 
     #Calibrated profile: f = 1 reproduces the model correction, and a fit on this map (the model halo) keeps it accurate
     base = run(model_correction=True, correction_epsilon=4, correction_level=2)
