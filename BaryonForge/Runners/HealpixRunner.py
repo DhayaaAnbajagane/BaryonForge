@@ -1413,17 +1413,17 @@ class BaryonifyShell(DefaultRunner):
                     m0, m1 = ring_mass(0), ring_mass(1)
                     if cross:
                         m2, m3 = ring_mass(2), ring_mass(3)
-                    #Nodes
-                    nh    = np.repeat(np.arange(r.size), nt)                                   #node -> ring
-                    j     = np.arange(nh.size) - np.repeat(np.cumsum(nt) - nt, nt)
-                    th    = 2*np.pi * (j + 0.5 * (np.arange(r.size) % 2)[nh]) / nt[nh]
+                    #Nodes (nt per ring, staggered between rings)
                     v     = H['vec'][hg]
                     ref   = np.where(np.abs(v[:, 2:3]) < 0.9, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
                     e1    = np.cross(v, ref); e1 /= np.linalg.norm(e1, axis = 1)[:, None]; e2 = np.cross(v, e1)
-                    ct, st = np.cos(th)[:, None], np.sin(th)[:, None]
-                    dirn  = ct * e1[nh] + st * e2[nh]
-                    q     = np.cos(r)[nh, None] * v[nh] + np.sin(r)[nh, None] * dirn
-                    npix_ = hp.vec2pix(NSIDE, q[:, 0], q[:, 1], q[:, 2])
+                    def ring_nodes(ntv):
+                        nh_ = np.repeat(np.arange(r.size), ntv)                                #node -> ring
+                        j   = np.arange(nh_.size) - np.repeat(np.cumsum(ntv) - ntv, ntv)
+                        th  = 2*np.pi * (j + 0.5 * (np.arange(r.size) % 2)[nh_]) / ntv[nh_]
+                        q_  = np.cos(r)[nh_, None] * v[nh_] + np.sin(r)[nh_, None] * (np.cos(th)[:, None] * e1[nh_] + np.sin(th)[:, None] * e2[nh_])
+                        return nh_, q_, hp.vec2pix(NSIDE, q_[:, 0], q_[:, 1], q_[:, 2])
+                    nh, q, npix_ = ring_nodes(nt)
                     dA    = (np.sin(r) * dr * 2*np.pi / nt)[nh]
                     keys  = rh[nh].astype(np.int64) * npx + npix_
                     uk, ik = np.unique(keys, return_inverse = True)
@@ -1448,10 +1448,13 @@ class BaryonifyShell(DefaultRunner):
                         #the mass of its leading stretch [h/2, h/2 + |u'_c|] in c and removes that of its trailing stretch
                         #[-h/2, -h/2 + |u'_c|] in c (exact for any |u'_c|; each stretch by a 2-point midpoint rule): continuous
                         #and linear in u' for small u', a whole-cell move for large u', the point-node limit as h -> 0.
+                        #The segments smooth the translation, so it takes the coarser nodes (a quarter pixel apart on all rings).
                         upix = np.zeros((uk.size, 3)); upix[loc[ok]] = upair[sel][ok]          #u' by (halo, pixel) key
-                        hk   = rh[nh].astype(np.int64) * npx
+                        ntc  = np.maximum(ntmin, np.ceil(2*np.pi * r / du)).astype(int)
+                        nhc, q, npix_ = ring_nodes(ntc)
+                        hk   = rh[nhc].astype(np.int64) * npx
                         cand = np.vstack([npix_[None, :], hp.get_all_neighbours(NSIDE, npix_)])  #(9, nodes), -1 if none
-                        wq   = perring(m3); hn = np.maximum(dr, 2*np.pi * r / nt)[nh]       #node mass, segment length
+                        wq   = (m3 / ntc)[nhc]; hn = np.maximum(dr, 2*np.pi * r / ntc)[nhc]  #node mass, segment length
                         Qkeys, Qw = [], []
                         for c in cand:
                             kk  = hk + np.where(c >= 0, c, 0)
