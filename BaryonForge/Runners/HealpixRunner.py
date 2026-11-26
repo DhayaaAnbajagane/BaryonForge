@@ -649,6 +649,21 @@ class BaryonifyShell(DefaultRunner):
         The one-halo cross term is applied only to halos whose angular R200c is at least this many pixel sizes. Its
         translation of the halo's one-halo profile by the other halos' offset at the pixel centre assumes the profile
         is spread over pixels; for a halo within a pixel it is not consistent with the whole-pixel part. Default 0.
+    cross_field : str, optional
+        The other halos' displacement u' used in the exact part of the one-halo cross term (the whole-pixel part always
+        uses the pixel-centre offsets, as the whole-pixel transport does). 'center': u' at the pixel centre and div u'
+        from a least-squares gradient over the neighbouring pixels. 'average': the pixel averages of u' and of div u'
+        (to first order, the exact change of a pixel's mass is -int div(Q u') dA = -<u'>.int grad Q - Q int div u' when
+        either Q or u' is smooth over the pixel). Each halo's displacement and its analytic divergence, du/dr + u/r,
+        are averaged over 4^`cross_field_level` sub-samples in the pixels within `cross_field_radius` R200c of the halo
+        (or within `correction_inner_pixels`) and taken at the centre elsewhere, and summed over halos. This matters when u' comes from halos within a pixel, whose
+        displacement fields vary within it. Default 'center'.
+    cross_field_level : int, optional
+        Sub-pixel level of the averages for cross_field = 'average'. Default 3.
+    cross_field_radius : float, optional
+        For cross_field = 'average': each halo's displacement and divergence are averaged over sub-samples in the pixels
+        within this many R200c of it (where its field varies within a pixel) or within `correction_inner_pixels`,
+        and taken at the pixel centre elsewhere. Default 3.
     correction_calibration : bool or dict, optional
         If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
         profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
@@ -684,7 +699,8 @@ class BaryonifyShell(DefaultRunner):
                  calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
                  correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2,
                  cross_transport = 'translate', cross_level = 2, correction_min_size = 0, correction_mass_fix = False,
-                 correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0):
+                 correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0,
+                 cross_field = 'center', cross_field_level = 3, cross_field_radius = 3):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -714,6 +730,9 @@ class BaryonifyShell(DefaultRunner):
         self.correction_twohalo     = bool(correction_twohalo)
         self.correction_background_total = bool(correction_background_total)
         self.cross_min_size         = float(cross_min_size)
+        self.cross_field            = cross_field
+        self.cross_field_level      = int(cross_field_level)
+        self.cross_field_radius     = float(cross_field_radius)
 
         if model_correction:
             if subpixel_tracers:
@@ -1052,10 +1071,11 @@ class BaryonifyShell(DefaultRunner):
 
 
     @staticmethod
-    def _pair_divergence(NSIDE, pix, hidx, u, vec):
+    def _pair_divergence(NSIDE, pix, hidx, u, vec, return_gradient = False):
         """
         Divergence (on the unit sphere) of the per-pair offset field `u` (rows, unit-vector shifts) at each (halo, pixel)
-        pair, from a least-squares fit of u over the pixel's 8 neighbours that are pairs of the same halo.
+        pair, from a least-squares fit of u over the pixel's 8 neighbours that are pairs of the same halo. With
+        `return_gradient`, also the fitted gradient (rows: d u / d vec, 3x3 per pair).
         """
 
         npix = 12 * NSIDE**2
@@ -1076,7 +1096,9 @@ class BaryonifyShell(DefaultRunner):
         A   += np.einsum('ni,nj->nij', vec, vec) * (tr / 2)[:, None, None] + (1e-6 * tr + (tr == 0))[:, None, None] * np.eye(3)[None]
         G    = np.einsum('nij,njk->nik', B, np.linalg.inv(A))
         div  = np.trace(G, axis1 = 1, axis2 = 2) - np.einsum('ni,nij,nj->n', vec, G, vec)
-        return np.where(ok.sum(axis = 0) >= 3, div, 0.0)
+        good = ok.sum(axis = 0) >= 3
+        if return_gradient: return np.where(good, div, 0.0), np.where(good[:, None, None], G, 0.0)
+        return np.where(good, div, 0.0)
 
 
     @staticmethod
@@ -1198,6 +1220,35 @@ class BaryonifyShell(DefaultRunner):
             #unit vector of the pixel: the unit vector of the new position minus the original unit vector
             return _unit_vector_shift(x, y, z, pos, diff, r_sep, np.asarray(disp, dtype = float))
 
+        def own_field(halos, hid, x, y, z):
+            #Offsets (as `offsets`) and the divergence of the halo's displacement field, d disp/dr + disp/r (2D radial field)
+            r_sep, pos, diff = _pair_geometry(x, y, z, hid, np.ascontiguousarray(H['vec'][halos]), H['D'][halos], True)
+            a  = H['a'][halos][hid]
+            dr = 1e-3 * r_sep + 1e-12
+            d0 = np.asarray(self._evaluate(self.model, 'displacement', cosmo, r_sep/a, hid, halos, H), dtype = float) * a
+            d1 = np.asarray(self._evaluate(self.model, 'displacement', cosmo, (r_sep + dr)/a, hid, halos, H), dtype = float) * a
+            if I_shell is not None: d0, d1 = d0 * I_shell[halos][hid], d1 * I_shell[halos][hid]
+            div = np.where(r_sep > 0, (d1 - d0) / dr + d0 / np.where(r_sep > 0, r_sep, 1), 0.0)
+            return _unit_vector_shift(x, y, z, pos, diff, r_sep, d0), np.nan_to_num(div)
+
+        f_avg = self.model_correction and self.correction_cross and self.cross_field == 'average'
+        if f_avg:
+            f_pixsize = np.sqrt(4*np.pi / orig_map.size)
+        def field_average(halos, hid, pix, x, y, z):
+            #Pixel averages of each pair's own offset and divergence: over sub-samples in the inner pixels, else at the centre
+            hidx  = np.asarray(halos)[hid]
+            ang   = np.arccos(np.clip(x*H['vec'][hidx, 0] + y*H['vec'][hidx, 1] + z*H['vec'][hidx, 2], -1, 1))
+            inner = np.where((ang * c_chi[hidx] < self.cross_field_radius * c_R[hidx]) | (ang < self.correction_inner_pixels * f_pixsize))[0]
+            off, div = own_field(halos, hid, x, y, z)
+            if inner.size > 0:
+                L     = self.cross_field_level; n_ch = 4**L
+                child = (hp.ring2nest(NSIDE, pix[inner])[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
+                cv    = np.stack(hp.pix2vec(NSIDE * 2**L, child, nest = True), axis = 1)
+                o, d  = own_field(halos, np.repeat(hid[inner], n_ch), *[cv[:, i].copy() for i in range(3)])
+                #The sub-samples' offsets are shifts of their own unit vectors; as a field on the pixel, average them
+                off[inner] = o.reshape(inner.size, n_ch, 3).mean(axis = 1); div[inner] = d.reshape(inner.size, n_ch).mean(axis = 1)
+            return off, div
+
         def chunk_offsets(halos):
 
             #If there are less than 4 pixels in a cutout, use the 4 nearest pixels
@@ -1215,17 +1266,21 @@ class BaryonifyShell(DefaultRunner):
                     t_off = offsets(halos, t_hid, *[np.ascontiguousarray(t_vec[tid, i]) for i in range(3)])
 
             x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
-            return pix, offsets(halos, hid, x, y, z), tid, t_off
+            fa = field_average(halos, hid, pix, x, y, z) if f_avg else None
+            return pix, offsets(halos, hid, x, y, z), tid, t_off, fa
 
         #Accumulate the offsets in the UNIT VECTORS of the hpixels, halo by halo in catalog order. With threads,
         #the map-sized arrays are zeroed by all threads (rather than paged in one pixel at a time by the
         #accumulation), and each thread adds the offsets of one range of pixels, in the same order as a serial loop.
         pix_offsets = _zeros([orig_map.size, 3], n_threads)
         t_offsets   = _zeros([t_count.sum() if t_count is not None else 0, 3], n_threads)
+        if f_avg: #Pixel averages of the total offset and of its divergence (for the cross term's exact part)
+            f_offsets, f_div = _zeros([orig_map.size, 3], n_threads), _zeros([orig_map.size, 1], n_threads)
         with _row_adder(n_threads) as add:
-            for pix, offset, tid, t_off in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
+            for pix, offset, tid, t_off, fa in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
                 add(pix_offsets, pix, offset)
                 if tid.size > 0: add(t_offsets, tid, t_off)
+                if fa is not None: add(f_offsets, pix, fa[0]); add(f_div, pix, fa[1][:, None])
         if getattr(self, 'keep_offsets', False): self.pixel_offsets = pix_offsets #Diagnostics: the total offset of every pixel
 
         #Model correction (second pass). For each (halo, pixel) pair: add the exactly transported model halo (its
@@ -1286,12 +1341,17 @@ class BaryonifyShell(DefaultRunner):
                 if self.correction_cross:
                     tot = pix_offsets[pix]
                     u   = tot - own
+                    if f_avg: #Pixel-averaged u' and div u' for the exact part
+                        o_avg, d_avg = field_average(halos, hid, pix, x, y, z)
+                        u_x, divu_x  = f_offsets[pix] - o_avg, f_div[pix, 0] - d_avg
+                    else:
+                        u_x = u
                     P1, Q0, Qu = np.zeros(pix.size), np.zeros(pix.size), np.zeros(pix.size)
                     for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
                         if sel.size == 0: continue
                         P1[sel] = pixel_average(pix[sel], hidx[sel], lvl, 2)
                         Q0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3)
-                        Qu[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3, shift = u[sel])
+                        Qu[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3, shift = u_x[sel])
                     moved_t = np.any(tot != 0, axis = 1)
                     nt      = np.stack(_vec2lonlat(np.stack([x, y, z], axis = 1) + tot), axis = 1)
                     tp, tw  = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
@@ -1299,7 +1359,10 @@ class BaryonifyShell(DefaultRunner):
                     tp[~moved_t] = pix[~moved_t, None]; tw[~moved_t] = np.array([1.0, 0, 0, 0])
                     #Compression by u (continuity: -Q div u), which the translation by u does not include. div u from a
                     #least-squares gradient of u over the 8 neighbours of the pixel within this halo's cutout
-                    divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
+                    if f_avg and getattr(self, '_cross_div', 'analytic') == 'lsq': #Diagnostics: least-squares divergence of the averaged u'
+                        divu = self._pair_divergence(NSIDE, pix, hidx, u_x, np.stack([x, y, z], axis = 1))
+                    else:
+                        divu = divu_x if f_avg else self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
                     dQ      = Qu - Q0 - Q0 * divu
                     ex_idx, ex_val = [], []
                     if self.cross_transport == 'exact':

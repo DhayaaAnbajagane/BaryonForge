@@ -610,6 +610,50 @@ def test_model_correction_recovers_exact_model_halo():
     assert fitted < 0.2 * plain
 
 
+def test_cross_term_vanishes_for_isolated_halo_and_conserves_mass():
+    #The one-halo cross term uses the other halos' offset u': for an isolated halo it vanishes (both cross_field modes),
+    #and with two overlapping halos it conserves mass (its exact and whole-pixel parts are each mass conserving)
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE, M, z_h = 256, 1e15, 0.3
+    z_lo, z_hi    = 0.28, 0.32
+    chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
+    chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
+    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - 2*M) / (4*np.pi*chi_h**2)
+    DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(2.5, floor)
+    DMO.DarkMatter = FloorGaussian(1.5, 0.0)                               #the one-halo part used by the cross term
+    for P in (DMO, DMB, DMO.DarkMatter): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+    Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+    Disp.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                            R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
+    sep  = np.degrees(3.0 / chi_h)                                          #3 Mpc apart: overlapping cutouts
+    base = np.full(hp.nside2npix(NSIDE), floor * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2)
+    vec  = np.stack(hp.pix2vec(NSIDE, np.arange(base.size)), axis = 1)
+    def halo_map(ras):
+        out = base.copy()
+        for ra in ras:
+            R = np.arccos(np.clip(vec @ hp.ang2vec(ra, 10.0, lonlat=True), -1, 1)) * chi_h
+            out += M / (2*np.pi*1.5**2) * np.exp(-R**2/2/1.5**2) * (4*np.pi/base.size) * chi_h**2
+        return out
+    def run(ras, **kw):
+        cat   = bfg.HaloLightConeCatalog(list(ras), [10.0] * len(ras), [M] * len(ras), [z_h] * len(ras), params.copy())
+        shell = bfg.LightconeShell(map=halo_map(ras), cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            R = bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True,
+                                   correction_epsilon=1.5, correction_level=2, **kw)
+            return R.process(), shell.map.sum()
+    one, _ = run([30.0])
+    for cf in ('center', 'average'):
+        assert np.allclose(run([30.0], correction_cross=True, cross_field=cf)[0], one, rtol=1e-9, atol=1e-6 * one.max())
+    two, _ = run([30.0, 30.0 + sep])
+    for cf in ('center', 'average'):
+        out, total = run([30.0, 30.0 + sep], correction_cross=True, cross_field=cf)
+        assert np.isfinite(out).all()
+        assert abs(out.sum() - two.sum()) < 1e-9 * total                   #the cross term adds no net mass
+
+
 def test_pair_divergence_of_a_linear_field():
     #u = alpha * (tangential part of vec - c) has a 2D divergence of 2 alpha on the unit sphere near c
     NSIDE = 256
