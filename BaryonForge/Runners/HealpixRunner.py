@@ -702,6 +702,12 @@ class BaryonifyShell(DefaultRunner):
         use it as is (eg. one fitted on the full map, for a subsample of its particles). Default False.
     calibration_knots : sequence of float, optional
         Knots of f, in units of R200c (comoving). Default (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2).
+    correction_miscentering : dict, optional
+        Offsets of the halos' true centres from the catalogue positions, for the model correction's profiles:
+        dict(lnM = log M200c of each mass bin (increasing), offsets = list of arrays of offsets in units of R200c, one per
+        bin). The DMO (and one-halo) profiles of the correction are then their azimuthal averages over the offsets
+        (each mass node takes the nearest bin), before their exact transport: the halo's displacement is radial about the
+        catalogue position, so the transport of the offset-averaged profile is exact for the ensemble. Default None.
     calibration_mass_edges : sequence of float, optional
         log10 M200c [Msun] edges of the mass bins in which f is fitted. Default (13, 13.25, 13.5, 13.75, 14, 14.5, 16).
     calibration_halos : int, optional
@@ -728,7 +734,7 @@ class BaryonifyShell(DefaultRunner):
                  correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0,
                  cross_field = 'center', cross_field_level = 3, cross_field_radius = 3, correction_richardson = False,
                  correction_adaptive_level = False, correction_adaptive_spacing = 0.1, correction_polar = False,
-                 polar_max_size = 4):
+                 polar_max_size = 4, correction_miscentering = None):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -758,6 +764,7 @@ class BaryonifyShell(DefaultRunner):
         self.correction_twohalo     = bool(correction_twohalo)
         self.correction_background_total = bool(correction_background_total)
         self.cross_min_size         = float(cross_min_size)
+        self.correction_miscentering = correction_miscentering
         self.cross_field            = cross_field
         self.cross_field_level      = int(cross_field_level)
         self.cross_field_radius     = float(cross_field_radius)
@@ -972,6 +979,7 @@ class BaryonifyShell(DefaultRunner):
                         S = np.asarray(prof.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                         S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                         tabs[k, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
+        if self.correction_miscentering is not None: tabs = self._miscentred_tables(lnMg, lnxg, tabs)
         #The displacement the runner applies (zero beyond the cutout, epsilon_max R200c), in units of R200c. The exact
         #transport of a profile is computed with it (`_transport_table`), so that it conserves mass like the map's
         #transport, rather than taken as the DMB profile (which differs from it near and beyond the cutout).
@@ -997,10 +1005,32 @@ class BaryonifyShell(DefaultRunner):
                     S  = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                     S  = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
                     extra[0, i, j] = np.log(S)
+            if self.correction_miscentering is not None: extra = self._miscentred_tables(lnMg, lnxg, extra)
             extra[1] = self._transport_table(lnxg, extra[0])
             extra[0] = self._transport_table(lnxg, extra[0], moved = False)
             tabs = np.concatenate([tabs, extra])
         return lnMg, zg, lnxg, tabs
+
+
+    def _miscentred_tables(self, lnMg, lnxg, tabs, n_q = 48, n_phi = 64):
+        """
+        Azimuthal averages over the catalogue-centre offsets (`correction_miscentering`) of the log-profile tables
+        tabs[0] (on [M, z, lnxg]; the other tables are returned unchanged): Sigma_mc(x) = < Sigma(|x - s|) >, with each
+        offset distribution represented by n_q quantiles and the angle by n_phi points.
+        """
+
+        mc   = self.correction_miscentering
+        lnMb = np.asarray(mc['lnM'], dtype = float)
+        x    = np.exp(lnxg); phi = (np.arange(n_phi) + 0.5) * 2*np.pi / n_phi
+        out  = tabs.copy()
+        for i in range(lnMg.size):
+            s  = np.quantile(np.asarray(mc['offsets'][int(np.argmin(np.abs(lnMb - lnMg[i])))], dtype = float), (np.arange(n_q) + 0.5) / n_q)
+            d  = np.sqrt(x[:, None, None]**2 + s[None, :, None]**2 - 2 * x[:, None, None] * s[None, :, None] * np.cos(phi)[None, None, :])
+            ld = np.log(np.clip(d, x[0], x[-1]))
+            for j in range(tabs.shape[2]):
+                S = np.exp(np.interp(ld, lnxg, tabs[0, i, j])).mean(axis = (1, 2))
+                out[0, i, j] = np.log(S)
+        return out
 
 
     def _calibration_factor(self, fit, lnM, lnx):
