@@ -8,7 +8,7 @@ from contextlib import contextmanager
 
 from scipy import interpolate, integrate
 from tqdm import tqdm
-from ..utils.Tabulate import _get_parameter
+from ..utils.Tabulate import _get_parameter, _set_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
 from ._chunks import _add_at, _row_adder, _zeros, _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs
 
@@ -708,6 +708,11 @@ class BaryonifyShell(DefaultRunner):
         bin). The DMO (and one-halo) profiles of the correction are then their azimuthal averages over the offsets
         (each mass node takes the nearest bin), before their exact transport: the halo's displacement is radial about the
         catalogue position, so the transport of the offset-averaged profile is exact for the ensemble. Default None.
+    correction_concentration : str, optional
+        Name of a catalogue column with each halo's concentration c200c: the model correction's DMO (and one-halo)
+        profiles are then those of the halo's own concentration (the DMO profile's `cdelta`), tabulated on a grid of
+        log c in place of the redshift axis (at the median redshift of the halos; for thin shells), while the
+        displacement remains the model's. Default None (the model's concentration-mass relation).
     calibration_mass_edges : sequence of float, optional
         log10 M200c [Msun] edges of the mass bins in which f is fitted. Default (13, 13.25, 13.5, 13.75, 14, 14.5, 16).
     calibration_halos : int, optional
@@ -734,7 +739,7 @@ class BaryonifyShell(DefaultRunner):
                  correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0,
                  cross_field = 'center', cross_field_level = 3, cross_field_radius = 3, correction_richardson = False,
                  correction_adaptive_level = False, correction_adaptive_spacing = 0.1, correction_polar = False,
-                 polar_max_size = 4, correction_miscentering = None):
+                 polar_max_size = 4, correction_miscentering = None, correction_concentration = None):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -765,6 +770,7 @@ class BaryonifyShell(DefaultRunner):
         self.correction_background_total = bool(correction_background_total)
         self.cross_min_size         = float(cross_min_size)
         self.correction_miscentering = correction_miscentering
+        self.correction_concentration = correction_concentration
         self.cross_field            = cross_field
         self.cross_field_level      = int(cross_field_level)
         self.cross_field_radius     = float(cross_field_radius)
@@ -966,13 +972,20 @@ class BaryonifyShell(DefaultRunner):
         lnM  = np.log(H['M']); z = 1/H['a'] - 1
         lnMg = np.linspace(lnM.min(), lnM.max(), n_M) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
         zg   = np.linspace(z.min(), z.max(), n_z) if z.max() > z.min() else z.min() + np.zeros(2)
+        c_mode = self.correction_concentration is not None
+        if c_mode: #the second table axis is log c200c (at the median redshift)
+            lnc  = np.log(H['c_corr']); z_ref = float(np.median(z))
+            zg   = np.linspace(lnc.min(), lnc.max(), 12) if lnc.max() > lnc.min() else lnc.min() + np.zeros(2)
+        a_of = (lambda zz: 1/(1 + z_ref)) if c_mode else (lambda zz: 1/(1 + zz))
+        def set_c(j): #the DMO profile's concentration for table node j (None: the model's c-M relation)
+            if c_mode: _set_parameter(self.model.DMO, 'cdelta', None if j is None else float(np.exp(zg[j])))
         lnxg = np.linspace(np.log(1e-3), np.log(1.05 * max(self.correction_epsilon, self.epsilon_max)), n_x)
         tabs = np.zeros([2, lnMg.size, zg.size, lnxg.size])
         #The two-halo term's correlation function depends only on z: tabulate it once per z node, not once per (M, z) node
         xi = _TabulatedXi(cosmo) if self.correction_twohalo else (lambda r, a: np.zeros(np.shape(r)))
         with _shared_xi([self.model.DMO, self.model.DMB], xi):
             for j, zz in enumerate(zg):
-                a  = 1/(1 + zz)
+                a  = a_of(zz); set_c(j)
                 Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
                 for i in range(lnMg.size):
                     for k, prof in enumerate([self.model.DMO, self.model.DMB]):
@@ -983,9 +996,10 @@ class BaryonifyShell(DefaultRunner):
         #The displacement the runner applies (zero beyond the cutout, epsilon_max R200c), in units of R200c. The exact
         #transport of a profile is computed with it (`_transport_table`), so that it conserves mass like the map's
         #transport, rather than taken as the DMB profile (which differs from it near and beyond the cutout).
+        set_c(None)
         self._c_disp = np.zeros([lnMg.size, zg.size, lnxg.size])
         for j, zz in enumerate(zg):
-            a  = 1/(1 + zz)
+            a  = a_of(zz)
             Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
             for i in range(lnMg.size):
                 d = np.asarray(self.model.displacement(np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float).reshape(-1) / Rg[i]
@@ -998,13 +1012,14 @@ class BaryonifyShell(DefaultRunner):
             x     = np.exp(lnxg)
             extra = np.zeros([2, lnMg.size, zg.size, lnxg.size])
             for j, zz in enumerate(zg):
-                a  = 1/(1 + zz)
+                a  = a_of(zz); set_c(j)
                 Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
                 for i in range(lnMg.size):
                     S  = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                     S  = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                     S  = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
                     extra[0, i, j] = np.log(S)
+            set_c(None)
             if self.correction_miscentering is not None: extra = self._miscentred_tables(lnMg, lnxg, extra)
             extra[1] = self._transport_table(lnxg, extra[0])
             extra[0] = self._transport_table(lnxg, extra[0], moved = False)
@@ -1239,6 +1254,8 @@ class BaryonifyShell(DefaultRunner):
         
         keys = _check_p_keys(self.model) #Names of extra (tabulated) model parameters
         H    = self._halo_table(cosmo, D_a, keys)
+        if self.correction_concentration is not None: #each halo's c200c, for the model correction's profiles
+            H['c_corr'] = np.clip(np.asarray(self.HaloLightConeCatalog.cat[self.correction_concentration], dtype = float), 1.0, 40.0)
 
         #Halos are projected as if at the center of the shell. Check the projection depth matches the shell,
         #and (if requested) scale each halo's displacement by the fraction of its mass within the shell.
@@ -1248,6 +1265,8 @@ class BaryonifyShell(DefaultRunner):
         #Model correction of the whole-pixel discretization error: profile tables, map units per Msun, halo radii
         if self.model_correction:
             c_grids = self._correction_tables(cosmo, H)
+            #second table coordinate of each halo: its redshift, or its log c200c (correction_concentration)
+            c_zc    = np.log(H['c_corr']) if self.correction_concentration is not None else 1/H['a'] - 1
             chi_lo, chi_hi = self._shell_edges(cosmo)
             rho_m   = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
             q_unit  = _sum(orig_map, n_threads) / (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3)) #Map units per Msun
@@ -1382,7 +1401,7 @@ class BaryonifyShell(DefaultRunner):
                     cv   = cv - np.repeat(shift, n_ch, axis = 0)
                     cosg = np.einsum('ij,ij->i', cv, H['vec'][hs]) / np.sqrt(np.einsum('ij,ij->i', cv, cv))
                 xs    = np.arccos(np.clip(cosg, -1, 1)) * c_chi[hs] / c_R[hs]
-                pts   = [np.log(H['M'][hs]), 1/H['a'][hs] - 1, np.log(np.clip(xs, 1e-3, None))]
+                pts   = [np.log(H['M'][hs]), c_zc[hs], np.log(np.clip(xs, 1e-3, None))]
                 unit  = c_area * c_chi[hidx]**2 * q_unit
                 return np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
 
@@ -1408,7 +1427,7 @@ class BaryonifyShell(DefaultRunner):
                 dist  = np.arccos(np.clip(np.einsum('ij,ij->i', pv, H['vec'][hidx]), -1, 1))
                 rmax  = np.zeros(uh.size); np.maximum.at(rmax, inv_h, dist); rmax += 0.8 * c_pixsize
                 def tab(k, h_of, lnx):
-                    return np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), [np.log(H['M'][h_of]), 1/H['a'][h_of] - 1, lnx]))
+                    return np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), [np.log(H['M'][h_of]), c_zc[h_of], lnx]))
                 for b0 in range(0, uh.size, 200):
                     hb = uh[b0:b0 + 200]; nb = hb.size
                     #Rings (ragged over halos)
@@ -1435,8 +1454,8 @@ class BaryonifyShell(DefaultRunner):
                     x0   = np.exp(lnxg[0])
                     def ring_mass(k):
                         def Mc(xx):
-                            v  = self._trilinear(c_cum[k], (lnMg, zg, lnxg), [np.log(H['M'][hg]), 1/H['a'][hg] - 1, np.log(np.maximum(xx, x0))])
-                            c0 = self._trilinear(c_cum[k], (lnMg, zg, lnxg), [np.log(H['M'][hg]), 1/H['a'][hg] - 1, np.full(xx.size, lnxg[0])])
+                            v  = self._trilinear(c_cum[k], (lnMg, zg, lnxg), [np.log(H['M'][hg]), c_zc[hg], np.log(np.maximum(xx, x0))])
+                            c0 = self._trilinear(c_cum[k], (lnMg, zg, lnxg), [np.log(H['M'][hg]), c_zc[hg], np.full(xx.size, lnxg[0])])
                             return np.where(xx < x0, c0 * (xx / x0)**2, v)
                         xr = c_chi[hg] / c_R[hg]
                         return (Mc(hi * xr) - Mc(lo * xr)) * c_R[hg]**2
@@ -1612,7 +1631,7 @@ class BaryonifyShell(DefaultRunner):
                             cv   = np.stack(hp.pix2vec(NSIDE * 2**Lx, ch, nest = True), axis = 1)
                             hl   = np.repeat(hid[sel], n_ch); hg = np.repeat(hidx[sel], n_ch)
                             xs   = np.arccos(np.clip(np.einsum('ij,ij->i', cv, H['vec'][hg]), -1, 1)) * c_chi[hg] / c_R[hg]
-                            pts  = [np.log(H['M'][hg]), 1/H['a'][hg] - 1, np.log(np.clip(xs, 1e-3, None))]
+                            pts  = [np.log(H['M'][hg]), c_zc[hg], np.log(np.clip(xs, 1e-3, None))]
                             mc   = np.exp(self._trilinear(tabs[2], (lnMg, zg, lnxg), pts)) * np.repeat(c_area * c_chi[hidx[sel]]**2 * q_unit, n_ch) / n_ch
                             oc   = offsets(halos, hl, cv[:, 0].copy(), cv[:, 1].copy(), cv[:, 2].copy())
                             uc   = np.repeat(u[sel], n_ch, axis = 0)
