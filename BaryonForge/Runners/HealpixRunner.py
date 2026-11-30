@@ -588,43 +588,34 @@ class BaryonifyShell(DefaultRunner):
         a halo's displacement and o the total offset of each pixel, the corrected map is
 
             W_o[map] + sum_h C_h - (W_o[b] - b),
-            C_h = (P_DMO - b) + I (P_DMB - P_DMO) - W_{o_h}[P_DMO - b] + (cross term, `correction_cross`),
+            C_h = (P_DMO - b) + I (P_DMB - P_DMO) - W_{o_h}[P_DMO - b] + X_h,
 
         over the pixels of each halo's cutout, with I the shell completeness (1 if not used). The own term C_h replaces
         the whole-pixel transport of the halo's model by its exact one. The uniform background's whole-pixel transport is
         removed once, with the total offsets, rather than once per halo: it is not linear in the offset (its numerical
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
+        The cross term X_h is the error of moving the halo's compact one-halo profile by the OTHER halos' displacement,
+        u = o - o_h: with Q the one-halo profile exactly transported by the halo's own displacement, the map receives
+        [Q translated by u and compressed by div u] - Q (with the halo's one-halo mass kept), minus [W_o - W_{o_h}] of
+        the one-halo pixel masses (what the map's transport did to them). Halos that merely overlap on the sky, far
+        along the line of sight, must not move each other's cores as close companions would, so u is weighted by the
+        halo's own share of each pixel's mass, w = P1 / (P1 + b) (P1 its one-halo model mass at the pixel centre):
+        u = w u_3D + (1 - w) u_2D, where u_3D sums only the displacements of the halos near it in 3D (comoving
+        separation below their cutout radius) and u_2D those of all the halos whose cutouts cover the pixel. The halo's
+        own mass follows 3D, the background column the 2D transport; the weighting adapts to halo mass and to the shell
+        thickness (through b).
         Pixel masses of halos smaller than 4 pixels (R200c) come from a polar quadrature centred on the halo (exact ring
         masses from the tabulated enclosed masses, nodes a quarter pixel apart, log-spaced rings in the core), which
         resolves the transport within the pixel holding such a halo at any resolution; larger halos use
         4^`correction_level` sub-pixel samples within `correction_epsilon` R200c, and the pixel-centre value beyond.
-        The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component for the
-        cross term, and the shell edges are needed (to convert model masses to map units with the shell's mean
-        density). Not combined with `subpixel_tracers`. Default False.
+        The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
+        the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
+        density). Not combined with `subpixel_tracers` or `shell_completeness`. Default False.
     correction_epsilon : float, optional
         Radius, in R200c (comoving), within which the model's pixel masses of halos of at least 4 pixels use sub-pixel
         samples. The correction itself covers each halo's whole cutout. Default 1.5.
     correction_level : int, optional
         The sub-pixel samples are the 4^level children of each pixel. Default 3 (64 samples).
-    correction_cross : {'ownership', 'core', 'first_order', None}, optional
-        The cross term: the error of moving each halo's compact one-halo profile by the OTHER halos' displacement,
-        u = o - o_h at each pixel. With Q the halo's one-halo profile exactly transported by its own displacement, the
-        map receives [Q translated by u and compressed by div u] - Q (to first order, the per-halo mass kept), minus
-        [W_o - W_{o_h}] of the one-halo pixel masses (what the map's transport did to them). The halos that u sums:
-
-        - 'first_order': all the halos whose cutouts cover the pixel. Halos that merely overlap on the sky, far along
-          the line of sight, are then treated as companions, and the first-order translation fails for their
-          overlapping cores (an error that does not converge with resolution).
-        - 'core': within `cross_core_radius` R200c of the halo, only the halos near it in 3D (comoving separation
-          below their cutout radius), so that halos merely projected onto its core do not move it, as in 3D; beyond,
-          as 'first_order'.
-        - 'ownership' (default): no radius. In every pixel the two fields are weighted by the halo's own share of the
-          pixel's mass, w = P1 / (P1 + b) (P1 its one-halo model mass at the pixel centre): u = w u_3D + (1 - w) u_2D.
-          The halo's own mass follows 3D, the background column follows the 2D transport. It adapts to halo mass and
-          to the shell thickness (through b).
-        - None: no cross term (needed with `shell_completeness`, with which it is not implemented).
-    cross_core_radius : float, optional
-        Core radius of `correction_cross = 'core'`, in R200c (comoving). Default 1.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -639,8 +630,7 @@ class BaryonifyShell(DefaultRunner):
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, shell_completeness = False, completeness_profile = None, subpixel_tracers = False, tracer_profile = None,
-                 tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3,
-                 correction_cross = 'ownership', cross_core_radius = 1.0):
+                 tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -653,10 +643,6 @@ class BaryonifyShell(DefaultRunner):
         self.model_correction     = model_correction
         self.correction_epsilon   = float(correction_epsilon)
         self.correction_level     = int(correction_level)
-        self.correction_cross     = correction_cross
-        self.cross_core_radius    = float(cross_core_radius)
-        if correction_cross not in ('ownership', 'core', 'first_order', None):
-            raise ValueError(f"correction_cross must be 'ownership', 'core', 'first_order' or None, but got {correction_cross!r}.")
 
         if model_correction:
             if subpixel_tracers:
@@ -665,10 +651,10 @@ class BaryonifyShell(DefaultRunner):
                 raise ValueError("model_correction needs the shell edges (to convert model masses to map units). Pass z_min and z_max to the LightconeShell.")
             if not (hasattr(model, 'DMO') and hasattr(model, 'DMB')):
                 raise ValueError("model_correction needs a Baryonification2D model (with DMO and DMB profiles).")
-            if (correction_cross is not None) and not hasattr(model.DMO, 'DarkMatter'):
-                raise ValueError("The cross term (correction_cross) needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), or pass correction_cross = None.")
-            if (correction_cross is not None) and shell_completeness:
-                raise ValueError("The cross term (correction_cross) is not implemented with shell_completeness; pass correction_cross = None.")
+            if not hasattr(model.DMO, 'DarkMatter'):
+                raise ValueError("model_correction needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), for its cross term.")
+            if shell_completeness:
+                raise ValueError("model_correction is not implemented with shell_completeness (its cross term does not include the completeness).")
 
         L = self.tracer_levels
         if (len(L) == 0) or (L[0] < 1) or any(l < 0 for l in L) or any(a < b for a, b in zip(L[:-1], L[1:])):
@@ -872,20 +858,19 @@ class BaryonifyShell(DefaultRunner):
                 self._c_disp[i, j] = np.where(np.exp(lnxg) < self.epsilon_max, np.nan_to_num(d), 0.0)
         tabs[1] = self._transport_table(lnxg, tabs[0])
         tabs[0] = self._transport_table(lnxg, tabs[0], moved = False)
-        if self.correction_cross is not None:
-            #One-halo DMO profile, and its exact transport by the halo's own displacement: f(x0(x)) Sigma_DMB(x)
-            extra = np.zeros([2, lnMg.size, zg.size, lnxg.size])
-            for j, zz in enumerate(zg):
-                a  = 1/(1 + zz)
-                Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
-                for i in range(lnMg.size):
-                    S  = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
-                    S  = np.where(np.isfinite(S) & (S > 0), S, np.nan)
-                    S  = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
-                    extra[0, i, j] = np.log(S)
-            extra[1] = self._transport_table(lnxg, extra[0])
-            extra[0] = self._transport_table(lnxg, extra[0], moved = False)
-            tabs = np.concatenate([tabs, extra])
+        #One-halo DMO profile, and its exact transport by the halo's own displacement: f(x0(x)) Sigma_DMB(x)
+        extra = np.zeros([2, lnMg.size, zg.size, lnxg.size])
+        for j, zz in enumerate(zg):
+            a  = 1/(1 + zz)
+            Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
+            for i in range(lnMg.size):
+                S  = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
+                S  = np.where(np.isfinite(S) & (S > 0), S, np.nan)
+                S  = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
+                extra[0, i, j] = np.log(S)
+        extra[1] = self._transport_table(lnxg, extra[0])
+        extra[0] = self._transport_table(lnxg, extra[0], moved = False)
+        tabs = np.concatenate([tabs, extra])
         return lnMg, zg, lnxg, tabs
 
 
@@ -1039,10 +1024,8 @@ class BaryonifyShell(DefaultRunner):
             c_area  = 4*np.pi / orig_map.size                                                #Pixel solid angle
             c_lvl   = self.correction_level
             c_bkg   = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
-            cross   = self.correction_cross is not None
-            los     = self.correction_cross in ('core', 'ownership')
-            if los: #3D neighbours k of each halo j (comoving separation < k's cutout radius), CSR by j
-                los_ptr, los_k = _los_neighbours(c_chi[:, None] * H['vec'], H['radius'] * c_chi)
+            #3D neighbours k of each halo j (comoving separation < k's cutout radius), CSR by j, for the cross term
+            los_ptr, los_k = _los_neighbours(c_chi[:, None] * H['vec'], H['radius'] * c_chi)
 
         #Sub-pixel tracers near halo centers (pixels with count > 0 are represented by their tracers)
         if self.subpixel_tracers:
@@ -1136,12 +1119,10 @@ class BaryonifyShell(DefaultRunner):
                 #ring angles spaced by at most a quarter pixel (and >= 16), staggered between rings; each node's mass is
                 #given to the pixel it falls in, each ring carrying its exact mass (from the enclosed-mass tables c_cum).
                 #Tables 0, 1 (DMO, transported DMO) are integrated as their excess over the halo's background b (their value at
-                #the largest radius), b c_area being added exactly per pixel. With
-                #`upair` (u' of each pair, unit-vector offsets): also tables 2, 3 (one-halo, transported one-halo) and the
-                #translation of table 3 by each pixel's u' (Qu - Q0), with the nodes moved. Returns a dict of per-pair masses
-                #(map units).
-                cross = upair is not None
-                out   = {k: np.zeros(pix.size) for k in (['P0', 'Pb'] + (['P1', 'Q0', 'dQu'] if cross else []))}
+                #the largest radius), b c_area being added exactly per pixel. Also tables 2, 3 (one-halo, transported
+                #one-halo) and the translation of table 3 by each pixel's u' (`upair`, unit-vector offsets of each pair;
+                #Qu - Q0), with the nodes moved. Returns a dict of per-pair masses (map units).
+                out   = {k: np.zeros(pix.size) for k in ('P0', 'Pb', 'P1', 'Q0', 'dQu')}
                 uh, inv_h = np.unique(hidx, return_inverse = True)
                 npx   = 12 * NSIDE**2; du = 0.25 * c_pixsize; dln = 0.1; ntmin = 16
                 pv    = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
@@ -1180,8 +1161,7 @@ class BaryonifyShell(DefaultRunner):
                         xr = c_chi[hg] / c_R[hg]
                         return (Mc(hi * xr) - Mc(lo * xr)) * c_R[hg]**2
                     m0, m1 = ring_mass(0), ring_mass(1)
-                    if cross:
-                        m2, m3 = ring_mass(2), ring_mass(3)
+                    m2, m3 = ring_mass(2), ring_mass(3)
                     #Nodes (nt per ring, staggered between rings)
                     v     = H['vec'][hg]
                     ref   = np.where(np.abs(v[:, 2:3]) < 0.9, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
@@ -1203,59 +1183,58 @@ class BaryonifyShell(DefaultRunner):
                     bk = bkg[np.searchsorted(rh, inv_h[sel] - b0)] * c_area * c_chi[hidx[sel]]**2
                     out['P0'][sel] = (acc(perring(m0)) + bk) * q_unit
                     out['Pb'][sel] = (acc(perring(m1)) + bk) * q_unit
-                    if cross:
-                        out['P1'][sel] = acc(perring(m2)) * q_unit
-                        out['Q0'][sel] = acc(perring(m3)) * q_unit
-                        #Translation of the transported one-halo mass by each pixel's u' (as the sub-sampled pixel averages:
-                        #Qu(p) = mass of Q in the pixel p translated by -u'_p; the compression by u' is the separate
-                        #-Q0 div u' term). A point node would cross a pixel edge all at once, so that for |u'| below the node
-                        #spacing the change would be quantized (erratic with the halo's position in its pixel). Each node is
-                        #instead its cell's mass spread along a segment of length h (the cell size) in the direction of u'_c:
-                        #for each candidate pixel c (the node's own, and those its stretches reach), moving the segment by |u'_c| adds
-                        #the mass of its leading stretch [h/2, h/2 + |u'_c|] in c and removes that of its trailing stretch
-                        #[-h/2, -h/2 + |u'_c|] in c (exact for any |u'_c|; each stretch by a 2-point midpoint rule): continuous
-                        #and linear in u' for small u', a whole-cell move for large u', the point-node limit as h -> 0.
-                        #The segments smooth the translation, so it takes the coarser nodes (a quarter pixel apart on all rings).
-                        upix = np.zeros((uk.size, 3)); upix[loc[ok]] = upair[sel][ok]          #u' by (halo, pixel) key
-                        ntc  = np.maximum(ntmin, np.ceil(2*np.pi * r / du)).astype(int)
-                        nhc, q, npix_ = ring_nodes(ntc)
-                        hk   = rh[nhc].astype(np.int64) * npx
-                        wq   = (m3 / ntc)[nhc]; hn = np.maximum(dr, 2*np.pi * r / ntc)[nhc]  #node mass, segment length
-                        def lookup(c, idx):   #u' of candidate pixels c (of the nodes idx): keys, u', found
-                            kk = hk[idx] + c; ll = np.clip(np.searchsorted(uk, kk), 0, uk.size - 1)
-                            return kk, upix[ll], uk[ll] == kk
-                        def stretches(idx, uc):   #pixels of the stretch midpoints (lead, trail at 1/4, 3/4 of |u'|), |u'| / h
-                            un = np.linalg.norm(uc, axis = 1); ud = uc / un[:, None]; h = hn[idx]; P = []
-                            for f in (0.25, 0.75):
-                                for s0 in (0.5, -0.5):
-                                    pp = q[idx] + (s0 * h + f * un)[:, None] * ud; pp /= np.linalg.norm(pp, axis = 1)[:, None]
-                                    P.append(hp.vec2pix(NSIDE, pp[:, 0], pp[:, 1], pp[:, 2]))
-                            return np.stack(P, axis = 1), un / h
-                        sgn  = np.array([0.5, -0.5, 0.5, -0.5])
-                        Qkeys, Qw = [], []
-                        #Candidates: the node's own pixel (with its u'), and any other pixel a stretch midpoint reaches with
-                        #that u' (re-evaluated with its own u'_c; a pixel reached only through u'_c - u'_own is missed, a
-                        #second-order omission). Nodes whose stretches stay in their own pixel contribute nothing.
-                        idx0 = np.arange(nhc.size); kk0, u0, f0 = lookup(npix_, idx0)
-                        f0  &= np.any(u0 != 0, axis = 1); idx0, kk0, u0 = idx0[f0], kk0[f0], u0[f0]
-                        P0, a0 = stretches(idx0, u0)
-                        Qkeys.append(kk0); Qw.append(wq[idx0] * a0 * ((P0 == npix_[idx0, None]) * sgn).sum(axis = 1))
-                        for k in range(4):
-                            ck  = P0[:, k]; new = ck != npix_[idx0]
-                            for jj in range(k): new &= ck != P0[:, jj]
-                            idx = idx0[new]; ck = ck[new]
-                            if idx.size == 0: continue
-                            kk, uc, fc = lookup(ck, idx); fc &= np.any(uc != 0, axis = 1)
-                            idx, ck, kk, uc = idx[fc], ck[fc], kk[fc], uc[fc]
-                            if idx.size == 0: continue
-                            P, a = stretches(idx, uc)
-                            Qkeys.append(kk); Qw.append(wq[idx] * a * ((P == ck[:, None]) * sgn).sum(axis = 1))
-                        Qkeys = np.concatenate(Qkeys) if Qkeys else np.zeros(0, dtype = np.int64)
-                        Qw    = np.concatenate(Qw) if Qw else np.zeros(0)
-                        if Qkeys.size:
-                            uk2, ik2 = np.unique(Qkeys, return_inverse = True)
-                            l2  = np.clip(np.searchsorted(uk2, pk), 0, uk2.size - 1)
-                            out['dQu'][sel] = np.where(uk2[l2] == pk, np.bincount(ik2, weights = Qw, minlength = uk2.size)[l2], 0.0) * q_unit
+                    out['P1'][sel] = acc(perring(m2)) * q_unit
+                    out['Q0'][sel] = acc(perring(m3)) * q_unit
+                    #Translation of the transported one-halo mass by each pixel's u' (as the sub-sampled pixel averages:
+                    #Qu(p) = mass of Q in the pixel p translated by -u'_p; the compression by u' is the separate
+                    #-Q0 div u' term). A point node would cross a pixel edge all at once, so that for |u'| below the node
+                    #spacing the change would be quantized (erratic with the halo's position in its pixel). Each node is
+                    #instead its cell's mass spread along a segment of length h (the cell size) in the direction of u'_c:
+                    #for each candidate pixel c (the node's own, and those its stretches reach), moving the segment by |u'_c| adds
+                    #the mass of its leading stretch [h/2, h/2 + |u'_c|] in c and removes that of its trailing stretch
+                    #[-h/2, -h/2 + |u'_c|] in c (exact for any |u'_c|; each stretch by a 2-point midpoint rule): continuous
+                    #and linear in u' for small u', a whole-cell move for large u', the point-node limit as h -> 0.
+                    #The segments smooth the translation, so it takes the coarser nodes (a quarter pixel apart on all rings).
+                    upix = np.zeros((uk.size, 3)); upix[loc[ok]] = upair[sel][ok]          #u' by (halo, pixel) key
+                    ntc  = np.maximum(ntmin, np.ceil(2*np.pi * r / du)).astype(int)
+                    nhc, q, npix_ = ring_nodes(ntc)
+                    hk   = rh[nhc].astype(np.int64) * npx
+                    wq   = (m3 / ntc)[nhc]; hn = np.maximum(dr, 2*np.pi * r / ntc)[nhc]  #node mass, segment length
+                    def lookup(c, idx):   #u' of candidate pixels c (of the nodes idx): keys, u', found
+                        kk = hk[idx] + c; ll = np.clip(np.searchsorted(uk, kk), 0, uk.size - 1)
+                        return kk, upix[ll], uk[ll] == kk
+                    def stretches(idx, uc):   #pixels of the stretch midpoints (lead, trail at 1/4, 3/4 of |u'|), |u'| / h
+                        un = np.linalg.norm(uc, axis = 1); ud = uc / un[:, None]; h = hn[idx]; P = []
+                        for f in (0.25, 0.75):
+                            for s0 in (0.5, -0.5):
+                                pp = q[idx] + (s0 * h + f * un)[:, None] * ud; pp /= np.linalg.norm(pp, axis = 1)[:, None]
+                                P.append(hp.vec2pix(NSIDE, pp[:, 0], pp[:, 1], pp[:, 2]))
+                        return np.stack(P, axis = 1), un / h
+                    sgn  = np.array([0.5, -0.5, 0.5, -0.5])
+                    Qkeys, Qw = [], []
+                    #Candidates: the node's own pixel (with its u'), and any other pixel a stretch midpoint reaches with
+                    #that u' (re-evaluated with its own u'_c; a pixel reached only through u'_c - u'_own is missed, a
+                    #second-order omission). Nodes whose stretches stay in their own pixel contribute nothing.
+                    idx0 = np.arange(nhc.size); kk0, u0, f0 = lookup(npix_, idx0)
+                    f0  &= np.any(u0 != 0, axis = 1); idx0, kk0, u0 = idx0[f0], kk0[f0], u0[f0]
+                    P0, a0 = stretches(idx0, u0)
+                    Qkeys.append(kk0); Qw.append(wq[idx0] * a0 * ((P0 == npix_[idx0, None]) * sgn).sum(axis = 1))
+                    for k in range(4):
+                        ck  = P0[:, k]; new = ck != npix_[idx0]
+                        for jj in range(k): new &= ck != P0[:, jj]
+                        idx = idx0[new]; ck = ck[new]
+                        if idx.size == 0: continue
+                        kk, uc, fc = lookup(ck, idx); fc &= np.any(uc != 0, axis = 1)
+                        idx, ck, kk, uc = idx[fc], ck[fc], kk[fc], uc[fc]
+                        if idx.size == 0: continue
+                        P, a = stretches(idx, uc)
+                        Qkeys.append(kk); Qw.append(wq[idx] * a * ((P == ck[:, None]) * sgn).sum(axis = 1))
+                    Qkeys = np.concatenate(Qkeys) if Qkeys else np.zeros(0, dtype = np.int64)
+                    Qw    = np.concatenate(Qw) if Qw else np.zeros(0)
+                    if Qkeys.size:
+                        uk2, ik2 = np.unique(Qkeys, return_inverse = True)
+                        l2  = np.clip(np.searchsorted(uk2, pk), 0, uk2.size - 1)
+                        out['dQu'][sel] = np.where(uk2[l2] == pk, np.bincount(ik2, weights = Qw, minlength = uk2.size)[l2], 0.0) * q_unit
                 return out
 
             #The correction's pairs extend 1.5 pixels beyond the cutout: the displacement applied at its edge (small but
@@ -1282,30 +1261,28 @@ class BaryonifyShell(DefaultRunner):
                     P0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 0)
                     Pb[sel] = pixel_average(pix[sel], hidx[sel], lvl, 1)
                 psel = np.where(polar)[0]
-                if cross: #u of each pair: the other halos' offset (for the cross term's translation)
-                    tot = pix_offsets[pix]
-                    u   = tot - own
-                    if los: #only the halos near this one in 3D move its one-halo mass (in its core, or weighted by ownership)
-                        u2d  = u
-                        core = np.ones(pix.size, dtype = bool) if self.correction_cross == 'ownership' else ang * c_chi[hidx] < self.cross_core_radius * c_R[hidx]
-                        cnt = np.where(core, los_ptr[hidx + 1] - los_ptr[hidx], 0)
-                        u   = np.where(core[:, None], 0.0, u)
-                        if cnt.sum() > 0:
-                            rp  = np.repeat(np.arange(pix.size), cnt)
-                            st  = np.repeat(los_ptr[hidx] - np.cumsum(cnt) + cnt, cnt) + np.arange(cnt.sum())
-                            ks  = los_k[st]
-                            ak  = np.arccos(np.clip(x[rp]*H['vec'][ks, 0] + y[rp]*H['vec'][ks, 1] + z[rp]*H['vec'][ks, 2], -1, 1))
-                            inc = ak < H['radius'][ks]
-                            rp, ks = rp[inc], ks[inc]
-                            if rp.size:
-                                uk, ik = np.unique(ks, return_inverse = True)
-                                np.add.at(u, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
-                        if self.correction_cross == 'ownership': #the halo's own share of the pixel's mass follows 3D
-                            p1c = pixel_average(pix, hidx, 0, 2)
-                            w   = (p1c / (p1c + c_bkg))[:, None]
-                            u   = w * u + (1 - w) * u2d
+                #u of each pair, the other halos' offset (for the cross term's translation): that of all the halos covering
+                #the pixel (u2d), or only of those near this one in 3D (u3d), weighted by the halo's own share of the
+                #pixel's mass (its own mass follows 3D, the background column the 2D transport)
+                tot = pix_offsets[pix]
+                u2d = tot - own
+                u3d = np.zeros((pix.size, 3))
+                cnt = los_ptr[hidx + 1] - los_ptr[hidx]
+                if cnt.sum() > 0:
+                    rp  = np.repeat(np.arange(pix.size), cnt)
+                    st  = np.repeat(los_ptr[hidx] - np.cumsum(cnt) + cnt, cnt) + np.arange(cnt.sum())
+                    ks  = los_k[st]
+                    ak  = np.arccos(np.clip(x[rp]*H['vec'][ks, 0] + y[rp]*H['vec'][ks, 1] + z[rp]*H['vec'][ks, 2], -1, 1))
+                    inc = ak < H['radius'][ks]
+                    rp, ks = rp[inc], ks[inc]
+                    if rp.size:
+                        uk, ik = np.unique(ks, return_inverse = True)
+                        np.add.at(u3d, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
+                p1c = pixel_average(pix, hidx, 0, 2)
+                w   = (p1c / (p1c + c_bkg))[:, None]
+                u   = w * u3d + (1 - w) * u2d
                 if psel.size > 0:
-                    pq = polar_quadrature(pix[psel], hidx[psel], u[psel] if cross else None)
+                    pq = polar_quadrature(pix[psel], hidx[psel], u[psel])
                     P0[psel], Pb[psel] = pq['P0'], pq['Pb']
                 I     = I_shell[hidx] if I_shell is not None else 1.0
                 #Whole-pixel transport of P0 by this halo's offset (pixels with no offset stay in place, as for the map)
@@ -1320,28 +1297,29 @@ class BaryonifyShell(DefaultRunner):
                 #Undo this halo's whole-pixel transport of the background, + (W_h[b] - b); it is applied once, with the
                 #total offsets, after the chunks
                 c_idx += [cp.ravel(), pix]; c_val += [(c_bkg * cw).ravel(), np.full(pix.size, -c_bkg)]
-                if cross:
-                    P1, Q0, Qu = np.zeros(pix.size), np.zeros(pix.size), np.zeros(pix.size)
-                    for sel, lvl in groups:
-                        if sel.size == 0: continue
-                        P1[sel] = pixel_average(pix[sel], hidx[sel], lvl, 2)
-                        Q0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3)
-                        Qu[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3, shift = u[sel])
-                    if psel.size > 0:
-                        P1[psel], Q0[psel], Qu[psel] = pq['P1'], pq['Q0'], pq['Q0'] + pq['dQu']
-                    moved_t = np.any(tot != 0, axis = 1)
-                    nt      = np.stack(_vec2lonlat(np.stack([x, y, z], axis = 1) + tot), axis = 1)
-                    tp, tw  = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
-                    tp, tw  = tp.T.copy(), tw.T.copy()
-                    tp[~moved_t] = pix[~moved_t, None]; tw[~moved_t] = np.array([1.0, 0, 0, 0])
-                    #Compression by u (continuity: -Q div u), which the translation by u does not include. div u from a
-                    #least-squares gradient of u over the 8 neighbours of the pixel within this halo's cutout
-                    divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
-                    dQ      = Qu - Q0 - Q0 * divu
-                    #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to Q0
-                    dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, Q0), 1e-300))[hid] * Q0
-                    c_idx  += [pix, tp.ravel(), cp.ravel()]
-                    c_val  += [dQ, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()]
+                #Cross term: [translation by u, compression by div u] of the transported one-halo mass, minus the
+                #whole-pixel transport of the one-halo mass by the total offset (as the map) instead of the own one
+                P1, Q0, Qu = np.zeros(pix.size), np.zeros(pix.size), np.zeros(pix.size)
+                for sel, lvl in groups:
+                    if sel.size == 0: continue
+                    P1[sel] = pixel_average(pix[sel], hidx[sel], lvl, 2)
+                    Q0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3)
+                    Qu[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3, shift = u[sel])
+                if psel.size > 0:
+                    P1[psel], Q0[psel], Qu[psel] = pq['P1'], pq['Q0'], pq['Q0'] + pq['dQu']
+                moved_t = np.any(tot != 0, axis = 1)
+                nt      = np.stack(_vec2lonlat(np.stack([x, y, z], axis = 1) + tot), axis = 1)
+                tp, tw  = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
+                tp, tw  = tp.T.copy(), tw.T.copy()
+                tp[~moved_t] = pix[~moved_t, None]; tw[~moved_t] = np.array([1.0, 0, 0, 0])
+                #Compression by u (continuity: -Q div u), which the translation by u does not include. div u from a
+                #least-squares gradient of u over the 8 neighbours of the pixel within this halo's cutout
+                divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
+                dQ      = Qu - Q0 - Q0 * divu
+                #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to Q0
+                dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, Q0), 1e-300))[hid] * Q0
+                c_idx  += [pix, tp.ravel(), cp.ravel()]
+                c_val  += [dQ, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()]
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
             correction = _zeros(orig_map.size, n_threads)
