@@ -10,9 +10,6 @@ Test index:
     test_anisotropic_painting_background_includes_pixel_size: checks the background's pixel-area factor.
     test_runners_do_not_depend_on_batching_or_n_jobs: checks batched/per-halo evaluation and threads agree exactly.
     test_map_scans_match_numpy: checks the compiled zero-map check, non-zero pixel search and moved-pixel split.
-    test_shell_fraction_geometry: checks the sphere-in-shell fraction against analytic cases.
-    test_shell_completeness_center_edge_outside: checks the completeness of centered, edge and outside halos.
-    test_shell_completeness_scales_displacement: checks completeness rescales the displacement in BaryonifyShell.
     test_shell_projection_depth_warning: checks the warning when proj_cutoff is not half the shell thickness.
     test_subpixel_tracers_structure: checks tracer counts (16 / 4 / 1), mass split, and profile weighting.
     test_subpixel_tracers_null_and_conservation: checks zero displacement is exact, and mass is conserved.
@@ -318,75 +315,6 @@ def test_map_scans_match_numpy():
         assert got.dtype == expected.dtype
 
 
-def test_shell_fraction_geometry():
-    from BaryonForge.Runners.HealpixRunner import _shell_fraction
-
-    r = np.array([0.5, 1.0, 2.0, 4.0])
-    np.testing.assert_allclose(_shell_fraction(r, 10.0, 10.0), 1)                      # Deep inside
-    np.testing.assert_allclose(_shell_fraction(r, 0.0, 10.0), 0.5)                     # On the inner edge
-    np.testing.assert_allclose(_shell_fraction(r, 1.0, 10.0), [1, 1, 0.75, 0.625])     # Cap of (1 - d/r)/2 removed
-    np.testing.assert_allclose(_shell_fraction(r, -1.0, 10.0), [0, 0, 0.25, 0.375])    # Outside, overlap of (1 - d/r)/2
-    np.testing.assert_allclose(_shell_fraction(r, 1.0, 1.0), [1, 1, 0.5, 0.25])        # Thin shell, both caps removed
-
-
-def _completeness_setup(z_halo, z_min, z_max, NSIDE = 64):
-    cosmology_parameters = bfg.utils.build_cosmodict(_cosmology())
-    catalog = bfg.HaloLightConeCatalog([30.0], [10.0], [1e14], [z_halo], cosmology_parameters.copy())
-    shell   = bfg.LightconeShell(map=np.ones(hp.nside2npix(NSIDE)), cosmo=cosmology_parameters.copy(), z_min=z_min, z_max=z_max)
-    runner  = bfg.BaryonifyShell(catalog, shell, epsilon_max=5, model=InwardDisplacement(), verbose=False,
-                                 shell_completeness=True, completeness_profile=GaussianProfile())
-    cosmo   = _cosmology()
-    H = {'M' : np.array([1e14]), 'a' : np.array([1 / (1 + z_halo)])}
-    H['D'] = np.atleast_1d(ccl.angular_diameter_distance(cosmo, H['a']))
-    return runner, cosmo, H
-
-
-def test_shell_completeness_center_edge_outside():
-    cosmo = _cosmology()
-    chi_h = ccl.comoving_radial_distance(cosmo, 1 / 1.3)
-
-    #Centered and on the edge: the Gaussian (width 0.3 Mpc) is tiny compared to the ~140 Mpc shell
-    runner, cosmo, H = _completeness_setup(0.3, 0.25, 0.35)
-    assert runner._completeness(cosmo, H)[0] == pytest.approx(1, abs = 1e-10)
-    runner, cosmo, H = _completeness_setup(0.3, 0.3, 0.35)
-    assert runner._completeness(cosmo, H)[0] == pytest.approx(0.5, abs = 1e-6)
-
-    #Outside the shell by d = 0.3 Mpc, compared to a Monte Carlo of the Gaussian mass (truncated at 5 R)
-    d     = 0.3
-    z_min = 1 / ccl.scale_factor_of_chi(cosmo, chi_h + d) - 1
-    runner, cosmo, H = _completeness_setup(0.3, z_min, 0.4)
-    I     = runner._completeness(cosmo, H)[0]
-    d     = runner._shell_edges(cosmo)[0] - chi_h #The actual offset, after the distance -> redshift -> distance round trip
-
-    rng   = np.random.default_rng(1)
-    R     = ccl.halos.MassDef200c.get_radius(cosmo, 1e14, H['a'][0]) / H['a'][0]
-    xyz   = rng.normal(scale = 0.3, size = (2_000_000, 3))
-    xyz   = xyz[np.sum(xyz**2, axis = 1) < (5 * R)**2]
-    assert I == pytest.approx(np.mean(xyz[:, 2] >= d), abs = 2e-3)
-
-
-def test_shell_completeness_scales_displacement():
-    cosmology_parameters = bfg.utils.build_cosmodict(_cosmology())
-    NSIDE    = 1024
-    original = np.ones(hp.nside2npix(NSIDE))
-    catalog  = bfg.HaloLightConeCatalog([30.0], [10.0], [1e15], [0.3], cosmology_parameters.copy())
-
-    class HalfInward:
-        def displacement(self, r, M, a):
-            return 0.5 * InwardDisplacement().displacement(r, M, a)
-
-    def run(model, z_min, z_max, completeness):
-        shell = bfg.LightconeShell(map=original, cosmo=cosmology_parameters.copy(), z_min=z_min, z_max=z_max)
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore') #proj_cutoff warning, since these toy models have no projection depth
-            return bfg.BaryonifyShell(catalog, shell, epsilon_max=5, model=model, verbose=False, shell_completeness=completeness,
-                                      completeness_profile=GaussianProfile() if completeness else None).process()
-
-    #A halo at the center of the shell is unchanged, and a halo on the edge of the shell is displaced by half as much
-    np.testing.assert_allclose(run(InwardDisplacement(), 0.25, 0.35, True), run(InwardDisplacement(), 0.25, 0.35, False), rtol = 0, atol = 1e-12)
-    np.testing.assert_allclose(run(InwardDisplacement(), 0.30, 0.35, True), run(HalfInward(), 0.30, 0.35, False), rtol = 0, atol = 1e-6)
-
-
 def test_shell_projection_depth_warning():
     cosmology_parameters = bfg.utils.build_cosmodict(_cosmology())
     cosmo   = _cosmology()
@@ -642,8 +570,6 @@ def test_cross_term_conserves_mass():
     for zs in ([z_h, z_h], [0.285, 0.315]):                                #near in 3D; ~110 Mpc apart along the line of sight
         pair = run([0, 1], zs)
         assert abs(pair - run([0], zs) - run([1], zs)) < 1e-9 * dmo.sum()
-    with pytest.raises(ValueError):
-        run([0], [z_h, z_h], shell_completeness=True, completeness_profile=DMO.DarkMatter)
 
 
 def test_los_neighbours():

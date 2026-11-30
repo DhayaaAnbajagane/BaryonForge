@@ -10,7 +10,8 @@ from scipy import interpolate
 from tqdm import tqdm
 from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
-from ._chunks import _add_at, _row_adder, _zeros, _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs
+from ._chunks import (_add_at, _row_adder, _zeros, _all_close_to_zero, _nonzero, 
+                      _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
@@ -307,24 +308,6 @@ class BaryonifyShell(DefaultRunner):
     HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity, mass_def, include_pixel_size,
     verbose, n_jobs
         See `DefaultRunner`.
-    shell_completeness : bool, optional
-        If True, the displacement of every halo is multiplied by the fraction of its (one-halo) mass that lies
-        within the shell, following Eq. 4.3 of Kovac et al. 2026 (arXiv:2611.21733),
-
-        .. math::
-
-            I = \frac{\int_0^{\epsilon_{\rm max} R} dr\, r^2 \rho(r) f_{\rm shell}(r)}
-                     {\int_0^{\epsilon_{\rm max} R} dr\, r^2 \rho(r)},
-
-        where :math:`f_{\rm shell}(r)` is the fraction of a sphere of radius `r` around the halo's true
-        comoving position that is within the shell. `I -> 1` for halos far from the shell edges, `I = 1/2` for
-        halos on an edge, and `I < 1/2` for halos outside the shell (whose outskirts still overlap it), so halos
-        from a buffer around the shell can also be included. Requires the shell edges `z_min`, `z_max` of the
-        `LightconeShell`. Default is False.
-    completeness_profile : object, optional
-        The one-halo 3D density profile, :math:`\rho(r)`, used for the completeness (eg.
-        `Schneider25.DarkMatter`). Needed if `shell_completeness = True`. Its `real(cosmo, r, M, a)` is
-        evaluated at the shell's redshift on a grid of halo masses, and interpolated in log-mass.
     subpixel_tracers : bool, optional
         If True, pixels near halo centers are represented by sub-pixel tracers, following Sec. 4.4 of Kovac et al.
         2026: the pixel containing a halo center is split into 16 tracers (its HEALPix children at 4 NSIDE), its 8
@@ -352,9 +335,9 @@ class BaryonifyShell(DefaultRunner):
         a halo's displacement and o the total offset of each pixel, the corrected map is
 
             W_o[map] + sum_h C_h - (W_o[b] - b),
-            C_h = (P_DMO - b) + I (P_DMB - P_DMO) - W_{o_h}[P_DMO - b] + X_h,
+            C_h = P_DMB - b - W_{o_h}[P_DMO - b] + X_h,
 
-        over the pixels of each halo's cutout, with I the shell completeness (1 if not used). The own term C_h replaces
+        over the pixels of each halo's cutout. The own term C_h replaces
         the whole-pixel transport of the halo's model by its exact one. The uniform background's whole-pixel transport is
         removed once, with the total offsets, rather than once per halo: it is not linear in the offset (its numerical
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
@@ -374,7 +357,7 @@ class BaryonifyShell(DefaultRunner):
         4^`correction_level` sub-pixel samples within `correction_epsilon` R200c, and the pixel-centre value beyond.
         The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
         the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
-        density). Not combined with `subpixel_tracers` or `shell_completeness`. Default False.
+        density). Not combined with `subpixel_tracers`. Default False.
     correction_epsilon : float, optional
         Radius, in R200c (comoving), within which the model's pixel masses of halos of at least 4 pixels use sub-pixel
         samples. The correction itself covers each halo's whole cutout. Default 1.5.
@@ -394,15 +377,13 @@ class BaryonifyShell(DefaultRunner):
 
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
-                 *, shell_completeness = False, completeness_profile = None, subpixel_tracers = False, tracer_profile = None,
+                 *, subpixel_tracers = False, tracer_profile = None,
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3):
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
-        self.shell_completeness   = shell_completeness
-        self.completeness_profile = completeness_profile
-        self.subpixel_tracers     = subpixel_tracers
-        self.tracer_profile       = tracer_profile
-        self.tracer_levels        = tuple(int(L) for L in tracer_levels)
+        self.subpixel_tracers = subpixel_tracers
+        self.tracer_profile   = tracer_profile
+        self.tracer_levels    = tuple(int(L) for L in tracer_levels)
 
         self.model_correction   = model_correction
         self.correction_epsilon = float(correction_epsilon)
@@ -421,20 +402,10 @@ class BaryonifyShell(DefaultRunner):
             if not hasattr(model.DMO, 'DarkMatter'):
                 raise ValueError("model_correction needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), for its cross term.")
 
-            if shell_completeness:
-                raise ValueError("model_correction is not implemented with shell_completeness (its cross term does not include the completeness).")
-
         L = self.tracer_levels
 
         if (len(L) == 0) or (L[0] < 1) or any(l < 0 for l in L) or any(a < b for a, b in zip(L[:-1], L[1:])):
             raise ValueError(f"tracer_levels must be non-increasing, non-negative integers starting at >= 1, but got {tracer_levels}.")
-
-        if shell_completeness:
-            if completeness_profile is None:
-                raise ValueError("shell_completeness = True needs a completeness_profile (the one-halo 3D density profile).")
-
-            if getattr(LightconeShell, 'z_min', None) is None:
-                raise ValueError("shell_completeness = True needs the shell edges. Pass z_min and z_max to the LightconeShell.")
 
 
     def process(self):
@@ -494,10 +465,8 @@ class BaryonifyShell(DefaultRunner):
         H    = self._halo_table(cosmo, D_a, keys)
 
 
-        #Halos are projected as if at the center of the shell. Check the projection depth matches the shell,
-        #and (if requested) scale each halo's displacement by the fraction of its mass within the shell.
+        #Halos are projected as if at the center of the shell. Check the projection depth matches the shell
         self._check_projection_depth(cosmo)
-        I_shell = self._completeness(cosmo, H) if self.shell_completeness else None
 
 
         #Model correction of the whole-pixel discretization error: profile tables, map units per Msun, halo radii
@@ -532,7 +501,6 @@ class BaryonifyShell(DefaultRunner):
             #Compute the displacement needed. Convert input distance from physical --> comoving.
             #Then convert the output from comoving --> physical since "pos" is in physical distance
             disp = self._evaluate(self.model, 'displacement', cosmo, r_sep/a, hid, halos, H) * a
-            if I_shell is not None: disp = disp * I_shell[halos][hid]
 
             #Now convert the 3D offset (disp along diff/r_sep, set to 0 if it is weird) into a shift in the
             #unit vector of the pixel: the unit vector of the new position minus the original unit vector
@@ -825,7 +793,6 @@ class BaryonifyShell(DefaultRunner):
                 if psel.size > 0:
                     pq = polar_quadrature(pix[psel], hidx[psel], u[psel])
                     P0[psel], Pb[psel] = pq['P0'], pq['Pb']
-                I = I_shell[hidx] if I_shell is not None else 1.0
 
                 #Whole-pixel transport of P0 by this halo's offset (pixels with no offset stay in place, as for the map)
                 moved      = np.any(own != 0, axis = 1)
@@ -834,7 +801,7 @@ class BaryonifyShell(DefaultRunner):
                 cp, cw     = cp.T.copy(), cw.T.copy()
                 cp[~moved] = pix[~moved, None]; cw[~moved] = np.array([1.0, 0, 0, 0])
 
-                dP    = I * (Pb - P0)
+                dP    = Pb - P0
                 c_idx = [pix, cp.ravel()]
                 c_val = [P0 + dP, -(P0[:, None] * cw).ravel()]
 
@@ -972,53 +939,6 @@ class BaryonifyShell(DefaultRunner):
             warnings.warn(f"The model projects halos over proj_cutoff = {proj} Mpc (half-length), but the shell "
                           f"is {2*half:0.3f} Mpc thick. Set proj_cutoff = {half:0.3f} so halos are projected as if at "
                           f"the center of the shell, without double counting between adjacent shells.")
-
-
-    def _completeness(self, cosmo, H, n_x = 256, n_M = 48, chunk = 100_000):
-        """
-        The fraction of each halo's one-halo mass, out to `epsilon_max * R`, that lies within the shell
-        (see `shell_completeness`). Returns an array with one entry per halo of the catalog.
-        """
-
-        chi_lo, chi_hi = self._shell_edges(cosmo)
-        M              = H['M']
-        chi_h          = H['D'] / H['a'] #Comoving distance of the halos (flat cosmology), consistent with D_A
-        a_s            = 1/(1 + self.LightconeShell.redshift)
-
-        #Comoving halo radius at the shell redshift, the same as for the profile weights below (so the profile's
-        #shape in r/R is consistent). The halo's true position within the shell only enters through chi_h.
-        R_h = _halo_radius(self.mass_def, cosmo, M, np.full(M.shape, a_s)) / a_s
-
-        #Profile weights, x^2 rho(x R), on a grid of masses at the shell redshift, normalized to unit integral
-        x    = np.geomspace(1e-3, self.epsilon_max, n_x)
-        lnM  = np.log(M)
-        lnMg = np.linspace(lnM.min(), lnM.max(), n_M) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
-        Mg   = np.exp(lnMg)
-        Rg   = _halo_radius(self.mass_def, cosmo, Mg, np.full(Mg.shape, a_s)) / a_s
-        W    = np.zeros([Mg.size, x.size])
-
-        for i in range(Mg.size):
-            rho  = np.asarray(self.completeness_profile.real(cosmo, x * Rg[i], Mg[i], a_s), dtype = float)
-            W[i] = x**2 * np.clip(np.where(np.isfinite(rho), rho, 0), 0, None)
-
-        norm = np.trapz(W, x, axis = 1)
-        assert np.all(norm > 0), "The completeness_profile has no positive mass within epsilon_max * R for some halo masses."
-        W = W / norm[:, None]
-
-        #Linear interpolation of the weights in log-mass, and the shell fraction at the halo's true position
-        dlnM = lnMg[1] - lnMg[0]
-        I    = np.ones(M.size)
-
-        for start in range(0, M.size, chunk):
-            s    = slice(start, start + chunk)
-            t    = np.zeros(lnM[s].size) if dlnM == 0 else np.clip((lnM[s] - lnMg[0]) / dlnM, 0, Mg.size - 1 - 1e-9)
-            i0   = t.astype(int)
-            f    = (t - i0)[:, None]
-            w    = W[i0] * (1 - f) + W[np.minimum(i0 + 1, Mg.size - 1)] * f
-            fs   = _shell_fraction(x[None, :] * R_h[s, None], (chi_h[s] - chi_lo)[:, None], (chi_hi - chi_h[s])[:, None])
-            I[s] = np.trapz(w * fs, x, axis = 1) / np.trapz(w, x, axis = 1)
-
-        return I
 
 
     def _tracer_weights(self, cosmo, H, owner, vec, n_x = 256, n_M = 32):
@@ -1676,21 +1596,6 @@ def _vec2lonlat(vec):
     phi           = np.arctan2(np.ascontiguousarray(vec[:, 1]), np.ascontiguousarray(vec[:, 0]))
     phi[phi < 0] += 2 * np.pi
     return np.degrees(phi), 90.0 - np.degrees(theta)
-
-
-def _shell_fraction(r, d_lo, d_hi):
-    """
-    Fraction of the surface of a sphere of (comoving) radius `r`, centered on a halo, that lies within a
-    shell bounded by two parallel planes. `d_lo` and `d_hi` are the signed distances from the halo to the
-    inner and outer edges, ie. `chi_halo - chi_min` and `chi_max - chi_halo`, which are both positive for a
-    halo inside the shell. For a direction cosine `mu` uniform in [-1, 1] the sphere point lies inside when
-    `-d_lo/r <= mu <= d_hi/r`, so the fraction is `(min(1, d_hi/r) - max(-1, -d_lo/r))/2`, clipped to [0, 1].
-    The planar limit is accurate since halo radii are much smaller than the shell's comoving distance.
-    """
-
-    with np.errstate(divide = 'ignore', invalid = 'ignore'):
-        f = (np.minimum(1, d_hi/r) - np.maximum(-1, -d_lo/r)) / 2
-    return np.clip(np.where(np.isfinite(f), f, 0), 0, 1)
 
 
 @njit(nogil = True)
