@@ -713,6 +713,20 @@ class BaryonifyShell(DefaultRunner):
         profiles are then those of the halo's own concentration (the DMO profile's `cdelta`), tabulated on a grid of
         log c in place of the redshift axis (at the median redshift of the halos; for thin shells), while the
         displacement remains the model's. Default None (the model's concentration-mass relation).
+    cross_los : bool, optional
+        If True (with `correction_cross` and `cross_field = 'center'`), the cross term of each halo's one-halo profile uses
+        only the displacements of the halos that are near it in 3D (comoving separation, including the line-of-sight
+        distance, within their cutout radius), instead of all the halos whose 2D cutouts cover the pixel. The halos
+        merely projected onto it (far along the line of sight) then no longer move its one-halo mass, as in 3D; the
+        map's whole-pixel transport is unchanged. Default False.
+    cross_los_radius : float, optional
+        With `cross_los`: apply the 3D-neighbour restriction only to the pixels within `cross_los_radius` R200c (comoving)
+        of each halo (its core), keeping the full cross term (all the halos covering the pixel) beyond. Default None (all
+        the pixels of the halo).
+    cross_los_weight : bool, optional
+        With `cross_los`: instead of a hard core radius, weight the two fields in every pixel by the halo's own-mass
+        fraction w = P1 / (P1 + b) (P1 its one-halo model mass in the pixel, at the pixel centre; b the map's mean per
+        pixel, the background column): u = w u_3D + (1 - w) (total - own). No free parameter. Default False.
     calibration_mass_edges : sequence of float, optional
         log10 M200c [Msun] edges of the mass bins in which f is fitted. Default (13, 13.25, 13.5, 13.75, 14, 14.5, 16).
     calibration_halos : int, optional
@@ -739,7 +753,8 @@ class BaryonifyShell(DefaultRunner):
                  correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0,
                  cross_field = 'center', cross_field_level = 3, cross_field_radius = 3, correction_richardson = False,
                  correction_adaptive_level = False, correction_adaptive_spacing = 0.1, correction_polar = False,
-                 polar_max_size = 4, correction_miscentering = None, correction_concentration = None):
+                 polar_max_size = 4, correction_miscentering = None, correction_concentration = None, cross_los = False,
+                 cross_los_radius = None, cross_los_weight = False):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -779,6 +794,11 @@ class BaryonifyShell(DefaultRunner):
         self.correction_adaptive_spacing = float(correction_adaptive_spacing)
         self.correction_polar       = bool(correction_polar)
         self.polar_max_size         = float(polar_max_size)
+        self.cross_los              = bool(cross_los)
+        self.cross_los_radius       = None if cross_los_radius is None else float(cross_los_radius)
+        self.cross_los_weight       = bool(cross_los_weight)
+        if self.cross_los and not (model_correction and correction_cross and cross_field == 'center'):
+            raise ValueError("cross_los needs model_correction, correction_cross and cross_field = 'center'.")
 
         if model_correction:
             if subpixel_tracers:
@@ -1275,6 +1295,16 @@ class BaryonifyShell(DefaultRunner):
             c_area  = 4*np.pi / orig_map.size                                                #Pixel solid angle
             c_lvl   = self.correction_level
             c_bkg   = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
+            if self.cross_los: #3D neighbours k of each halo j: comoving separation < k's cutout radius (comoving), CSR by j
+                from scipy.spatial import cKDTree
+                P3    = c_chi[:, None] * H['vec']; reach = H['radius'] * c_chi
+                pr    = cKDTree(P3).query_pairs(float(reach.max()), output_type = 'ndarray')
+                if pr.size == 0: pr = np.zeros((0, 2), dtype = np.int64)
+                dd    = np.linalg.norm(P3[pr[:, 0]] - P3[pr[:, 1]], axis = 1)
+                jj    = np.concatenate([pr[:, 0][dd < reach[pr[:, 1]]], pr[:, 1][dd < reach[pr[:, 0]]]])   #halo j ...
+                kk    = np.concatenate([pr[:, 1][dd < reach[pr[:, 1]]], pr[:, 0][dd < reach[pr[:, 0]]]])   #... moved by k
+                o     = np.argsort(jj, kind = 'stable'); los_k = kk[o]
+                los_ptr = np.concatenate([[0], np.cumsum(np.bincount(jj, minlength = len(H['M'])))])
             if isinstance(self.correction_calibration, dict): #A previous fit (eg. from the full map, for a subsample of it)
                 self.correction_fit = self.correction_calibration
                 c_grids = self._calibrated_tables(c_grids, self.correction_fit)
@@ -1576,6 +1606,25 @@ class BaryonifyShell(DefaultRunner):
                 if self.correction_cross: #u' of each pair (for the cross term's translation)
                     tot = pix_offsets[pix]
                     u   = tot - own
+                    if self.cross_los: #only the halos near this one in 3D move its one-halo mass (in its core, with cross_los_radius)
+                        u2d  = u
+                        core = np.ones(pix.size, dtype = bool) if (self.cross_los_radius is None or self.cross_los_weight) else ang * c_chi[hidx] < self.cross_los_radius * c_R[hidx]
+                        cnt = np.where(core, los_ptr[hidx + 1] - los_ptr[hidx], 0)
+                        u   = np.where(core[:, None], 0.0, u)
+                        if cnt.sum() > 0:
+                            rp  = np.repeat(np.arange(pix.size), cnt)
+                            st  = np.repeat(los_ptr[hidx] - np.cumsum(cnt) + cnt, cnt) + np.arange(cnt.sum())
+                            ks  = los_k[st]
+                            ak  = np.arccos(np.clip(x[rp]*H['vec'][ks, 0] + y[rp]*H['vec'][ks, 1] + z[rp]*H['vec'][ks, 2], -1, 1))
+                            inc = ak < H['radius'][ks]
+                            rp, ks = rp[inc], ks[inc]
+                            if rp.size:
+                                uk, ik = np.unique(ks, return_inverse = True)
+                                np.add.at(u, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
+                        if self.cross_los_weight: #ownership weighting: the halo's own fraction of the pixel's mass follows 3D
+                            p1c = pixel_average_level(pix, hidx, 0, 2)
+                            w   = (p1c / (p1c + c_bkg))[:, None]
+                            u   = w * u + (1 - w) * u2d
                     if f_avg:
                         o_avg, d_avg = field_average(halos, hid, pix, x, y, z)
                         o_avg, d_avg = o_avg * incut[:, None], d_avg * incut
