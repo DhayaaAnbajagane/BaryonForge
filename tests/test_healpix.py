@@ -20,6 +20,8 @@ Test index:
     test_subpixel_tracer_levels_structure: checks configurable rings/levels (eg. 64 / 16 / 4 tracers) and validation.
     test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
+    test_cross_term_modes: checks the cross term's modes (mass, isolated halos, 3D vs projected pairs).
+    test_los_neighbours: checks the 3D neighbour lists of the line-of-sight cross term.
 """
 
 import warnings
@@ -558,66 +560,54 @@ class FloorGaussian(BaseBFGProfiles):
 
 
 def test_model_correction_recovers_exact_model_halo():
+    #A halo smaller than 4 pixels (polar quadrature) and a larger one (sub-pixel samples): the own term removes most of
+    #the whole-pixel transport error of the exact model halo
     cosmo  = _cosmology()
     params = bfg.utils.build_cosmodict(cosmo)
-    NSIDE, M, z_h = 512, 1e15, 0.3
-    z_lo, z_hi    = 0.28, 0.32
-    chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
-    chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
-    #Floor chosen so the map's total mass is the shell's mean mass (the runner converts model masses with it)
-    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
-    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - M) / (4*np.pi*chi_h**2)
-    DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(2.5, floor)
-    for P in (DMO, DMB): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+    NSIDE, M = 512, 1e15
+    for z_h, z_lo, z_hi in ((0.3, 0.28, 0.32), (0.05, 0.04, 0.06)):
+        chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
+        chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
+        #Floor chosen so the map's total mass is the shell's mean mass (the runner converts model masses with it)
+        rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+        floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - M) / (4*np.pi*chi_h**2)
+        DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(2.5, floor)
+        for P in (DMO, DMB): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
 
-    def pixel_mass(profile, level = 5):
-        pix   = hp.query_disc(NSIDE, hp.ang2vec(30.0, 10.0, lonlat=True), np.radians(3.0))
-        n     = 4**level
-        child = (hp.ring2nest(NSIDE, pix)[:, None] * n + np.arange(n)[None, :]).ravel()
-        cv    = np.stack(hp.pix2vec(NSIDE * 2**level, child, nest=True), axis=1)
-        R     = np.arccos(np.clip(cv @ hp.ang2vec(30.0, 10.0, lonlat=True), -1, 1)) * chi_h
-        out   = np.full(hp.nside2npix(NSIDE), floor) * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2
-        out[pix] = profile.projected(cosmo, R, M, 1/(1 + z_h)).reshape(pix.size, n).mean(axis=1) * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2
-        return out
+        def pixel_mass(profile, level = 5):
+            pix   = hp.query_disc(NSIDE, hp.ang2vec(30.0, 10.0, lonlat=True), 20.0 / chi_h)
+            n     = 4**level
+            child = (hp.ring2nest(NSIDE, pix)[:, None] * n + np.arange(n)[None, :]).ravel()
+            cv    = np.stack(hp.pix2vec(NSIDE * 2**level, child, nest=True), axis=1)
+            R     = np.arccos(np.clip(cv @ hp.ang2vec(30.0, 10.0, lonlat=True), -1, 1)) * chi_h
+            out   = np.full(hp.nside2npix(NSIDE), floor) * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2
+            out[pix] = profile.projected(cosmo, R, M, 1/(1 + z_h)).reshape(pix.size, n).mean(axis=1) * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2
+            return out
 
-    original, exact = pixel_mass(DMO), pixel_mass(DMB)
-    Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
-    Disp.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
-                            R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
-    catalog = bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z_h], params.copy())
+        original, exact = pixel_mass(DMO), pixel_mass(DMB)
+        Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+        Disp.setup_interpolator(z_min=z_h - 0.04, z_max=z_h + 0.04, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                                R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
+        catalog = bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z_h], params.copy())
 
-    def run(**kw):
-        shell = bfg.LightconeShell(map=original, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            return bfg.BaryonifyShell(catalog, shell, epsilon_max=4, model=Disp, verbose=False, **kw).process()
+        def run(**kw):
+            shell = bfg.LightconeShell(map=original, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                return bfg.BaryonifyShell(catalog, shell, epsilon_max=4, model=Disp, verbose=False, **kw).process()
 
-    near   = hp.query_disc(NSIDE, hp.ang2vec(30.0, 10.0, lonlat=True), np.radians(0.4))
-    err    = lambda m: np.abs(m[near] - exact[near]).sum()
-    plain  = err(run())
-    errs   = [err(run(model_correction=True, correction_epsilon=4, correction_level=L)) for L in (0, 1, 2)]
-    print('plain', plain, 'corrected (level 0, 1, 2)', errs)
-    assert errs[2] < 0.1 * plain
-    assert errs[2] <= errs[1] <= errs[0] * 1.0001
-    #Adaptive sampling level (finer sub-samples near the halo) is at least as accurate as the fixed level
-    adaptive = err(run(model_correction=True, correction_epsilon=4, correction_level=2, correction_adaptive_level=True,
-                       correction_adaptive_spacing=0.05))
-    print('adaptive level', adaptive)
-    assert adaptive <= errs[2] * 1.0001
-
-    #Calibrated profile: f = 1 reproduces the model correction, and a fit on this map (the model halo) keeps it accurate
-    base = run(model_correction=True, correction_epsilon=4, correction_level=2)
-    one  = dict(lnM=np.log([M]), a=np.ones((1, 7)))
-    assert np.allclose(run(model_correction=True, correction_epsilon=4, correction_level=2, correction_calibration=one), base, rtol=1e-10, atol=0)
-    fitted = err(run(model_correction=True, correction_epsilon=4, correction_level=2, correction_calibration=True,
-                     calibration_knots=(0.05, 0.2, 0.8, 3.2)))
-    print('calibrated fit', fitted)
-    assert fitted < 0.2 * plain
+        near  = hp.query_disc(NSIDE, hp.ang2vec(30.0, 10.0, lonlat=True), 8.0 / chi_h)
+        err   = lambda m: np.abs(m[near] - exact[near]).sum()
+        plain = err(run())
+        corr  = err(run(model_correction=True, correction_cross=None))
+        print('z', z_h, 'plain', plain, 'corrected', corr)
+        assert corr < 0.1 * plain
 
 
-def test_cross_term_vanishes_for_isolated_halo_and_conserves_mass():
-    #The one-halo cross term uses the other halos' offset u': for an isolated halo it vanishes (both cross_field modes),
-    #and with two overlapping halos it conserves mass (its exact and whole-pixel parts are each mass conserving)
+def test_cross_term_modes():
+    #The one-halo cross term (all modes) vanishes for an isolated halo and conserves mass. For two halos near each other in
+    #3D, the line-of-sight modes reduce to the first-order one (the same halos move each core); for two halos that only
+    #overlap on the sky (far apart along the line of sight), they differ from it
     cosmo  = _cosmology()
     params = bfg.utils.build_cosmodict(cosmo)
     NSIDE, M, z_h = 256, 1e15, 0.3
@@ -632,7 +622,7 @@ def test_cross_term_vanishes_for_isolated_halo_and_conserves_mass():
     Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
     Disp.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
                             R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
-    sep  = np.degrees(3.0 / chi_h)                                          #3 Mpc apart: overlapping cutouts
+    sep  = np.degrees(3.0 / chi_h)                                          #3 Mpc apart on the sky: overlapping cutouts
     base = np.full(hp.nside2npix(NSIDE), floor * (4*np.pi/hp.nside2npix(NSIDE)) * chi_h**2)
     vec  = np.stack(hp.pix2vec(NSIDE, np.arange(base.size)), axis = 1)
     def halo_map(ras):
@@ -641,22 +631,48 @@ def test_cross_term_vanishes_for_isolated_halo_and_conserves_mass():
             R = np.arccos(np.clip(vec @ hp.ang2vec(ra, 10.0, lonlat=True), -1, 1)) * chi_h
             out += M / (2*np.pi*1.5**2) * np.exp(-R**2/2/1.5**2) * (4*np.pi/base.size) * chi_h**2
         return out
-    def run(ras, **kw):
-        cat   = bfg.HaloLightConeCatalog(list(ras), [10.0] * len(ras), [M] * len(ras), [z_h] * len(ras), params.copy())
+    def run(ras, zs, cross):
+        cat   = bfg.HaloLightConeCatalog(list(ras), [10.0] * len(ras), [M] * len(ras), list(zs), params.copy())
         shell = bfg.LightconeShell(map=halo_map(ras), cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             R = bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True,
-                                   correction_epsilon=1.5, correction_level=2, **kw)
+                                   correction_level=2, correction_cross=cross)
             return R.process(), shell.map.sum()
-    one, _ = run([30.0])
-    for cf in ('center', 'average'):
-        assert np.allclose(run([30.0], correction_cross=True, cross_field=cf)[0], one, rtol=1e-9, atol=1e-6 * one.max())
-    two, _ = run([30.0, 30.0 + sep])
-    for cf in ('center', 'average'):
-        out, total = run([30.0, 30.0 + sep], correction_cross=True, cross_field=cf)
-        assert np.isfinite(out).all()
-        assert abs(out.sum() - two.sum()) < 1e-9 * total                   #the cross term adds no net mass
+    modes = ('first_order', 'core', 'ownership')
+    one   = run([30.0], [z_h], None)[0]
+    for mode in modes:
+        assert np.allclose(run([30.0], [z_h], mode)[0], one, rtol=1e-9, atol=1e-6 * one.max())
+    pairs = {'3D': [z_h, z_h], 'projected': [0.285, 0.315]}                  #the projected pair is ~110 Mpc apart
+    for name, zs in pairs.items():
+        none = run([30.0, 30.0 + sep], zs, None)[0]
+        outs = {}
+        for mode in modes:
+            out, total = run([30.0, 30.0 + sep], zs, mode)
+            assert np.isfinite(out).all()
+            assert abs(out.sum() - none.sum()) < 1e-9 * total              #the cross term adds no net mass
+            outs[mode] = out
+        diff = lambda m: np.abs(outs[m] - outs['first_order']).max() / np.abs(outs['first_order'] - none).max()
+        if name == '3D':
+            assert diff('core') < 1e-6 and diff('ownership') < 1e-6
+        else:
+            assert diff('core') > 1e-2 and diff('ownership') > 1e-2
+    with pytest.raises(ValueError):
+        bfg.BaryonifyShell(bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z_h], params.copy()),
+                           bfg.LightconeShell(map=base, cosmo=params.copy(), z_min=z_lo, z_max=z_hi), epsilon_max=4, model=Disp,
+                           model_correction=True, correction_cross='los')
+
+
+def test_los_neighbours():
+    #k is a neighbour of j if their 3D separation is below k's reach; the lists are in CSR form over j
+    from BaryonForge.Runners.HealpixRunner import _los_neighbours
+    pos   = np.array([[0.0, 0, 1000], [3.0, 0, 1000], [3.0, 0, 1110], [500.0, 0, 1000]])
+    reach = np.array([8.0, 8.0, 8.0, 2.0])
+    ptr, k = _los_neighbours(pos, reach)
+    nb = [sorted(k[ptr[j]:ptr[j + 1]].tolist()) for j in range(len(pos))]
+    assert nb == [[1], [0], [], []]                                         #halo 2 only overlaps 0 and 1 in projection
+    ptr, k = _los_neighbours(pos[:1], reach[:1])
+    assert ptr.tolist() == [0, 0] and k.size == 0
 
 
 def test_pair_divergence_of_a_linear_field():

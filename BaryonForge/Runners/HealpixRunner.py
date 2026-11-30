@@ -6,9 +6,9 @@ from numba import njit
 import warnings
 from contextlib import contextmanager
 
-from scipy import interpolate, integrate
+from scipy import interpolate
 from tqdm import tqdm
-from ..utils.Tabulate import _get_parameter, _set_parameter
+from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
 from ._chunks import _add_at, _row_adder, _zeros, _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs
 
@@ -66,13 +66,24 @@ def _unit_vector_shift(x, y, z, pos, diff, r, disp):
     return out
 
 
-def _fine_deposit(NSIDE, L, q, m):
-    """Bilinear deposit of sample masses `m` at unit vectors `q` onto the HEALPix grid at NSIDE * 2^L, mapped to their parent
-    pixels at NSIDE (RING). Returns (parent pixel indices, values); linear in sub-sample shifts, unlike a nearest-pixel binning."""
-    th, ph = hp.vec2ang(q)
-    fp, fw = hp.get_interp_weights(NSIDE * 2**L, th, ph)
-    par    = hp.nest2ring(NSIDE, hp.ring2nest(NSIDE * 2**L, fp.ravel()) >> (2 * L))
-    return par, (fw * m[None, :]).ravel()
+def _los_neighbours(pos, reach):
+    """
+    Halos near each other in 3D, for the line-of-sight cross term: k is a neighbour of j if their comoving separation is
+    below k's cutout radius (comoving), `|pos_k - pos_j| < reach_k`. Returns (ptr, k) in compressed sparse row form
+    over j: the neighbours of j are k[ptr[j]:ptr[j + 1]].
+    """
+
+    from scipy.spatial import cKDTree
+    pr = cKDTree(pos).query_pairs(float(reach.max()), output_type = 'ndarray') if len(pos) > 1 else np.zeros((0, 2), dtype = np.int64)
+    if pr.size == 0: pr = np.zeros((0, 2), dtype = np.int64)
+    dd = np.linalg.norm(pos[pr[:, 0]] - pos[pr[:, 1]], axis = 1)
+    jj = np.concatenate([pr[:, 0][dd < reach[pr[:, 1]]], pr[:, 1][dd < reach[pr[:, 0]]]])   #halo j ...
+    kk = np.concatenate([pr[:, 1][dd < reach[pr[:, 1]]], pr[:, 0][dd < reach[pr[:, 0]]]])   #... moved by k
+    o  = np.argsort(jj, kind = 'stable')
+    return np.concatenate([[0], np.cumsum(np.bincount(jj, minlength = len(pos)))]), kk[o]
+
+
+_POLAR_MAX_SIZE = 4 #Halos with R200c below this many pixels get the model correction's polar quadrature
 
 
 def _per_group_sum(group, values):
@@ -570,167 +581,50 @@ class BaryonifyShell(DefaultRunner):
         scheme (16 tracers in the center pixel, 4 in its neighbours); eg. (3, 2) is deeper, (2, 1, 1) wider.
         Where rings of different halos overlap, the pixel takes the highest level, and the most massive of its halos.
     model_correction : bool, optional
-        If True, the discretization error of the whole-pixel transport is removed halo by halo, using the halo's own
-        model profile, for which the exact answer is known: transporting the projected DMO profile by the 2D
-        displacement gives the projected DMB profile. For every (halo, pixel) pair within `correction_epsilon` R of
-        the halo, the pixel-averaged model masses P_DMO, P_DMB are computed with 4^`correction_level` sub-pixel samples,
-        and the map receives `P_DMO + I (P_DMB - P_DMO)` minus the whole-pixel transport of `P_DMO` (moved by this halo's
-        displacement and deposited with the same bilinear weights), with I the shell completeness (1 if not used).
-        For every (halo, pixel) pair of the cutout, the pixel-averaged model masses are computed with sub-pixel samples
-        near the halo (see `correction_epsilon`, `correction_level`).
-        To linear order in the displacement this leaves only the discretization error of transporting the residual
-        (map minus the halo's expected profile), and the correction vanishes in the continuum limit. The model must
-        be a `Baryonification2D` (its `DMO` and `DMB` profiles are tabulated), and the shell edges are needed (to
-        convert model masses to map units with the shell's mean density). Not combined with `subpixel_tracers`.
+        If True, the discretization error of the whole-pixel transport is removed halo by halo, using the halo's model
+        profiles, whose exact transport is known: the projected DMO profile moved by the 2D displacement is the
+        projected DMB profile. With P the model's pixel masses (map units), b the map's mean per pixel (the uniform
+        background), W_v[F] the whole-pixel transport of a pixel field F by offsets v (the map's bilinear deposit), o_h
+        a halo's displacement and o the total offset of each pixel, the corrected map is
+
+            W_o[map] + sum_h C_h - (W_o[b] - b),
+            C_h = (P_DMO - b) + I (P_DMB - P_DMO) - W_{o_h}[P_DMO - b] + (cross term, `correction_cross`),
+
+        over the pixels of each halo's cutout, with I the shell completeness (1 if not used). The own term C_h replaces
+        the whole-pixel transport of the halo's model by its exact one. The uniform background's whole-pixel transport is
+        removed once, with the total offsets, rather than once per halo: it is not linear in the offset (its numerical
+        diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
+        Pixel masses of halos smaller than 4 pixels (R200c) come from a polar quadrature centred on the halo (exact ring
+        masses from the tabulated enclosed masses, nodes a quarter pixel apart, log-spaced rings in the core), which
+        resolves the transport within the pixel holding such a halo at any resolution; larger halos use
+        4^`correction_level` sub-pixel samples within `correction_epsilon` R200c, and the pixel-centre value beyond.
+        The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component for the
+        cross term, and the shell edges are needed (to convert model masses to map units with the shell's mean
+        density). Not combined with `subpixel_tracers`. Default False.
     correction_epsilon : float, optional
-        The correction is applied to every pixel of each halo's cutout (out to `epsilon_max`, where the displacement
-        vanishes, so that mass is conserved). Within `correction_epsilon` R200c (comoving) the pixel averages of the
-        model profiles use 4^`correction_level` sub-pixel samples; beyond, the pixel-center value. Default 4.
+        Radius, in R200c (comoving), within which the model's pixel masses of halos of at least 4 pixels use sub-pixel
+        samples. The correction itself covers each halo's whole cutout. Default 1.5.
     correction_level : int, optional
-        Pixel averages of the model profiles within `correction_epsilon` use the 4^level children of each pixel.
-        Default 2 (16 samples).
-    correction_cross : bool, optional
-        If True, the model correction also removes the discretization error of each halo's one-halo profile under the
-        displacement of the OTHER halos (eg. a group in the outskirts of a cluster, whose cusp is moved by the cluster's
-        displacement). The map is moved by the total offset of each pixel, while the per-halo correction above only
-        treats each halo's own displacement. With u = (total - own) offset at the pixel, and T_own(P_1h) the exact
-        transport of the halo's one-halo profile (`model.DMO.DarkMatter`) by its own displacement
-        (= f(x0(x)) Sigma_DMB(x), f = Sigma_1h / Sigma_DMO), the map receives [T_own(P_1h) translated by u - T_own(P_1h)]
-        minus [whole-pixel transport of P_1h by the total offset - that by the own offset]. Only the compact one-halo
-        part is treated this way: the model's two-halo / background part would be counted once per overlapping halo.
-        Default False.
-    correction_tracers : HaloLightConeCatalog, optional
-        Halos below the catalog's mass cut, which are not displaced, but whose one-halo profiles are moved by the
-        catalog halos' displacements. Each gets the `correction_cross` term with its own displacement set to zero
-        (u = the pixel's total offset), out to `tracer_epsilon` R200c of its center (sub-pixel samples within
-        `correction_epsilon`, pixel centers beyond). Needs `correction_cross`. Default None.
-    tracer_epsilon : float, optional
-        Extent of the `correction_tracers` cross term, in R200c. Default 4.
-    tracer_transport : str, optional
-        'translate' (default): the cross term of `correction_tracers` uses the translation by the local offset plus the
-        first-order compression. 'exact': each pixel of the halo (within `correction_epsilon` R200c) is split into
-        4^`tracer_level` sub-pixel samples carrying the model one-halo mass, each sample is moved by the total offset
-        interpolated at its own position, and deposited bilinearly on the grid at NSIDE 2^`tracer_level` (summed to the
-        parent pixels); the whole-pixel
-        transport of the same profile is subtracted as before. Exactly mass-conserving, and converges with `tracer_level`.
-    tracer_level : int, optional
-        Sub-pixel level of the 'exact' tracer transport. Default 2.
-    cross_transport : str, optional
-        'translate' (default): the `correction_cross` term uses the translation by the other halos' offset u plus the
-        first-order compression. 'exact': within `correction_epsilon` R200c, each pixel's one-halo model mass is split
-        into 4^`cross_level` sub-pixel samples, each moved by the halo's own displacement at the sample plus u (the
-        pair's), and deposited bilinearly on the grid at NSIDE 2^`cross_level` (summed to the parent pixels); the exact
-        part of the cross term is [deposit at own + u] - [deposit at own]. (A nearest-pixel binning of the samples cannot
-        resolve offsets smaller than the sample spacing.) Exactly
-        mass-conserving and converges with `cross_level`; the translation is kept beyond `correction_epsilon`.
-    cross_level : int, optional
-        Sub-pixel level of the 'exact' cross transport. Default 2.
-    correction_min_size : float, optional
-        Halos whose angular R200c is smaller than this many pixel sizes (sqrt of the pixel area) get no model correction
-        (own or cross term); they are only displaced by whole pixels. Default 0 (all halos are corrected).
-    correction_mass_fix : bool, optional
-        If True, the net mass of each halo's own-term correction, sum over its pixels of I (P_b - P_0) (zero for the exact
-        pixel averages, but not for their sampled estimates when the halo is not resolved by the samples), is removed in
-        proportion to P_0. Default False.
-    correction_inner_pixels : float, optional
-        Pixels whose centres are within this many pixel sizes of the halo centre are also pixel-averaged with
-        4^`correction_level` samples (in addition to those within `correction_epsilon` R200c). Default 0.
-    correction_twohalo : bool, optional
-        If False, the profiles of the model correction are built without the two-halo clustering (xi = 0: the one-halo
-        term plus the excluded mean background), eg. when the neighbouring halos are treated explicitly by the cross
-        term. The displacement is not changed. Default True.
-    correction_background_total : bool, optional
-        If True, the whole-pixel transport of the uniform background b (the map mean) is removed from every halo's
-        correction, sum_h (W_h[b] - b), and applied once with the total offsets, -(W_tot[b] - b). The whole-pixel
-        transport is not linear in the offset (its numerical diffusion goes as |u|), so the per-halo terms, with
-        |u_h| summed over the halos overlapping a pixel, overcount the background's diffusion where offsets partly
-        cancel. The exact transport of the background (linear in u) stays per halo. Default False.
-    cross_min_size : float, optional
-        The one-halo cross term is applied only to halos whose angular R200c is at least this many pixel sizes. Its
-        translation of the halo's one-halo profile by the other halos' offset at the pixel centre assumes the profile
-        is spread over pixels; for a halo within a pixel it is not consistent with the whole-pixel part. Default 0.
-    cross_field : str, optional
-        The other halos' displacement u' used in the exact part of the one-halo cross term (the whole-pixel part always
-        uses the pixel-centre offsets, as the whole-pixel transport does). 'center': u' at the pixel centre and div u'
-        from a least-squares gradient over the neighbouring pixels. 'average': the pixel averages of u' and of div u'
-        (to first order, the exact change of a pixel's mass is -int div(Q u') dA = -<u'>.int grad Q - Q int div u' when
-        either Q or u' is smooth over the pixel). Each halo's displacement and its analytic divergence, du/dr + u/r,
-        are averaged over 4^`cross_field_level` sub-samples in the pixels within `cross_field_radius` R200c of the halo
-        (or within `correction_inner_pixels`) and taken at the centre elsewhere, and summed over halos. This matters when u' comes from halos within a pixel, whose
-        displacement fields vary within it. Default 'center'.
-    cross_field_level : int, optional
-        Sub-pixel level of the averages for cross_field = 'average'. Default 3.
-    correction_richardson : bool, optional
-        If True, the sub-sampled pixel averages of the model profiles (4^`correction_level` child-centre samples) are
-        Richardson-extrapolated with those at the level below, (4 P_L - P_(L-1)) / 3: the child-centre (midpoint)
-        average has an error ~ h^2 (curvature of the profile), which is not small for the cuspy DMO profile in the pixel
-        holding the halo when the halo is about a pixel in size (eg. +0.7% of that pixel's mass at level 3 for
-        R200c = 0.75 pixel), and over-estimates the mass the whole-pixel transport moves out of it. Default False.
-    correction_adaptive_level : bool, optional
-        If True, the pixels within max(2.5 R200c, 1 pixel) of a halo are pixel-averaged with sub-samples spaced by
-        ~`correction_adaptive_spacing` R200c (level ceil(log2(pixel / spacing)), between `correction_level` and 6), the others with
-        `correction_level`. For a halo smaller than the pixel the transport moves mass within the pixel holding it on
-        scales of R200c, which a fixed level does not resolve (eg. at level 3 the centre of a halo of 0.3 pixel keeps
-        ~24% too much of the mass it loses). Default False.
-    correction_adaptive_spacing : float, optional
-        Target sample spacing of correction_adaptive_level, in units of R200c. Default 0.1.
-    correction_polar : bool, optional
-        If True, all the pixel masses of the model profiles (own and cross terms) of halos smaller than
-        `polar_max_size` pixels (R200c) are computed with a polar quadrature centred on the halo rather than by
-        sub-sampling each pixel: the profiles are radial about the halo, so one grid (radii log-spaced in the core and
-        a quarter pixel apart beyond, angles a quarter pixel apart; each node given to the pixel it is in) resolves
-        how the transport moves mass within and around the pixel holding a halo smaller than it, at any resolution.
-        The DMO and transported DMO profiles are integrated as their excess over the background (added exactly), and
-        the cross term's translation of each pixel by its u' is done on the quadrature nodes (a node counts for a
-        pixel when moved by that pixel's u' it falls in it), so that thin features are translated whole. Larger halos (resolved by the sub-pixel samples) keep them.
-        Default False.
-    polar_max_size : float, optional
-        Halos with R200c below this many pixels use the polar quadrature (correction_polar). Default 4.
-    cross_field_radius : float, optional
-        For cross_field = 'average': each halo's displacement and divergence are averaged over sub-samples in the pixels
-        within this many R200c of it (where its field varies within a pixel) or within `correction_inner_pixels`,
-        and taken at the pixel centre elsewhere. Default 3.
-    correction_calibration : bool or dict, optional
-        If True, the model correction uses the mean profile of the input map around halos instead of the model's DMO
-        profile: Sigma(x, M) = f(x, M) Sigma_DMO(x, M), with f piecewise linear in log x on `calibration_knots`
-        (constant beyond them) and linear in log M between the `calibration_mass_edges` bins. In each mass bin, f is
-        a linear least-squares fit of the pixel values of the map within 1.25 max(knots) R200c of up to
-        `calibration_halos` halos, with the model averaged over 64 sub-pixel samples per pixel (so the fit
-        deconvolves the pixel). Its exact transport by the same 2D displacement is computed from the enclosed
-        masses: M_new(x) = M_f(x0(x)), where x0 maps to x under the displacement, M_DMB(x) = M_DMO(x0), ie.
-        Sigma_new(x) = f(x0(x)) Sigma_DMB(x) (the DMB profile for f = 1). The fit is stored in `correction_fit`; a fit (dict) can also be passed here, to
-        use it as is (eg. one fitted on the full map, for a subsample of its particles). Default False.
-    calibration_knots : sequence of float, optional
-        Knots of f, in units of R200c (comoving). Default (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2).
-    correction_miscentering : dict, optional
-        Offsets of the halos' true centres from the catalogue positions, for the model correction's profiles:
-        dict(lnM = log M200c of each mass bin (increasing), offsets = list of arrays of offsets in units of R200c, one per
-        bin). The DMO (and one-halo) profiles of the correction are then their azimuthal averages over the offsets
-        (each mass node takes the nearest bin), before their exact transport: the halo's displacement is radial about the
-        catalogue position, so the transport of the offset-averaged profile is exact for the ensemble. Default None.
-    correction_concentration : str, optional
-        Name of a catalogue column with each halo's concentration c200c: the model correction's DMO (and one-halo)
-        profiles are then those of the halo's own concentration (the DMO profile's `cdelta`), tabulated on a grid of
-        log c in place of the redshift axis (at the median redshift of the halos; for thin shells), while the
-        displacement remains the model's. Default None (the model's concentration-mass relation).
-    cross_los : bool, optional
-        If True (with `correction_cross` and `cross_field = 'center'`), the cross term of each halo's one-halo profile uses
-        only the displacements of the halos that are near it in 3D (comoving separation, including the line-of-sight
-        distance, within their cutout radius), instead of all the halos whose 2D cutouts cover the pixel. The halos
-        merely projected onto it (far along the line of sight) then no longer move its one-halo mass, as in 3D; the
-        map's whole-pixel transport is unchanged. Default False.
-    cross_los_radius : float, optional
-        With `cross_los`: apply the 3D-neighbour restriction only to the pixels within `cross_los_radius` R200c (comoving)
-        of each halo (its core), keeping the full cross term (all the halos covering the pixel) beyond. Default None (all
-        the pixels of the halo).
-    cross_los_weight : bool, optional
-        With `cross_los`: instead of a hard core radius, weight the two fields in every pixel by the halo's own-mass
-        fraction w = P1 / (P1 + b) (P1 its one-halo model mass in the pixel, at the pixel centre; b the map's mean per
-        pixel, the background column): u = w u_3D + (1 - w) (total - own). No free parameter. Default False.
-    calibration_mass_edges : sequence of float, optional
-        log10 M200c [Msun] edges of the mass bins in which f is fitted. Default (13, 13.25, 13.5, 13.75, 14, 14.5, 16).
-    calibration_halos : int, optional
-        Maximum number of halos (randomly chosen, fixed seed) per mass bin used in the fit. Default 20000.
+        The sub-pixel samples are the 4^level children of each pixel. Default 3 (64 samples).
+    correction_cross : {'ownership', 'core', 'first_order', None}, optional
+        The cross term: the error of moving each halo's compact one-halo profile by the OTHER halos' displacement,
+        u = o - o_h at each pixel. With Q the halo's one-halo profile exactly transported by its own displacement, the
+        map receives [Q translated by u and compressed by div u] - Q (to first order, the per-halo mass kept), minus
+        [W_o - W_{o_h}] of the one-halo pixel masses (what the map's transport did to them). The halos that u sums:
+
+        - 'first_order': all the halos whose cutouts cover the pixel. Halos that merely overlap on the sky, far along
+          the line of sight, are then treated as companions, and the first-order translation fails for their
+          overlapping cores (an error that does not converge with resolution).
+        - 'core': within `cross_core_radius` R200c of the halo, only the halos near it in 3D (comoving separation
+          below their cutout radius), so that halos merely projected onto its core do not move it, as in 3D; beyond,
+          as 'first_order'.
+        - 'ownership' (default): no radius. In every pixel the two fields are weighted by the halo's own share of the
+          pixel's mass, w = P1 / (P1 + b) (P1 its one-halo model mass at the pixel centre): u = w u_3D + (1 - w) u_2D.
+          The halo's own mass follows 3D, the background column follows the 2D transport. It adapts to halo mass and
+          to the shell thickness (through b).
+        - None: no cross term (needed with `shell_completeness`, with which it is not implemented).
+    cross_core_radius : float, optional
+        Core radius of `correction_cross = 'core'`, in R200c (comoving). Default 1.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -745,16 +639,8 @@ class BaryonifyShell(DefaultRunner):
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, shell_completeness = False, completeness_profile = None, subpixel_tracers = False, tracer_profile = None,
-                 tracer_levels = (2, 1), model_correction = False, correction_epsilon = 4, correction_level = 2,
-                 correction_calibration = False, calibration_knots = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2),
-                 calibration_mass_edges = (13, 13.25, 13.5, 13.75, 14, 14.5, 16), calibration_halos = 20000, correction_cross = False,
-                 correction_tracers = None, tracer_epsilon = 4, tracer_transport = 'translate', tracer_level = 2,
-                 cross_transport = 'translate', cross_level = 2, correction_min_size = 0, correction_mass_fix = False,
-                 correction_inner_pixels = 0, correction_twohalo = True, correction_background_total = False, cross_min_size = 0,
-                 cross_field = 'center', cross_field_level = 3, cross_field_radius = 3, correction_richardson = False,
-                 correction_adaptive_level = False, correction_adaptive_spacing = 0.1, correction_polar = False,
-                 polar_max_size = 4, correction_miscentering = None, correction_concentration = None, cross_los = False,
-                 cross_los_radius = None, cross_los_weight = False):
+                 tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3,
+                 correction_cross = 'ownership', cross_core_radius = 1.0):
 
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -767,38 +653,10 @@ class BaryonifyShell(DefaultRunner):
         self.model_correction     = model_correction
         self.correction_epsilon   = float(correction_epsilon)
         self.correction_level     = int(correction_level)
-        self.correction_calibration = correction_calibration
-        self.calibration_knots      = np.asarray(calibration_knots, dtype = float)
-        self.calibration_mass_edges = np.asarray(calibration_mass_edges, dtype = float)
-        self.calibration_halos      = int(calibration_halos)
-        self.correction_cross       = correction_cross
-        self.correction_tracers     = correction_tracers
-        self.tracer_epsilon         = float(tracer_epsilon)
-        self.tracer_transport       = tracer_transport
-        self.tracer_level           = int(tracer_level)
-        self.cross_transport        = cross_transport
-        self.cross_level            = int(cross_level)
-        self.correction_min_size    = float(correction_min_size)
-        self.correction_mass_fix    = bool(correction_mass_fix)
-        self.correction_inner_pixels = float(correction_inner_pixels)
-        self.correction_twohalo     = bool(correction_twohalo)
-        self.correction_background_total = bool(correction_background_total)
-        self.cross_min_size         = float(cross_min_size)
-        self.correction_miscentering = correction_miscentering
-        self.correction_concentration = correction_concentration
-        self.cross_field            = cross_field
-        self.cross_field_level      = int(cross_field_level)
-        self.cross_field_radius     = float(cross_field_radius)
-        self.correction_richardson  = bool(correction_richardson)
-        self.correction_adaptive_level = bool(correction_adaptive_level)
-        self.correction_adaptive_spacing = float(correction_adaptive_spacing)
-        self.correction_polar       = bool(correction_polar)
-        self.polar_max_size         = float(polar_max_size)
-        self.cross_los              = bool(cross_los)
-        self.cross_los_radius       = None if cross_los_radius is None else float(cross_los_radius)
-        self.cross_los_weight       = bool(cross_los_weight)
-        if self.cross_los and not (model_correction and correction_cross and cross_field == 'center'):
-            raise ValueError("cross_los needs model_correction, correction_cross and cross_field = 'center'.")
+        self.correction_cross     = correction_cross
+        self.cross_core_radius    = float(cross_core_radius)
+        if correction_cross not in ('ownership', 'core', 'first_order', None):
+            raise ValueError(f"correction_cross must be 'ownership', 'core', 'first_order' or None, but got {correction_cross!r}.")
 
         if model_correction:
             if subpixel_tracers:
@@ -807,12 +665,10 @@ class BaryonifyShell(DefaultRunner):
                 raise ValueError("model_correction needs the shell edges (to convert model masses to map units). Pass z_min and z_max to the LightconeShell.")
             if not (hasattr(model, 'DMO') and hasattr(model, 'DMB')):
                 raise ValueError("model_correction needs a Baryonification2D model (with DMO and DMB profiles).")
-            if correction_cross and not hasattr(model.DMO, 'DarkMatter'):
-                raise ValueError("correction_cross needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly).")
-            if (correction_tracers is not None) and not correction_cross:
-                raise ValueError("correction_tracers needs correction_cross = True.")
-            if correction_cross and shell_completeness:
-                raise ValueError("correction_cross is not implemented with shell_completeness.")
+            if (correction_cross is not None) and not hasattr(model.DMO, 'DarkMatter'):
+                raise ValueError("The cross term (correction_cross) needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), or pass correction_cross = None.")
+            if (correction_cross is not None) and shell_completeness:
+                raise ValueError("The cross term (correction_cross) is not implemented with shell_completeness; pass correction_cross = None.")
 
         L = self.tracer_levels
         if (len(L) == 0) or (L[0] < 1) or any(l < 0 for l in L) or any(a < b for a, b in zip(L[:-1], L[1:])):
@@ -992,152 +848,45 @@ class BaryonifyShell(DefaultRunner):
         lnM  = np.log(H['M']); z = 1/H['a'] - 1
         lnMg = np.linspace(lnM.min(), lnM.max(), n_M) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
         zg   = np.linspace(z.min(), z.max(), n_z) if z.max() > z.min() else z.min() + np.zeros(2)
-        c_mode = self.correction_concentration is not None
-        if c_mode: #the second table axis is log c200c (at the median redshift)
-            lnc  = np.log(H['c_corr']); z_ref = float(np.median(z))
-            zg   = np.linspace(lnc.min(), lnc.max(), 12) if lnc.max() > lnc.min() else lnc.min() + np.zeros(2)
-        a_of = (lambda zz: 1/(1 + z_ref)) if c_mode else (lambda zz: 1/(1 + zz))
-        def set_c(j): #the DMO profile's concentration for table node j (None: the model's c-M relation)
-            if c_mode: _set_parameter(self.model.DMO, 'cdelta', None if j is None else float(np.exp(zg[j])))
         lnxg = np.linspace(np.log(1e-3), np.log(1.05 * max(self.correction_epsilon, self.epsilon_max)), n_x)
         tabs = np.zeros([2, lnMg.size, zg.size, lnxg.size])
         #The two-halo term's correlation function depends only on z: tabulate it once per z node, not once per (M, z) node
-        xi = _TabulatedXi(cosmo) if self.correction_twohalo else (lambda r, a: np.zeros(np.shape(r)))
-        with _shared_xi([self.model.DMO, self.model.DMB], xi):
+        with _shared_xi([self.model.DMO, self.model.DMB], _TabulatedXi(cosmo)):
             for j, zz in enumerate(zg):
-                a  = a_of(zz); set_c(j)
+                a  = 1/(1 + zz)
                 Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
                 for i in range(lnMg.size):
                     for k, prof in enumerate([self.model.DMO, self.model.DMB]):
                         S = np.asarray(prof.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                         S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                         tabs[k, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
-        if self.correction_miscentering is not None: tabs = self._miscentred_tables(lnMg, lnxg, tabs)
         #The displacement the runner applies (zero beyond the cutout, epsilon_max R200c), in units of R200c. The exact
         #transport of a profile is computed with it (`_transport_table`), so that it conserves mass like the map's
         #transport, rather than taken as the DMB profile (which differs from it near and beyond the cutout).
-        set_c(None)
         self._c_disp = np.zeros([lnMg.size, zg.size, lnxg.size])
         for j, zz in enumerate(zg):
-            a  = a_of(zz)
+            a  = 1/(1 + zz)
             Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
             for i in range(lnMg.size):
                 d = np.asarray(self.model.displacement(np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float).reshape(-1) / Rg[i]
                 self._c_disp[i, j] = np.where(np.exp(lnxg) < self.epsilon_max, np.nan_to_num(d), 0.0)
-        self._c_raw0 = tabs[0].copy() #log Sigma_DMO on the grid (before the remap; used by the calibration)
         tabs[1] = self._transport_table(lnxg, tabs[0])
         tabs[0] = self._transport_table(lnxg, tabs[0], moved = False)
-        if self.correction_cross:
+        if self.correction_cross is not None:
             #One-halo DMO profile, and its exact transport by the halo's own displacement: f(x0(x)) Sigma_DMB(x)
-            x     = np.exp(lnxg)
             extra = np.zeros([2, lnMg.size, zg.size, lnxg.size])
             for j, zz in enumerate(zg):
-                a  = a_of(zz); set_c(j)
+                a  = 1/(1 + zz)
                 Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
                 for i in range(lnMg.size):
                     S  = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                     S  = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                     S  = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
                     extra[0, i, j] = np.log(S)
-            set_c(None)
-            if self.correction_miscentering is not None: extra = self._miscentred_tables(lnMg, lnxg, extra)
             extra[1] = self._transport_table(lnxg, extra[0])
             extra[0] = self._transport_table(lnxg, extra[0], moved = False)
             tabs = np.concatenate([tabs, extra])
         return lnMg, zg, lnxg, tabs
-
-
-    def _miscentred_tables(self, lnMg, lnxg, tabs, n_q = 48, n_phi = 64):
-        """
-        Azimuthal averages over the catalogue-centre offsets (`correction_miscentering`) of the log-profile tables
-        tabs[0] (on [M, z, lnxg]; the other tables are returned unchanged): Sigma_mc(x) = < Sigma(|x - s|) >, with each
-        offset distribution represented by n_q quantiles and the angle by n_phi points.
-        """
-
-        mc   = self.correction_miscentering
-        lnMb = np.asarray(mc['lnM'], dtype = float)
-        x    = np.exp(lnxg); phi = (np.arange(n_phi) + 0.5) * 2*np.pi / n_phi
-        out  = tabs.copy()
-        for i in range(lnMg.size):
-            s  = np.quantile(np.asarray(mc['offsets'][int(np.argmin(np.abs(lnMb - lnMg[i])))], dtype = float), (np.arange(n_q) + 0.5) / n_q)
-            d  = np.sqrt(x[:, None, None]**2 + s[None, :, None]**2 - 2 * x[:, None, None] * s[None, :, None] * np.cos(phi)[None, None, :])
-            ld = np.log(np.clip(d, x[0], x[-1]))
-            for j in range(tabs.shape[2]):
-                S = np.exp(np.interp(ld, lnxg, tabs[0, i, j])).mean(axis = (1, 2))
-                out[0, i, j] = np.log(S)
-        return out
-
-
-    def _calibration_factor(self, fit, lnM, lnx):
-        """f(x, M) of a calibration fit: linear in log x between the knots and in log M between the bin nodes, clamped."""
-
-        lnk  = np.log(self.calibration_knots)
-        f_x  = np.stack([np.interp(lnx, lnk, a) for a in fit['a']])           #(n_bins, n_x)
-        out  = np.empty((np.size(lnM), np.size(lnx)))
-        for i, m in enumerate(np.atleast_1d(lnM)):
-            out[i] = [np.interp(m, fit['lnM'], f_x[:, k]) for k in range(f_x.shape[1])]
-        return out
-
-
-    def _calibrate_correction(self, H, NSIDE, orig_map, grids, q_unit, c_R, c_chi, c_area, level = 3, chunk = 500_000):
-        """
-        Least-squares fit of the map's mean profile around halos, Sigma = f Sigma_DMO, in mass bins (see
-        `correction_calibration`). Returns dict(lnM = bin nodes (mean log M of the fitted halos), a = f at the knots
-        per bin, n = number of halos per bin).
-        """
-
-        lnMg, zg, lnxg, tabs = grids
-        lnk   = np.log(self.calibration_knots)
-        x_fit = 1.25 * self.calibration_knots.max()
-        rng   = np.random.default_rng(0)
-        logM  = np.log10(H['M'])
-        nodes, amps, nums = [], [], []
-        for lo, hi in zip(self.calibration_mass_edges[:-1], self.calibration_mass_edges[1:]):
-            inbin = np.where((logM >= lo) & (logM < hi))[0]
-            if inbin.size == 0: continue
-            hsel  = rng.choice(inbin, size = min(self.calibration_halos, inbin.size), replace = False)
-            pix   = [hp.query_disc(NSIDE, H['vec'][h], x_fit * c_R[h] / c_chi[h]) for h in hsel]
-            hid   = np.repeat(hsel, [p.size for p in pix]); pix = np.concatenate(pix)
-            AtA, Aty = np.zeros((lnk.size, lnk.size)), np.zeros(lnk.size)
-            n_ch  = 4**level
-            for s0 in range(0, pix.size, chunk):
-                p, h  = pix[s0:s0 + chunk], hid[s0:s0 + chunk]
-                child = (hp.ring2nest(NSIDE, p)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                cv    = np.stack(hp.pix2vec(NSIDE * 2**level, child, nest = True), axis = 1)
-                hs    = np.repeat(h, n_ch)
-                lnx   = np.log(np.clip(np.arccos(np.clip(np.einsum('ij,ij->i', cv, H['vec'][hs]), -1, 1)) * c_chi[hs] / c_R[hs], 1e-3, None))
-                P0    = np.exp(self._trilinear(tabs[0], (lnMg, zg, lnxg), [np.log(H['M'][hs]), 1/H['a'][hs] - 1, lnx]))
-                #Hat functions in log x (a partition of unity, constant beyond the end knots)
-                t     = np.interp(lnx, lnk, np.arange(lnk.size)); i0 = np.minimum(t.astype(int), lnk.size - 2); w1 = t - i0
-                A     = np.zeros((p.size * n_ch, lnk.size))
-                A[np.arange(A.shape[0]), i0] = P0 * (1 - w1); A[np.arange(A.shape[0]), i0 + 1] += P0 * w1
-                A     = A.reshape(p.size, n_ch, lnk.size).mean(axis = 1) * (c_area * c_chi[h]**2 * q_unit)[:, None]
-                y     = np.asarray(orig_map[p], dtype = float)
-                AtA  += A.T @ A; Aty += A.T @ y
-            amps.append(np.linalg.lstsq(AtA, Aty, rcond = None)[0]); nodes.append(np.log(H['M'][hsel]).mean()); nums.append(hsel.size)
-        if len(amps) == 0: #No halos in the mass bins: the model profile (f = 1)
-            return dict(lnM = np.log(H['M'][:1]), a = np.ones((1, lnk.size)), n = np.zeros(1, dtype = int))
-        return dict(lnM = np.array(nodes), a = np.array(amps), n = np.array(nums))
-
-
-    def _calibrated_tables(self, grids, fit):
-        """
-        Tables of the calibrated profile Sigma_f = f Sigma_DMO and of its exact transport by the 2D displacement, in
-        place of the DMO / DMB tables: with enclosed masses M(x) = int 2 pi x^2 Sigma dlnx (x = r/R200c), a ring at
-        x0 moves to x with M_DMB(x) = M_DMO(x0), so the transported enclosed mass is M_f(x0(x)), and its profile is
-        f(x0(x)) Sigma_DMB(x).
-        """
-
-        lnMg, zg, lnxg, tabs = grids
-        x    = np.exp(lnxg)
-        f    = np.clip(self._calibration_factor(fit, lnMg, lnxg), 1e-3, None)
-        out  = tabs.copy() #Extra tables (correction_cross) are kept as they are
-        for i in range(lnMg.size):
-            for j in range(zg.size):
-                out[0, i, j] = self._c_raw0[i, j] + np.log(f[i])
-        out[1] = self._transport_table(lnxg, out[0])
-        out[0] = self._transport_table(lnxg, out[0], moved = False)
-        return lnMg, zg, lnxg, out
 
 
     def _transport_table(self, lnxg, lnS, moved = True):
@@ -1169,11 +918,10 @@ class BaryonifyShell(DefaultRunner):
 
 
     @staticmethod
-    def _pair_divergence(NSIDE, pix, hidx, u, vec, return_gradient = False):
+    def _pair_divergence(NSIDE, pix, hidx, u, vec):
         """
         Divergence (on the unit sphere) of the per-pair offset field `u` (rows, unit-vector shifts) at each (halo, pixel)
-        pair, from a least-squares fit of u over the pixel's 8 neighbours that are pairs of the same halo. With
-        `return_gradient`, also the fitted gradient (rows: d u / d vec, 3x3 per pair).
+        pair, from a least-squares fit of u over the pixel's 8 neighbours that are pairs of the same halo.
         """
 
         npix = 12 * NSIDE**2
@@ -1195,7 +943,6 @@ class BaryonifyShell(DefaultRunner):
         G    = np.einsum('nij,njk->nik', B, np.linalg.inv(A))
         div  = np.trace(G, axis1 = 1, axis2 = 2) - np.einsum('ni,nij,nj->n', vec, G, vec)
         good = ok.sum(axis = 0) >= 3
-        if return_gradient: return np.where(good, div, 0.0), np.where(good[:, None, None], G, 0.0)
         return np.where(good, div, 0.0)
 
 
@@ -1274,8 +1021,6 @@ class BaryonifyShell(DefaultRunner):
         
         keys = _check_p_keys(self.model) #Names of extra (tabulated) model parameters
         H    = self._halo_table(cosmo, D_a, keys)
-        if self.correction_concentration is not None: #each halo's c200c, for the model correction's profiles
-            H['c_corr'] = np.clip(np.asarray(self.HaloLightConeCatalog.cat[self.correction_concentration], dtype = float), 1.0, 40.0)
 
         #Halos are projected as if at the center of the shell. Check the projection depth matches the shell,
         #and (if requested) scale each halo's displacement by the fraction of its mass within the shell.
@@ -1285,8 +1030,7 @@ class BaryonifyShell(DefaultRunner):
         #Model correction of the whole-pixel discretization error: profile tables, map units per Msun, halo radii
         if self.model_correction:
             c_grids = self._correction_tables(cosmo, H)
-            #second table coordinate of each halo: its redshift, or its log c200c (correction_concentration)
-            c_zc    = np.log(H['c_corr']) if self.correction_concentration is not None else 1/H['a'] - 1
+            c_zc    = 1/H['a'] - 1                                                           #second table coordinate
             chi_lo, chi_hi = self._shell_edges(cosmo)
             rho_m   = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
             q_unit  = _sum(orig_map, n_threads) / (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3)) #Map units per Msun
@@ -1295,22 +1039,10 @@ class BaryonifyShell(DefaultRunner):
             c_area  = 4*np.pi / orig_map.size                                                #Pixel solid angle
             c_lvl   = self.correction_level
             c_bkg   = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
-            if self.cross_los: #3D neighbours k of each halo j: comoving separation < k's cutout radius (comoving), CSR by j
-                from scipy.spatial import cKDTree
-                P3    = c_chi[:, None] * H['vec']; reach = H['radius'] * c_chi
-                pr    = cKDTree(P3).query_pairs(float(reach.max()), output_type = 'ndarray')
-                if pr.size == 0: pr = np.zeros((0, 2), dtype = np.int64)
-                dd    = np.linalg.norm(P3[pr[:, 0]] - P3[pr[:, 1]], axis = 1)
-                jj    = np.concatenate([pr[:, 0][dd < reach[pr[:, 1]]], pr[:, 1][dd < reach[pr[:, 0]]]])   #halo j ...
-                kk    = np.concatenate([pr[:, 1][dd < reach[pr[:, 1]]], pr[:, 0][dd < reach[pr[:, 0]]]])   #... moved by k
-                o     = np.argsort(jj, kind = 'stable'); los_k = kk[o]
-                los_ptr = np.concatenate([[0], np.cumsum(np.bincount(jj, minlength = len(H['M'])))])
-            if isinstance(self.correction_calibration, dict): #A previous fit (eg. from the full map, for a subsample of it)
-                self.correction_fit = self.correction_calibration
-                c_grids = self._calibrated_tables(c_grids, self.correction_fit)
-            elif self.correction_calibration:
-                self.correction_fit = self._calibrate_correction(H, NSIDE, orig_map, c_grids, q_unit, c_R, c_chi, c_area)
-                c_grids = self._calibrated_tables(c_grids, self.correction_fit)
+            cross   = self.correction_cross is not None
+            los     = self.correction_cross in ('core', 'ownership')
+            if los: #3D neighbours k of each halo j (comoving separation < k's cutout radius), CSR by j
+                los_ptr, los_k = _los_neighbours(c_chi[:, None] * H['vec'], H['radius'] * c_chi)
 
         #Sub-pixel tracers near halo centers (pixels with count > 0 are represented by their tracers)
         if self.subpixel_tracers:
@@ -1332,35 +1064,6 @@ class BaryonifyShell(DefaultRunner):
             #unit vector of the pixel: the unit vector of the new position minus the original unit vector
             return _unit_vector_shift(x, y, z, pos, diff, r_sep, np.asarray(disp, dtype = float))
 
-        def own_field(halos, hid, x, y, z):
-            #Offsets (as `offsets`) and the divergence of the halo's displacement field, d disp/dr + disp/r (2D radial field)
-            r_sep, pos, diff = _pair_geometry(x, y, z, hid, np.ascontiguousarray(H['vec'][halos]), H['D'][halos], True)
-            a  = H['a'][halos][hid]
-            dr = 1e-3 * r_sep + 1e-12
-            d0 = np.asarray(self._evaluate(self.model, 'displacement', cosmo, r_sep/a, hid, halos, H), dtype = float) * a
-            d1 = np.asarray(self._evaluate(self.model, 'displacement', cosmo, (r_sep + dr)/a, hid, halos, H), dtype = float) * a
-            if I_shell is not None: d0, d1 = d0 * I_shell[halos][hid], d1 * I_shell[halos][hid]
-            div = np.where(r_sep > 0, (d1 - d0) / dr + d0 / np.where(r_sep > 0, r_sep, 1), 0.0)
-            return _unit_vector_shift(x, y, z, pos, diff, r_sep, d0), np.nan_to_num(div)
-
-        f_avg = self.model_correction and self.correction_cross and self.cross_field == 'average'
-        if f_avg:
-            f_pixsize = np.sqrt(4*np.pi / orig_map.size)
-        def field_average(halos, hid, pix, x, y, z):
-            #Pixel averages of each pair's own offset and divergence: over sub-samples in the inner pixels, else at the centre
-            hidx  = np.asarray(halos)[hid]
-            ang   = np.arccos(np.clip(x*H['vec'][hidx, 0] + y*H['vec'][hidx, 1] + z*H['vec'][hidx, 2], -1, 1))
-            inner = np.where((ang * c_chi[hidx] < self.cross_field_radius * c_R[hidx]) | (ang < self.correction_inner_pixels * f_pixsize))[0]
-            off, div = own_field(halos, hid, x, y, z)
-            if inner.size > 0:
-                L     = self.cross_field_level; n_ch = 4**L
-                child = (hp.ring2nest(NSIDE, pix[inner])[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                cv    = np.stack(hp.pix2vec(NSIDE * 2**L, child, nest = True), axis = 1)
-                o, d  = own_field(halos, np.repeat(hid[inner], n_ch), *[cv[:, i].copy() for i in range(3)])
-                #The sub-samples' offsets are shifts of their own unit vectors; as a field on the pixel, average them
-                off[inner] = o.reshape(inner.size, n_ch, 3).mean(axis = 1); div[inner] = d.reshape(inner.size, n_ch).mean(axis = 1)
-            return off, div
-
         def chunk_offsets(halos):
 
             #If there are less than 4 pixels in a cutout, use the 4 nearest pixels
@@ -1378,22 +1081,17 @@ class BaryonifyShell(DefaultRunner):
                     t_off = offsets(halos, t_hid, *[np.ascontiguousarray(t_vec[tid, i]) for i in range(3)])
 
             x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
-            fa = field_average(halos, hid, pix, x, y, z) if f_avg else None
-            return pix, offsets(halos, hid, x, y, z), tid, t_off, fa
+            return pix, offsets(halos, hid, x, y, z), tid, t_off
 
         #Accumulate the offsets in the UNIT VECTORS of the hpixels, halo by halo in catalog order. With threads,
         #the map-sized arrays are zeroed by all threads (rather than paged in one pixel at a time by the
         #accumulation), and each thread adds the offsets of one range of pixels, in the same order as a serial loop.
         pix_offsets = _zeros([orig_map.size, 3], n_threads)
         t_offsets   = _zeros([t_count.sum() if t_count is not None else 0, 3], n_threads)
-        if f_avg: #Pixel averages of the total offset and of its divergence (for the cross term's exact part)
-            f_offsets, f_div = _zeros([orig_map.size, 3], n_threads), _zeros([orig_map.size, 1], n_threads)
         with _row_adder(n_threads) as add:
-            for pix, offset, tid, t_off, fa in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
+            for pix, offset, tid, t_off in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
                 add(pix_offsets, pix, offset)
                 if tid.size > 0: add(t_offsets, tid, t_off)
-                if fa is not None: add(f_offsets, pix, fa[0]); add(f_div, pix, fa[1][:, None])
-        if getattr(self, 'keep_offsets', False): self.pixel_offsets = pix_offsets #Diagnostics: the total offset of every pixel
 
         #Model correction (second pass). For each (halo, pixel) pair: add the exactly transported model halo (its
         #pixel-averaged DMO -> DMB profile) and remove the whole-pixel transport of its pixel-averaged DMO profile by
@@ -1414,13 +1112,8 @@ class BaryonifyShell(DefaultRunner):
                                      S[..., :1] * np.pi * np.exp(2 * lnxg[0]) + np.cumsum(np.pi * (Sx[..., 1:] + Sx[..., :-1]) * np.diff(lnxg), axis = -1)], axis = -1)
                 c_cum.append(c[..., 1:] if c.shape[-1] > lnxg.size else c)
             def pixel_average(pix, hidx, lvl, k, shift = None):
-                #Pixel average of table k, optionally of the profile translated by `shift` (unit-vector offsets, per pixel);
-                #Richardson-extrapolated with the level below if correction_richardson (the midpoint error is ~ 4^-level)
-                if self.correction_richardson and lvl >= 1:
-                    return (4 * pixel_average_level(pix, hidx, lvl, k, shift) - pixel_average_level(pix, hidx, lvl - 1, k, shift)) / 3
-                return pixel_average_level(pix, hidx, lvl, k, shift)
-
-            def pixel_average_level(pix, hidx, lvl, k, shift = None):
+                #Pixel average of table k over the 4^lvl children of each pixel (lvl = 0: the pixel centre), optionally of
+                #the profile translated by `shift` (unit-vector offsets, per pixel)
                 n_ch  = 4**lvl
                 child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
                 cv    = np.stack(hp.pix2vec(NSIDE * 2**lvl, child, nest = True), axis = 1)
@@ -1436,9 +1129,8 @@ class BaryonifyShell(DefaultRunner):
                 return np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
 
             c_pixsize = np.sqrt(c_area)
-            c_use     = c_R / c_chi >= self.correction_min_size * c_pixsize #Halos resolved enough to be corrected
             def polar_quadrature(pix, hidx, upair = None):
-                #Exact pixel masses of the model profiles of halos smaller than polar_max_size pixels, from one polar grid per
+                #Exact pixel masses of the model profiles of halos smaller than _POLAR_MAX_SIZE pixels, from one polar grid per
                 #halo (the profiles are radial about it): ring radii log-spaced (dln r = 0.1) from 1e-3 R200c until their
                 #spacing reaches a quarter pixel, then uniform (a quarter pixel) to the farthest pair's pixel + 0.8 pixel;
                 #ring angles spaced by at most a quarter pixel (and >= 16), staggered between rings; each node's mass is
@@ -1451,8 +1143,7 @@ class BaryonifyShell(DefaultRunner):
                 cross = upair is not None
                 out   = {k: np.zeros(pix.size) for k in (['P0', 'Pb'] + (['P1', 'Q0', 'dQu'] if cross else []))}
                 uh, inv_h = np.unique(hidx, return_inverse = True)
-                npx   = 12 * NSIDE**2; du = getattr(self, '_polar_du', 0.25) * c_pixsize
-                dln   = getattr(self, '_polar_dln', 0.1); ntmin = getattr(self, '_polar_ntmin', 16)  #diagnostics overrides
+                npx   = 12 * NSIDE**2; du = 0.25 * c_pixsize; dln = 0.1; ntmin = 16
                 pv    = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
                 dist  = np.arccos(np.clip(np.einsum('ij,ij->i', pv, H['vec'][hidx]), -1, 1))
                 rmax  = np.zeros(uh.size); np.maximum.at(rmax, inv_h, dist); rmax += 0.8 * c_pixsize
@@ -1475,10 +1166,9 @@ class BaryonifyShell(DefaultRunner):
                     #Angles: a quarter pixel apart on the uniform rings; on the (narrower) log-spaced rings, which carry the
                     #core's mass, a sixteenth of a pixel, since a ring crossing a pixel edge is split between the pixels
                     #to within one node's mass (ring mass / nt), whatever its radius
-                    dang  = np.where(dr < 0.999 * du, getattr(self, '_polar_dt_log', 0.25) * du, du)
+                    dang  = np.where(dr < 0.999 * du, 0.25 * du, du)
                     nt    = np.maximum(ntmin, np.ceil(2*np.pi * r / dang)).astype(int)
                     hg    = hb[rh]
-                    lnx   = np.log(r * c_chi[hg] / c_R[hg])
                     bkg   = tab(0, hb, np.full(nb, lnxg[-1]))[rh]
                     #Exact ring masses (Msun) from the enclosed-mass tables; the disc inside the first table radius scales as x^2
                     x0   = np.exp(lnxg[0])
@@ -1503,13 +1193,11 @@ class BaryonifyShell(DefaultRunner):
                         q_  = np.cos(r)[nh_, None] * v[nh_] + np.sin(r)[nh_, None] * (np.cos(th)[:, None] * e1[nh_] + np.sin(th)[:, None] * e2[nh_])
                         return nh_, q_, hp.vec2pix(NSIDE, q_[:, 0], q_[:, 1], q_[:, 2])
                     nh, q, npix_ = ring_nodes(nt)
-                    dA    = (np.sin(r) * dr * 2*np.pi / nt)[nh]
                     keys  = rh[nh].astype(np.int64) * npx + npix_
                     uk, ik = np.unique(keys, return_inverse = True)
                     sel   = np.where((inv_h >= b0) & (inv_h < b0 + nb))[0]
                     pk    = (inv_h[sel] - b0).astype(np.int64) * npx + pix[sel]
                     loc   = np.clip(np.searchsorted(uk, pk), 0, uk.size - 1); ok = uk[loc] == pk
-                    unit  = c_chi[hidx[sel]]**2 * q_unit
                     acc   = lambda w: np.where(ok, np.bincount(ik, weights = w, minlength = uk.size)[loc], 0.0)
                     perring = lambda m: (m / nt)[nh]                                           #ring mass shared by its nodes
                     bk = bkg[np.searchsorted(rh, inv_h[sel] - b0)] * c_area * c_chi[hidx[sel]]**2
@@ -1576,26 +1264,17 @@ class BaryonifyShell(DefaultRunner):
             H_corr = dict(H); H_corr['radius'] = H['radius'] + 1.5 * c_pixsize
             def chunk_correction(halos):
                 pix, hid = self._chunk_pixels(halos, H_corr, NSIDE, min_pixels = 4)
-                if self.correction_min_size > 0:
-                    keep = c_use[np.asarray(halos)[hid]]; pix, hid = pix[keep], hid[keep]
                 if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
                 x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
                 hidx  = np.asarray(halos)[hid]
                 ang   = np.arccos(np.clip(x*H['vec'][hidx, 0] + y*H['vec'][hidx, 1] + z*H['vec'][hidx, 2], -1, 1))
                 incut = ang < H['radius'][hidx]                                     #pairs of the applied transport
                 own   = offsets(halos, hid, x, y, z) * incut[:, None]
-                inner = (ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]) | (ang < self.correction_inner_pixels * c_pixsize)
-                #Sub-pixel sampling level of each pair: correction_level in the inner pixels (0 outside); with
-                #correction_adaptive_level, finer in the pixels within max(2.5 R200c, 1 pixel) of a halo that is small
-                #compared with the pixel (sample spacing ~ correction_adaptive_spacing R200c, at most level 6)
-                lv = np.where(inner, c_lvl, 0)
-                if self.correction_adaptive_level:
-                    Rang = c_R[hidx] / c_chi[hidx]
-                    lv_a = np.clip(np.ceil(np.log2(c_pixsize / (self.correction_adaptive_spacing * Rang))), c_lvl, 6).astype(int)
-                    lv   = np.where(inner & (ang < np.maximum(2.5 * Rang, c_pixsize)), lv_a, lv)
-                #Halos smaller than polar_max_size pixels: all their pixel masses from the polar quadrature (own and cross
-                #terms alike); the others from sub-pixel samples
-                polar  = (c_R[hidx] / c_chi[hidx] < self.polar_max_size * c_pixsize) if self.correction_polar else np.zeros(pix.size, dtype = bool)
+                #Sub-pixel sampling level of each pair: correction_level within correction_epsilon R200c, else the centre.
+                #Halos smaller than _POLAR_MAX_SIZE pixels: all their pixel masses from the polar quadrature (own and
+                #cross terms alike); the others from the sub-pixel samples
+                lv     = np.where(ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx], c_lvl, 0)
+                polar  = c_R[hidx] / c_chi[hidx] < _POLAR_MAX_SIZE * c_pixsize
                 groups = [(np.where((lv == L) & ~polar)[0], int(L)) for L in np.unique(lv)]
                 P0, Pb = np.zeros(pix.size), np.zeros(pix.size)
                 for sel, lvl in groups:
@@ -1603,12 +1282,12 @@ class BaryonifyShell(DefaultRunner):
                     P0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 0)
                     Pb[sel] = pixel_average(pix[sel], hidx[sel], lvl, 1)
                 psel = np.where(polar)[0]
-                if self.correction_cross: #u' of each pair (for the cross term's translation)
+                if cross: #u of each pair: the other halos' offset (for the cross term's translation)
                     tot = pix_offsets[pix]
                     u   = tot - own
-                    if self.cross_los: #only the halos near this one in 3D move its one-halo mass (in its core, with cross_los_radius)
+                    if los: #only the halos near this one in 3D move its one-halo mass (in its core, or weighted by ownership)
                         u2d  = u
-                        core = np.ones(pix.size, dtype = bool) if (self.cross_los_radius is None or self.cross_los_weight) else ang * c_chi[hidx] < self.cross_los_radius * c_R[hidx]
+                        core = np.ones(pix.size, dtype = bool) if self.correction_cross == 'ownership' else ang * c_chi[hidx] < self.cross_core_radius * c_R[hidx]
                         cnt = np.where(core, los_ptr[hidx + 1] - los_ptr[hidx], 0)
                         u   = np.where(core[:, None], 0.0, u)
                         if cnt.sum() > 0:
@@ -1621,20 +1300,13 @@ class BaryonifyShell(DefaultRunner):
                             if rp.size:
                                 uk, ik = np.unique(ks, return_inverse = True)
                                 np.add.at(u, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
-                        if self.cross_los_weight: #ownership weighting: the halo's own fraction of the pixel's mass follows 3D
-                            p1c = pixel_average_level(pix, hidx, 0, 2)
+                        if self.correction_cross == 'ownership': #the halo's own share of the pixel's mass follows 3D
+                            p1c = pixel_average(pix, hidx, 0, 2)
                             w   = (p1c / (p1c + c_bkg))[:, None]
                             u   = w * u + (1 - w) * u2d
-                    if f_avg:
-                        o_avg, d_avg = field_average(halos, hid, pix, x, y, z)
-                        o_avg, d_avg = o_avg * incut[:, None], d_avg * incut
-                        u_x, divu_x  = f_offsets[pix] - o_avg, f_div[pix, 0] - d_avg
-                    else:
-                        u_x = u
                 if psel.size > 0:
-                    pq = polar_quadrature(pix[psel], hidx[psel], u_x[psel] if self.correction_cross else None)
+                    pq = polar_quadrature(pix[psel], hidx[psel], u[psel] if cross else None)
                     P0[psel], Pb[psel] = pq['P0'], pq['Pb']
-                    if getattr(self, '_debug_polar', None) is not None: self._debug_polar.append((pix[psel], hidx[psel], pq['P0'], pq['Pb'])) #Diagnostics
                 I     = I_shell[hidx] if I_shell is not None else 1.0
                 #Whole-pixel transport of P0 by this halo's offset (pixels with no offset stay in place, as for the map)
                 moved = np.any(own != 0, axis = 1)
@@ -1643,19 +1315,18 @@ class BaryonifyShell(DefaultRunner):
                 cp, cw = cp.T.copy(), cw.T.copy()
                 cp[~moved] = pix[~moved, None]; cw[~moved] = np.array([1.0, 0, 0, 0])
                 dP    = I * (Pb - P0)
-                if self.correction_mass_fix: #Net of the sampled own term (zero for exact pixel averages), removed in proportion to P0
-                    dP = dP - (_per_group_sum(hid, dP) / np.maximum(_per_group_sum(hid, P0), 1e-300))[hid] * P0
                 c_idx = [pix, cp.ravel()]
                 c_val = [P0 + dP, -(P0[:, None] * cw).ravel()]
-                if self.correction_background_total: #Undo this halo's whole-pixel transport of the background: + (W_h[b] - b)
-                    c_idx += [cp.ravel(), pix]; c_val += [(c_bkg * cw).ravel(), np.full(pix.size, -c_bkg)]
-                if self.correction_cross:
+                #Undo this halo's whole-pixel transport of the background, + (W_h[b] - b); it is applied once, with the
+                #total offsets, after the chunks
+                c_idx += [cp.ravel(), pix]; c_val += [(c_bkg * cw).ravel(), np.full(pix.size, -c_bkg)]
+                if cross:
                     P1, Q0, Qu = np.zeros(pix.size), np.zeros(pix.size), np.zeros(pix.size)
                     for sel, lvl in groups:
                         if sel.size == 0: continue
                         P1[sel] = pixel_average(pix[sel], hidx[sel], lvl, 2)
                         Q0[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3)
-                        Qu[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3, shift = u_x[sel])
+                        Qu[sel] = pixel_average(pix[sel], hidx[sel], lvl, 3, shift = u[sel])
                     if psel.size > 0:
                         P1[psel], Q0[psel], Qu[psel] = pq['P1'], pq['Q0'], pq['Q0'] + pq['dQu']
                     moved_t = np.any(tot != 0, axis = 1)
@@ -1665,158 +1336,24 @@ class BaryonifyShell(DefaultRunner):
                     tp[~moved_t] = pix[~moved_t, None]; tw[~moved_t] = np.array([1.0, 0, 0, 0])
                     #Compression by u (continuity: -Q div u), which the translation by u does not include. div u from a
                     #least-squares gradient of u over the 8 neighbours of the pixel within this halo's cutout
-                    if f_avg and getattr(self, '_cross_div', 'analytic') == 'lsq': #Diagnostics: least-squares divergence of the averaged u'
-                        divu = self._pair_divergence(NSIDE, pix, hidx, u_x, np.stack([x, y, z], axis = 1))
-                    else:
-                        divu = divu_x if f_avg else self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
+                    divu    = self._pair_divergence(NSIDE, pix, hidx, u, np.stack([x, y, z], axis = 1))
                     dQ      = Qu - Q0 - Q0 * divu
-                    ex_idx, ex_val = [], []
-                    if self.cross_transport == 'exact':
-                        #Exact sampled transport within correction_epsilon: samples moved by own(sample) + u vs own(sample)
-                        sel  = np.where(inner)[0]
-                        if sel.size > 0:
-                            Lx   = self.cross_level; n_ch = 4**Lx
-                            ch   = (hp.ring2nest(NSIDE, pix[sel])[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                            cv   = np.stack(hp.pix2vec(NSIDE * 2**Lx, ch, nest = True), axis = 1)
-                            hl   = np.repeat(hid[sel], n_ch); hg = np.repeat(hidx[sel], n_ch)
-                            xs   = np.arccos(np.clip(np.einsum('ij,ij->i', cv, H['vec'][hg]), -1, 1)) * c_chi[hg] / c_R[hg]
-                            pts  = [np.log(H['M'][hg]), c_zc[hg], np.log(np.clip(xs, 1e-3, None))]
-                            mc   = np.exp(self._trilinear(tabs[2], (lnMg, zg, lnxg), pts)) * np.repeat(c_area * c_chi[hidx[sel]]**2 * q_unit, n_ch) / n_ch
-                            oc   = offsets(halos, hl, cv[:, 0].copy(), cv[:, 1].copy(), cv[:, 2].copy())
-                            uc   = np.repeat(u[sel], n_ch, axis = 0)
-                            q1   = cv + oc + uc; q0 = cv + oc
-                            i1, v1 = _fine_deposit(NSIDE, Lx, q1, mc); i0, v0 = _fine_deposit(NSIDE, Lx, q0, mc)
-                            ex_idx, ex_val = [i1, i0], [v1, -v0]
-                            P1[sel] = mc.reshape(sel.size, n_ch).sum(axis = 1) #Same sampled mass in the whole-pixel parts
-                        dQ[inner] = 0.0
                     #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to Q0
-                    wQ      = Q0 * (~inner) if self.cross_transport == 'exact' else Q0
-                    dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, wQ), 1e-300))[hid] * wQ
-                    #Diagnostics (`_cross_parts`): 'exact' keeps only the exact part (dQ), 'whole' only the whole-pixel part
-                    #(W_own - W_tot of P1), 'nocomp' drops the compression term from dQ
-                    parts   = getattr(self, '_cross_parts', 'all')
-                    if parts == 'nocomp':
-                        dQ += Q0 * divu
-                        dQ -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, wQ), 1e-300))[hid] * wQ
-                    W1      = 0.0 if parts == 'exact' else 1.0
-                    dQ      = 0.0 * dQ if parts == 'whole' else dQ
-                    if self.cross_min_size > 0: #Only halos resolved by the pixels
-                        res = (c_R[hidx] / c_chi[hidx] >= self.cross_min_size * c_pixsize).astype(float)
-                        dQ  = dQ * res; W1 = W1 * res[:, None]
-                    c_idx  += [pix, tp.ravel(), cp.ravel()] + ex_idx
-                    c_val  += [dQ, -(W1 * P1[:, None] * tw).ravel(), (W1 * P1[:, None] * cw).ravel()] + ex_val
-                    if keep_1h: c_idx += [pix + orig_map.size]; c_val += [P1] #Diagnostics: the model one-halo mass map
+                    dQ     -= (_per_group_sum(hid, dQ) / np.maximum(_per_group_sum(hid, Q0), 1e-300))[hid] * Q0
+                    c_idx  += [pix, tp.ravel(), cp.ravel()]
+                    c_val  += [dQ, -(P1[:, None] * tw).ravel(), (P1[:, None] * cw).ravel()]
                 return np.concatenate(c_idx), np.concatenate(c_val)
 
-            keep_1h    = bool(getattr(self, 'keep_offsets', False) and self.correction_cross)
-            correction = _zeros(orig_map.size * (2 if keep_1h else 1), n_threads)
+            correction = _zeros(orig_map.size, n_threads)
             for c_idx, c_val in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
                 if c_idx.size > 0: _add_at(correction, c_idx, c_val)
-            if self.correction_background_total: #The background's whole-pixel transport, once, with the total offsets: - (W_tot[b] - b)
-                moved_all = np.where(np.any(pix_offsets != 0, axis = 1))[0]
-                for s0 in range(0, moved_all.size, 2_000_000):
-                    mp  = moved_all[s0:s0 + 2_000_000]
-                    na  = np.stack(_vec2lonlat(np.stack(hp.pix2vec(NSIDE, mp), axis = 1) + pix_offsets[mp]), axis = 1)
-                    tp, tw = hp.get_interp_weights(NSIDE, na[:, 0], na[:, 1], lonlat = True)
-                    _add_at(correction, np.concatenate([tp.T.ravel(), mp]), np.concatenate([-(c_bkg * tw.T).ravel(), np.full(mp.size, c_bkg)]))
-            if keep_1h:
-                self.model_1h_map = np.array(correction[orig_map.size:])
-                correction = correction[:orig_map.size]
-
-            if self.correction_tracers is not None:
-                #Correction-only halos (not displaced): one-halo cross term under the total offset
-                main = self.HaloLightConeCatalog
-                self.HaloLightConeCatalog = self.correction_tracers
-                try:
-                    Ht = self._halo_table(cosmo, D_a, [])
-                finally:
-                    self.HaloLightConeCatalog = main
-                Rt   = _halo_radius(self.mass_def, cosmo, Ht['M'], Ht['a'])
-                Ht['radius'] = Rt * max(self.tracer_epsilon, self.correction_epsilon) / Ht['D']
-                t_R, t_chi = Rt / Ht['a'], Ht['D'] / Ht['a']
-                lnMt = np.log(Ht['M']); zt = 1/Ht['a'] - 1
-                lnMgt = np.linspace(lnMt.min(), lnMt.max(), 16) if lnMt.max() > lnMt.min() else lnMt.min() + np.zeros(2)
-                zgt   = np.linspace(zt.min(), zt.max(), 3) if zt.max() > zt.min() else zt.min() + np.zeros(2)
-                tabt  = np.zeros([lnMgt.size, zgt.size, lnxg.size])
-                for j, zz in enumerate(zgt):
-                    a  = 1/(1 + zz)
-                    Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMgt), np.full(lnMgt.shape, a)) / a
-                    for i in range(lnMgt.size):
-                        S = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMgt[i]), a), dtype = float)
-                        S = np.where(np.isfinite(S) & (S > 0), S, np.nan)
-                        tabt[i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
-
-                def tracer_average(pix, hidx, shift = None, lvl = None):
-                    lvl   = c_lvl if lvl is None else lvl
-                    n_ch  = 4**lvl
-                    child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                    cv    = np.stack(hp.pix2vec(NSIDE * 2**lvl, child, nest = True), axis = 1)
-                    hs    = np.repeat(hidx, n_ch)
-                    if shift is not None: cv = cv - np.repeat(shift, n_ch, axis = 0)
-                    cosg  = np.einsum('ij,ij->i', cv, Ht['vec'][hs]) / np.sqrt(np.einsum('ij,ij->i', cv, cv))
-                    xs    = np.arccos(np.clip(cosg, -1, 1)) * t_chi[hs] / t_R[hs]
-                    pts   = [np.log(Ht['M'][hs]), 1/Ht['a'][hs] - 1, np.log(np.clip(xs, 1e-3, None))]
-                    unit  = c_area * t_chi[hidx]**2 * q_unit
-                    return np.exp(self._trilinear(tabt, (lnMgt, zgt, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
-
-                def chunk_tracers_exact(halos):
-                    #Exact sampled transport of the halos' one-halo profiles by the total offsets (within correction_epsilon)
-                    pix, hid = self._chunk_pixels(halos, Ht, NSIDE, min_pixels = 4)
-                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
-                    tot  = pix_offsets[pix]
-                    keep = np.any(tot != 0, axis = 1)
-                    pix, hid, tot = pix[keep], hid[keep], tot[keep]
-                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
-                    hidx = np.asarray(halos)[hid]
-                    vec  = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
-                    L    = self.tracer_level; n_ch = 4**L
-                    child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                    cv    = np.stack(hp.pix2vec(NSIDE * 2**L, child, nest = True), axis = 1)
-                    hs    = np.repeat(hidx, n_ch)
-                    xs    = np.arccos(np.clip(np.einsum('ij,ij->i', cv, Ht['vec'][hs]), -1, 1)) * t_chi[hs] / t_R[hs]
-                    pts   = [np.log(Ht['M'][hs]), 1/Ht['a'][hs] - 1, np.log(np.clip(xs, 1e-3, None))]
-                    mc    = np.exp(self._trilinear(tabt, (lnMgt, zgt, lnxg), pts)) * np.repeat(c_area * t_chi[hidx]**2 * q_unit, n_ch) / n_ch
-                    P1    = mc.reshape(pix.size, n_ch).sum(axis = 1)
-                    #Total offset at each sample: bilinear interpolation of the pixel offsets
-                    th, ph = hp.vec2ang(cv)
-                    ip, iw = hp.get_interp_weights(NSIDE, th, ph)
-                    uc    = np.einsum('kn,kni->ni', iw, pix_offsets[ip])
-                    q     = cv + uc; q /= np.linalg.norm(q, axis = 1)[:, None]
-                    tgt, mcd = _fine_deposit(NSIDE, L, q, mc)
-                    nt    = np.stack(_vec2lonlat(vec + tot), axis = 1)
-                    tp, tw = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
-                    #[T_tot(P1)] - [WP_tot(P1)]
-                    return np.concatenate([tgt, tp.T.ravel()]), np.concatenate([mcd, -(P1[:, None] * tw.T).ravel()])
-
-                def chunk_tracers(halos):
-                    pix, hid = self._chunk_pixels(halos, Ht, NSIDE, min_pixels = 4)
-                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
-                    tot  = pix_offsets[pix]
-                    keep = np.any(tot != 0, axis = 1)
-                    pix, hid, tot = pix[keep], hid[keep], tot[keep]
-                    if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
-                    hidx = np.asarray(halos)[hid]
-                    vec  = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
-                    ang  = np.arccos(np.clip(np.einsum('ij,ij->i', vec, Ht['vec'][hidx]), -1, 1))
-                    inner = ang * t_chi[hidx] < self.correction_epsilon * t_R[hidx]
-                    P1, Qu = np.zeros(pix.size), np.zeros(pix.size)
-                    for sel, lvl in [(np.where(inner)[0], c_lvl), (np.where(~inner)[0], 0)]:
-                        if sel.size == 0: continue
-                        P1[sel] = tracer_average(pix[sel], hidx[sel], lvl = lvl)
-                        Qu[sel] = tracer_average(pix[sel], hidx[sel], shift = tot[sel], lvl = lvl)
-                    divu = self._pair_divergence(NSIDE, pix, hidx, tot, vec)
-                    T    = Qu - P1 * divu
-                    #Exact continuity conserves the halo's mass: remove the net of the truncated domain, in proportion to P1
-                    T   -= (_per_group_sum(hid, T - P1) / np.maximum(_per_group_sum(hid, P1), 1e-300))[hid] * P1
-                    nt   = np.stack(_vec2lonlat(vec + tot), axis = 1)
-                    tp, tw = hp.get_interp_weights(NSIDE, nt[:, 0], nt[:, 1], lonlat = True)
-                    #[T_tot(P1) - P1] - [WP_tot(P1) - P1]
-                    return np.concatenate([pix, tp.T.ravel()]), np.concatenate([T, -(P1[:, None] * tw.T).ravel()])
-
-                if self.tracer_transport == 'exact': Ht['radius'] = Rt * self.correction_epsilon / Ht['D']
-                fn = chunk_tracers_exact if self.tracer_transport == 'exact' else chunk_tracers
-                for c_idx, c_val in self._run_chunks(fn, self._halo_chunks(Ht, NSIDE), 'Tracer correction'):
-                    if c_idx.size > 0: _add_at(correction, c_idx, c_val)
+            #The background's whole-pixel transport, once, with the total offsets: - (W_tot[b] - b)
+            moved_all = np.where(np.any(pix_offsets != 0, axis = 1))[0]
+            for s0 in range(0, moved_all.size, 2_000_000):
+                mp  = moved_all[s0:s0 + 2_000_000]
+                na  = np.stack(_vec2lonlat(np.stack(hp.pix2vec(NSIDE, mp), axis = 1) + pix_offsets[mp]), axis = 1)
+                tp, tw = hp.get_interp_weights(NSIDE, na[:, 0], na[:, 1], lonlat = True)
+                _add_at(correction, np.concatenate([tp.T.ravel(), mp]), np.concatenate([-(c_bkg * tw.T).ravel(), np.full(mp.size, c_bkg)]))
 
         #Only select regions with non-zero map-values. Zero value pixels don't matter.
         #Pixels split into tracers are handled separately below.
