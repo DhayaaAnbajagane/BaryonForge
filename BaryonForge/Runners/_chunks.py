@@ -217,3 +217,19 @@ def _evaluate_pairs(model, method, cosmo, r, hid, M, a, other):
         else:                        out[s:e] = getattr(model, method)(cosmo, r[s:e], M[i], a[i], **o_i)
 
     return out
+
+
+
+def _precompile():
+    """Compiles (or loads from numba's cache) the chunk kernels for the argument types the runners use, at import."""
+
+    from numba import types as T
+    f1, i1, f2, i8 = T.float64[::1], T.int64[::1], T.float64[:, ::1], T.int64
+    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)),
+            (_fill_zeros, (f1, i8, i8)), (_all_close_to_zero, (f1,)), (_count_nonzero, (f1, i8, i8)),
+            (_fill_nonzero, (f1, i8, i8, i1, i8))]
+    for f, s in sigs:
+        try: f.compile(s)
+        except Exception: pass #compiled lazily at the first call instead
+
+_precompile()

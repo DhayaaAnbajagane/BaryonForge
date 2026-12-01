@@ -1873,5 +1873,28 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
     return hmap
 
 
-#Quickly run the function once so it compiles and initializes
-regrid_pixels_hpix(np.zeros(10), np.ones(5), np.ones([5, 4], dtype = int), np.ones([5, 4]) * 0.25)
+def _precompile():
+    """
+    Compiles (or loads from numba's cache) the runners' kernels at import, for the argument types the runners call them
+    with, so that no run pays for it: the transport kernels (both array orders of regrid_pixels_hpix), and the model
+    correction's kernels.
+    """
+
+    from numba import types as T
+    f, i8, b = T.float64, T.int64, T.boolean
+    f1, f2, f3, f4, f2F = T.float64[::1], T.float64[:, ::1], T.float64[:, :, ::1], T.float64[:, :, :, ::1], T.float64[::1, :]
+    i1, i2, i2F = T.int64[::1], T.int64[:, ::1], T.int64[::1, :]
+    sigs = [(_pair_geometry,     (f1, f1, f1, i1, f2, f1, b)),
+            (_unit_vector_shift, (f1, f1, f1, f2, f2, f1, f1)),
+            (_split_moved,       (i1, f2, f1)),
+            (regrid_pixels_hpix, (f1, f1, i2, f2)),
+            (regrid_pixels_hpix, (f1, f1, i2F, f2F)),
+            (_table_at_centres,  (f3, f1, f1, f1, f2F, f1, f1, f1, f1, i1, f1, f1, f1, f1)),
+            (_table_at_centres,  (f3, f1, f1, f1, f2, f1, f1, f1, f1, i1, f1, f1, f1, f1)),
+            (_polar_masses,      (f, f, f1, f1, f4, f1, f1, f1, f1, f1, f1, f1, i1, f2, f2, f1, f1, f2)),
+            (_divergence_kernel, (i1, i1, i1, i1, i2, i1, i8, f2, f2, i1, f1))]
+    for fn, s in sigs:
+        try: fn.compile(s)
+        except Exception: pass #compiled lazily at the first call instead
+
+_precompile()

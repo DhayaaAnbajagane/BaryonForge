@@ -1397,3 +1397,21 @@ class TabulatedCorrelation3D(object):
         xi = self.interp3D((z_in, r_in))
         
         return xi
+
+
+
+def _precompile():
+    """Compiles (or loads from numba's cache) the interpolation kernels for the argument types `_interpolate` and
+    `_interpolate_curves` call them with, at import, so that no first call pays for it."""
+
+    from numba import types as T
+    f1, i1, f2 = T.float64[::1], T.int64[::1], T.float64[:, ::1]
+    sigs = [(_linear_regular_grid_3d, (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, f1)),
+            (_linear_regular_grid_4d, (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, f1)),
+            (_linear_regular_grid,    (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, T.boolean, f1)),
+            (_linear_curves,          (f1, i1, i1, f1, i1, f2, T.int64, T.float64, T.boolean, f2))]
+    for f, s in sigs:
+        try: f.compile(s)
+        except Exception: pass #compiled lazily at the first call instead
+
+_precompile()
