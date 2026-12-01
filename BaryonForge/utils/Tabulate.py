@@ -28,7 +28,7 @@ def _log_profile_table(values):
     return np.where(values == 0, log_zero, logged)
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _find_interval(grid, start, n, x):
     """Index i with grid[i] <= x < grid[i+1] (the last interval for x at or above the top node, and the
     first for x below the bottom one), as scipy's `find_interval_ascending` with extrapolation.
@@ -57,7 +57,7 @@ def _find_interval(grid, start, n, x):
     return low
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _linear_regular_grid(grid, start, size, values, strides, points, fill, use_fill, two_d, out):
     """
     Linear interpolation on a rectilinear grid (all grids concatenated in `grid`, dimension k starting at
@@ -136,7 +136,7 @@ def _linear_regular_grid(grid, start, size, values, strides, points, fill, use_f
     return out
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _find_interval_scaled(grid, s, n, x, inv):
     """`_find_interval`, with the uniform-grid guess computed with `inv = (n - 1)/(hi - lo)` (a multiplication
     instead of a division) and checked against the neighbouring intervals first. Same result for any grid."""
@@ -157,7 +157,7 @@ def _find_interval_scaled(grid, s, n, x, inv):
     return _find_interval(grid, s, n, x)
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _axis_nodes(grid, s, n, x, stride, inv):
     """Flat offsets of the lower and upper node of `x` along one axis (both the single node for a length-one
     axis), and its normalised distance from the lower node, as in `_linear_regular_grid`."""
@@ -167,7 +167,7 @@ def _axis_nodes(grid, s, n, x, stride, inv):
     return i * stride, (i + 1) * stride, (x - grid[s + i]) / (grid[s + i + 1] - grid[s + i])
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _inverse_spacings(grid, start, size):
     """(n - 1)/(hi - lo) of every axis (0 for length-one axes), for `_find_interval_scaled`."""
 
@@ -177,7 +177,7 @@ def _inverse_spacings(grid, start, size):
     return inv
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _outside_or_nan(grid, start, size, points, p):
     """(has a NaN coordinate, is outside the grid) for point `p`, as in `_linear_regular_grid`."""
 
@@ -189,7 +189,7 @@ def _outside_or_nan(grid, start, size, points, p):
     return has_nan, outside
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _linear_regular_grid_3d(grid, start, size, values, strides, points, fill, use_fill, out):
     """`_linear_regular_grid` for 3D tables, with the per-point work in registers. The corner weights are
     multiplied in dimension order and the corners summed in the same order, so the result is the same."""
@@ -230,7 +230,7 @@ def _linear_regular_grid_3d(grid, start, size, values, strides, points, fill, us
     return out
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _linear_regular_grid_4d(grid, start, size, values, strides, points, fill, use_fill, out):
     """`_linear_regular_grid` for 4D tables (eg. with one extra tabulated parameter); see `_linear_regular_grid_3d`."""
 
@@ -264,7 +264,7 @@ def _linear_regular_grid_4d(grid, start, size, values, strides, points, fill, us
     return out
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _linear_curves(grid, start, size, values, strides, points, axis, fill, use_fill, out):
     """
     `_linear_regular_grid` (for tables of 3 or more dimensions) at every node of dimension `axis`: `out[p, i]`

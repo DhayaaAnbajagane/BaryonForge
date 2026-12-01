@@ -1323,7 +1323,7 @@ class PaintProfilesAnisShell(DefaultRunner):
 #Module helpers (compiled kernels, geometry and table utilities) used by the runners above
 #=======================================================================================================================
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _pair_geometry(x, y, z, hid, hvec, D, full):
     """
     For every (halo, pixel) pair, with (x, y, z) the pixel's unit vector and `hid` the index of its halo:
@@ -1351,7 +1351,7 @@ def _pair_geometry(x, y, z, hid, hvec, D, full):
     return r, pos, diff
 
 
-@njit(nogil = True, error_model = 'numpy') #numpy semantics: 0/0 = nan for a pixel at the halo center, as before
+@njit(nogil = True, error_model = 'numpy', cache = True) #numpy semantics: 0/0 = nan for a pixel at the halo center, as before
 def _unit_vector_shift(x, y, z, pos, diff, r, disp):
     """
     Change of each pixel's unit vector when its position `pos` moves by `disp` along `diff / r` (offsets that
@@ -1448,7 +1448,7 @@ def _shared_xi(profiles, xi):
         for p in changed: p.xi_mm = None
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _split_moved(pix, pix_offsets, values):
     """
     Splits the pixels `pix` into those with a non-zero offset (row of `pix_offsets`), returned with their offsets
@@ -1820,7 +1820,7 @@ def _divergence_kernel(sk, srt, slo, shi, nb, hidx, npix, u, vec, rows, out):
         out[n] = div
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
     """
     Reassigns displaced HEALPix pixels back to the original map grid.

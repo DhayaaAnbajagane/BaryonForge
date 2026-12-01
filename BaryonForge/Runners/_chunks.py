@@ -14,7 +14,7 @@ from tqdm import tqdm
 from ..utils.misc import _batch_method
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _add_at(target, index, values):
     """`target[index[i]] += values[i]` for every i, in order. `target` is modified in place."""
 
@@ -24,7 +24,7 @@ def _add_at(target, index, values):
     return target
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _add_rows_at(target, index, values):
     """`target[index[i], :] += values[i, :]` for every i, in order. `target` is modified in place."""
 
@@ -35,7 +35,7 @@ def _add_rows_at(target, index, values):
     return target
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _add_rows_at_range(target, index, values, lo, hi):
     """`_add_rows_at` for the entries with `lo <= index[i] < hi` only (in the same order)."""
 
@@ -48,7 +48,7 @@ def _add_rows_at_range(target, index, values, lo, hi):
     return target
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _fill_zeros(flat, lo, hi):
     """`flat[lo:hi] = 0`."""
 
@@ -74,7 +74,7 @@ def _zeros(shape, n_threads):
     return out
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _all_close_to_zero(values):
     """`np.allclose(values, 0)` for a 1D array (|v| <= 1e-8 for all v, NaN counting as not close), stopping at
     the first value that is not, instead of building map-sized temporaries."""
@@ -84,7 +84,7 @@ def _all_close_to_zero(values):
     return True
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _count_nonzero(values, lo, hi):
     n = 0
     for i in range(lo, hi):
@@ -92,7 +92,7 @@ def _count_nonzero(values, lo, hi):
     return n
 
 
-@njit(nogil = True)
+@njit(nogil = True, cache = True)
 def _fill_nonzero(values, lo, hi, out, start):
     for i in range(lo, hi):
         if values[i] != 0:
