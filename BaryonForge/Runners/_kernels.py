@@ -573,31 +573,35 @@ def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY,
     #Each pair's pixel (and pixel shifted by -u'): edge normals and radial range about the halo
     np_h = PX.shape[0]
 
+    #(the shifted pixel's geometry only for the pixels that get the translation, below)
     for j in range(np_h):
         _poly_normals(PX[j], PY[j], psn[j], ddn[j])
         rg[j, 0], rg[j, 1], rg[j, 2] = _poly_range(PX[j], PY[j], ddn[j])
 
-        for e in range(4):
-            qx[e]     = PX[j, e] - DX[j]
-            qy[e]     = PY[j, e] - DY[j]
-            dsn[j, e] = ddn[j, e] - _edge_shift(PX[j], PY[j], e, DX[j], DY[j])
-
-        rg[j, 3], rg[j, 4], rg[j, 5] = _poly_range(qx, qy, dsn[j])
-
     #Ring radii in the gnomonic plane; the rings inside every pixel's inscribed circle (or nearer than its distance) are only
-    #counted whole, so their masses are only needed through the prefix sums, which are the enclosed masses at the edges
+    #counted whole, so their masses are only needed through the prefix sums, which are the enclosed masses at the edges. A
+    #shifted pixel's distance and inscribed radius are at most |u'| less than the pixel's
     nr  = edges.size - 1
     rho = np.empty(nr)
     for i in range(nr): rho[i] = np.tan(np.sqrt(edges[i] * edges[i + 1]) if edges[i] > 0 else 0.5 * edges[i + 1])
 
     rneed = 1e300
-    for j in range(np_h): rneed = min(rneed, max(rg[j, 0], rg[j, 1]), max(rg[j, 3], rg[j, 4]))
+    for j in range(np_h): rneed = min(rneed, max(rg[j, 0], rg[j, 1]) - np.hypot(DX[j], DY[j]))
     ilo   = np.searchsorted(rho, rneed, side = 'right') if np_h > 0 else nr
     cum_m = np.zeros((nr + 1, 4))
     mr    = np.zeros((nr, 4))
+    nx    = cm.shape[1]
 
-    for i in range(ilo, nr + 1):
-        for k in range(4): cum_m[i, k] = _cum_at(cm, k, edges[i] * xr, x0, lnx0, dlx) * R2
+    for i in range(ilo, nr + 1):   #_cum_at for the 4 tables, with one log
+        xx = edges[i] * xr
+
+        if xx < x0:
+            for k in range(4): cum_m[i, k] = cm[k, 0] * (xx / x0)**2 * R2
+        else:
+            t  = min(max((np.log(xx) - lnx0) / dlx, 0.0), nx - 1 - 1e-9)
+            i0 = np.int64(t)
+            i1 = min(i0 + 1, nx - 1)
+            for k in range(4): cum_m[i, k] = (cm[k, i0] * (1 - (t - i0)) + cm[k, i1] * (t - i0)) * R2
 
     for i in range(ilo, nr):
         for k in range(4): mr[i, k] = cum_m[i + 1, k] - cum_m[i, k]
@@ -620,6 +624,13 @@ def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY,
         #the one-halo mass)
         if DX[j] == 0.0 and DY[j] == 0.0: continue
         if abs(res[3]) < ctol * tot3: continue
+
+        for e in range(4):
+            qx[e]     = PX[j, e] - DX[j]
+            qy[e]     = PY[j, e] - DY[j]
+            dsn[j, e] = ddn[j, e] - _edge_shift(PX[j], PY[j], e, DX[j], DY[j])
+
+        rg[j, 3], rg[j, 4], rg[j, 5] = _poly_range(qx, qy, dsn[j])
         if n3 == 0 or (rg[j, 0] > rho3[n3 - 1] and rg[j, 3] > rho3[n3 - 1]): continue
         _ring_sums(rho3, mr, cum_m, psn[j], dsn[j], iv, rg[j, 3], rg[j, 4], rg[j, 5], 3, 4, n3, res)
         out[4, j] += res[3] - q3
