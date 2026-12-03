@@ -534,11 +534,22 @@ def _ring_sums(rho, mr, cum_m, psi, d, iv, rmin, rin, rmax, k0, k1, n3, res):
 
 
 @njit(nogil = True, cache = True)
-def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY, out, psn, ddn, dsn, rg, iv, res, qx, qy):
+def _edge_shift(px, py, e, dx, dy):
+    """n_e . (dx, dy) for the outward unit normal n_e of edge e of the convex quadrilateral (px, py) (as _poly_normals)."""
+
+    sgn    = 1.0 if ((px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0])) > 0 else -1.0
+    ex, ey = px[(e + 1) % 4] - px[e], py[(e + 1) % 4] - py[e]
+    L      = max(np.sqrt(ex*ex + ey*ey), 1e-300)
+    return sgn * (ey * dx - ex * dy) / L
+
+
+@njit(nogil = True, cache = True)
+def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY, out, psn, ddn, dsn, rg, iv, res, qx, qy, ctol):
     """
     One halo of _polar_masses: its rings (log-spaced from 1e-3 R200c until du apart, then uniform, to rmax) with masses from
     its enclosed-mass tables cm (4, nx; on log x from x0, spacing dlx), and out[k, j] += the masses of its pairs j (pixel
-    corners PX[j], PY[j], offsets DX[j], DY[j] in its gnomonic plane). psn, ddn, dsn, rg, iv, res, qx, qy: work arrays.
+    corners PX[j], PY[j], offsets DX[j], DY[j] in its gnomonic plane). psn, ddn, dsn, rg, iv, res, qx, qy: work arrays. The
+    translation is skipped for pixels holding less than ctol of the halo's transported one-halo mass.
     """
 
     #Ring edges: log-spaced from 1e-3 R200c until a quarter pixel apart, then uniform
@@ -569,7 +580,7 @@ def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY,
         for e in range(4):
             qx[e]     = PX[j, e] - DX[j]
             qy[e]     = PY[j, e] - DY[j]
-            dsn[j, e] = ddn[j, e] - (np.cos(psn[j, e]) * DX[j] + np.sin(psn[j, e]) * DY[j])
+            dsn[j, e] = ddn[j, e] - _edge_shift(PX[j], PY[j], e, DX[j], DY[j])
 
         rg[j, 3], rg[j, 4], rg[j, 5] = _poly_range(qx, qy, dsn[j])
 
@@ -605,8 +616,10 @@ def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY,
         q3 = _ring_sums(rho, mr, cum_m, psn[j], ddn[j], iv, rg[j, 0], rg[j, 1], rg[j, 2], 0, 4, n3, res)
         for k in range(4): out[k, j] += res[k]
 
-        #The translation by u': the same edges, each moved along its normal by n.u'
+        #The translation by u': the same edges, each moved along its normal by n.u' (not for pixels with a negligible share of
+        #the one-halo mass)
         if DX[j] == 0.0 and DY[j] == 0.0: continue
+        if abs(res[3]) < ctol * tot3: continue
         if n3 == 0 or (rg[j, 0] > rho3[n3 - 1] and rg[j, 3] > rho3[n3 - 1]): continue
         _ring_sums(rho3, mr, cum_m, psn[j], dsn[j], iv, rg[j, 3], rg[j, 4], rg[j, 5], 3, 4, n3, res)
         out[4, j] += res[3] - q3
@@ -653,7 +666,7 @@ def _polar_masses(du, dln, R_ang, rmax, cum, lnMg, zg, lnxg, lnM, zc, xr, R2, st
         a, b = starts[h], starts[h + 1]
         _halo_tables(cum, lnMg, zg, lnM[h], zc[h], cm)
         _polar_halo(du, dln, R_ang[h], rmax[h], cm, np.exp(lnxg[0]), lnxg[0], lnxg[1] - lnxg[0], xr[h], R2[h], PX[a:b], PY[a:b],
-                    DX[a:b], DY[a:b], out[:, a:b], psn, ddn, dsn, rg, iv, res, qx, qy)
+                    DX[a:b], DY[a:b], out[:, a:b], psn, ddn, dsn, rg, iv, res, qx, qy, 0.0)
 
 
 @njit(nogil = True, cache = True)
@@ -940,7 +953,7 @@ def _lsq_divergence(nside, pix, a, b, n, vec, u, nb):
 
 @njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, u3d, Pnp, cum, tab1h,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, idx, val):
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, idx, val):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
@@ -948,7 +961,8 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     the pixel masses (the polar quadrature `_polar_halo`, or the given Pnp = P0, Pb, P1, Q0, Qu of the pair for the other halos),
     u (ownership-weighted u3d and tot - own, with the one-halo table tab1h at the pixel centre), the divergence of u, and the 9
     deposits of each pair n: idx[9n] = its pixel (Pb - c_bkg + dQ), idx[9n + 1..4] = the deposit of its pixel by its own offset
-    ((c_bkg - P0 + P1) times the weights), idx[9n + 5..8] = the deposit by the total offset (-P1 times the weights).
+    ((c_bkg - P0 + P1) times the weights), idx[9n + 5..8] = the deposit by the total offset (-P1 times the weights). The
+    translation and compression of the cross term are skipped for pixels with less than ctol of the halo's one-halo mass.
     """
 
     n     = pix.size
@@ -1037,7 +1051,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             raw[:, :m] = 0.0
             _halo_tables(cum, lnMg, zg, lnM[h], zc[h], cm)
             _polar_halo(du, dln, R_ang[h], rmax + du, cm, x0, lnx0, dlx, xr[h], R2[h], PX[:m], PY[:m], DX[:m], DY[:m], raw[:, :m],
-                        psn, ddn, dsn, rg, iv, res, qx, qy)
+                        psn, ddn, dsn, rg, iv, res, qx, qy, ctol)
 
             for jj in range(m):
                 P[0, jj] = (raw[0, jj] + bk[h]) * q_unit
@@ -1055,7 +1069,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
         sdq, sq0 = 0.0, 0.0
 
         for jj in range(m):
-            div    = _lsq_divergence(nside, pix, a, b, a + jj, vec, u, nb) if abs(P[3, jj]) > 1e-10 * q0h else 0.0
+            div    = _lsq_divergence(nside, pix, a, b, a + jj, vec, u, nb) if abs(P[3, jj]) > max(ctol, 1e-10) * q0h else 0.0
             dQ[jj] = P[4, jj] - P[3, jj] - P[3, jj] * div
             sdq   += dQ[jj]
             sq0   += P[3, jj]
@@ -1273,7 +1287,7 @@ def _precompile():
             (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
             (_los_pairs,         (f1, f1, f1, i1, i1, i1, f2, f1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, i1, f1))]
+                                  i1, i1, f1, i1, f, i1, f1))]
     for fn, s in sigs:
         try: fn.compile(s)
         except Exception: pass #compiled lazily at the first call instead

@@ -28,6 +28,7 @@ _PAIR_MARGIN    = 1.0 #The correction's pairs extend this many pixels beyond the
 _TABLE_NX       = 256 #Profile tables of the correction: radii (log, 1e-3 to epsilon_max R200c), masses, redshifts
 _TABLE_NM       = 16
 _TABLE_NZ       = 2
+_CROSS_TOL      = 1e-3 #The cross term's translation and compression only where a pixel holds more than this share of the one-halo mass
 
 
 class DefaultRunner(object):
@@ -657,7 +658,8 @@ class BaryonifyShell(DefaultRunner):
                 val  = np.empty(9 * pix.size)
                 _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
                                   c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
-                                  c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, idx, val)
+                                  c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
+                                  idx, val)
                 return idx, val
 
             correction = _zeros(orig_map.size, n_threads)
