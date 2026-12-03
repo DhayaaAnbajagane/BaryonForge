@@ -1,0 +1,82 @@
+import numpy as np
+import healpy as hp
+import pytest
+from numba import njit
+
+from BaryonForge.Runners import _kernels as K
+
+
+@njit
+def _pix2vec_many(nside, pix):
+    out = np.empty((pix.size, 3))
+    for i in range(pix.size): out[i, 0], out[i, 1], out[i, 2] = K.hp_pix2vec(nside, pix[i])
+    return out
+
+
+@njit
+def _neighbours_many(nside, pix):
+    out = np.empty((8, pix.size), dtype = np.int64)
+    tmp = np.empty(8, dtype = np.int64)
+
+    for i in range(pix.size):
+        K.hp_neighbours(nside, pix[i], tmp)
+        out[:, i] = tmp
+
+    return out
+
+
+@njit
+def _corners_many(nside, pix):
+    out = np.empty((pix.size, 3, 4))
+    tmp = np.empty((4, 3))
+
+    for i in range(pix.size):
+        K.hp_corners(nside, pix[i], tmp)
+        out[i] = tmp.T
+
+    return out
+
+
+@njit
+def _interp_many(nside, v, r0, r1, r2, r3):
+    p, w   = np.empty((4, v.shape[0]), dtype = np.int64), np.empty((4, v.shape[0]))
+    tp, tw = np.empty(4, dtype = np.int64), np.empty(4)
+
+    for i in range(v.shape[0]):
+        K.hp_interp_tab(nside, v[i, 0], v[i, 1], v[i, 2], r0, r1, r2, r3, tp, tw)
+        p[:, i], w[:, i] = tp, tw
+
+    return p, w
+
+
+def _pixels(nside, rng):
+    npix = 12 * nside**2
+    return np.unique(np.concatenate([rng.integers(0, npix, 20000), np.arange(min(npix, 2000)), npix - 1 - np.arange(min(npix, 2000))]))
+
+
+@pytest.mark.parametrize("nside", [1, 2, 8, 64, 1024])
+def test_pixel_geometry_matches_healpy(nside):
+    """Pixel centres, neighbours and corners of the numba HEALPix ports equal healpy's (RING), including the polar caps."""
+
+    pix = _pixels(nside, np.random.default_rng(1))
+
+    assert np.array_equal(_pix2vec_many(nside, pix), np.stack(hp.pix2vec(nside, pix), axis = 1))
+    assert np.array_equal(_neighbours_many(nside, pix), hp.get_all_neighbours(nside, pix))
+    assert np.array_equal(_corners_many(nside, pix), np.asarray(hp.boundaries(nside, pix, step = 1)).reshape(-1, 3, 4))
+
+
+@pytest.mark.parametrize("nside", [1, 2, 8, 64, 1024])
+def test_interpolation_weights_match_healpy(nside):
+    """The bilinear interpolation pixels and weights at random directions equal healpy's (to its degree round trip), and the
+    weights sum to one."""
+
+    rng  = np.random.default_rng(2)
+    v    = rng.normal(size = (20000, 3)); v /= np.linalg.norm(v, axis = 1)[:, None]
+    p, w = _interp_many(nside, v, *K.hp_ring_tables(nside))
+
+    lon, lat = hp.vec2ang(v, lonlat = True)
+    ph, wh   = hp.get_interp_weights(nside, lon, lat, lonlat = True)
+
+    assert np.array_equal(np.sort(p, axis = 0), np.sort(ph, axis = 0))
+    assert np.allclose(np.sort(w, axis = 0), np.sort(wh, axis = 0), atol = 1e-8)
+    assert np.allclose(w.sum(axis = 0), 1, atol = 1e-14)
