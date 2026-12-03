@@ -16,7 +16,7 @@ from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors, _background_deposits,
-                       _nonzero_entries, _cell_neighbours, _moved_pixels, _table_at_x)
+                       _cell_neighbours, _moved_pixels, _table_at_x)
 
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
@@ -671,12 +671,12 @@ class BaryonifyShell(DefaultRunner):
                 idx  = np.empty(9 * pix.size, dtype = np.int64)
                 val  = np.empty(9 * pix.size)
 
-                _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
-                                  c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
-                                  c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
-                                  ang, x, y, z, idx, val)
+                nd = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
+                                       c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
+                                       c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
+                                       ang, x, y, z, idx, val)
 
-                idx, val = _nonzero_entries(idx, val)
+                idx, val = idx[:nd], val[:nd]
                 return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
 
             correction = _zeros(orig_map.size, n_threads)

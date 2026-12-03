@@ -259,9 +259,10 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     R_ang, chi / R200c xr, R200c^2 R2, map units per table mass unit = pixel area chi^2 q_unit unit, background bk, polar flag):
     the pixel masses (the polar quadrature `_polar_halo`, or the given Pnp = P0, Pb, P1, Q0, Qu of the pair for the other halos),
     u (ownership-weighted u3d and tot - own, with the one-halo table tab1h at the pixel centre), the divergence of u, and the 9
-    deposits of each pair n: idx[9n] = its pixel (Pb - c_bkg + dQ), idx[9n + 1..4] = the deposit of its pixel by its own offset
-    ((c_bkg - P0 + P1) times the weights), idx[9n + 5..8] = the deposit by the total offset (-P1 times the weights). The
-    translation and compression of the cross term are skipped for pixels with less than ctol of the halo's one-halo mass.
+    deposits of each pair: its pixel (Pb - c_bkg + dQ), the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the
+    4 weights), and by the total offset (-P1 times the weights). The translation and compression of the cross term are skipped
+    for pixels with less than ctol of the halo's one-halo mass. The non-zero deposits are written, in this order, to idx, val
+    (size 9 per pair); returns their number.
     """
 
     n    = pix.size
@@ -286,6 +287,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     e1   = np.empty(3)
     e2   = np.empty(3)
     nmax = 0
+    nd   = 0
 
     for h in range(nh): nmax = max(nmax, hseg[h + 1] - hseg[h])
     psn = np.empty((nmax, 4))
@@ -384,16 +386,20 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             j  = a + jj
             dq = dQ[jj] - fix * P[3, jj]
             _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], own[j], rt0, rt1, rt2, rt3, cp, cw)
-
             _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], tot[j], rt0, rt1, rt2, rt3, tp, tw)
-            idx[9*j] = pix[j]
-            val[9*j] = P[1, jj] - c_bkg + dq
+
+            v = P[1, jj] - c_bkg + dq
+            if v != 0.0: idx[nd] = pix[j]; val[nd] = v; nd += 1
 
             for k in range(4):
-                idx[9*j + 1 + k] = cp[k]
-                val[9*j + 1 + k] = (c_bkg - P[0, jj] + P[2, jj]) * cw[k]
-                idx[9*j + 5 + k] = tp[k]
-                val[9*j + 5 + k] = -P[2, jj] * tw[k]
+                v = (c_bkg - P[0, jj] + P[2, jj]) * cw[k]
+                if v != 0.0: idx[nd] = cp[k]; val[nd] = v; nd += 1
+
+            for k in range(4):
+                v = -P[2, jj] * tw[k]
+                if v != 0.0: idx[nd] = tp[k]; val[nd] = v; nd += 1
+
+    return nd
 
 
 @njit(nogil = True, cache = True)
@@ -486,22 +492,6 @@ def _background_deposits(nside, mp, offsets, c_bkg, rt0, rt1, rt2, rt3, idx, val
 
         for k in range(4): idx[5*n + k] = cp[k]; val[5*n + k] = -c_bkg * cw[k]
         idx[5*n + 4] = p; val[5*n + 4] = c_bkg
-
-
-@njit(nogil = True, cache = True)
-def _nonzero_entries(idx, val):
-    """The (index, value) entries with a non-zero value, in order."""
-
-    m = 0
-
-    for i in range(val.size):
-        if val[i] != 0.0: m += 1
-    oi, ov = np.empty(m, dtype = np.int64), np.empty(m)
-    m      = 0
-
-    for i in range(val.size):
-        if val[i] != 0.0: oi[m] = idx[i]; ov[m] = val[i]; m += 1
-    return oi, ov
 
 
 @njit(nogil = True, cache = True)
@@ -1459,7 +1449,6 @@ def _precompile():
             (_los_pairs,         (f1, f1, f1, i1, i1, i1, f2, f1, f1)),
             (_pix_vectors,       (i8, i1, f1, f1, f1)),
             (_background_deposits, (i8, i1, f2, f, i1, i1, f1, i1, i1, f1)),
-            (_nonzero_entries,   (i1, f1)),
             (_moved_pixels,      (f2,)),
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
