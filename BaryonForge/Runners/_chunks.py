@@ -49,6 +49,55 @@ def _add_rows_at_range(target, index, values, lo, hi):
 
 
 @njit(nogil = True, cache = True)
+def _add_at_range(target, index, values, lo, hi):
+    """`_add_at` for the entries with `lo <= index[i] < hi` only (in the same order)."""
+
+    for i in range(index.size):
+        j = index[i]
+        if (j >= lo) and (j < hi): target[j] += values[i]
+
+    return target
+
+
+@njit(nogil = True, cache = True)
+def _bucket_entries(index, values, n_buckets, size):
+    """The (index, value) entries sorted stably into `n_buckets` ranges of the target (bucket b: b * size // n_buckets <= index <
+    (b + 1) * size // n_buckets, as the `np.linspace` bounds of `_adder`). Returns the sorted entries and the bucket starts."""
+
+    bounds = np.empty(n_buckets + 1, dtype = np.int64)
+    for b in range(n_buckets + 1): bounds[b] = np.int64(b * (size / n_buckets))
+    bucket = np.empty(index.size, dtype = np.int64)
+    count  = np.zeros(n_buckets + 1, dtype = np.int64)
+
+    for i in range(index.size):
+        lo, hi = 0, n_buckets
+
+        while hi - lo > 1:                     #the bucket with bounds[b] <= index < bounds[b + 1]
+            mid = (lo + hi) >> 1
+            if index[i] >= bounds[mid]: lo = mid
+            else:                       hi = mid
+
+        bucket[i] = lo; count[lo + 1] += 1
+
+    for b in range(n_buckets): count[b + 1] += count[b]
+    oi, ov = np.empty(index.size, dtype = np.int64), np.empty(index.size)
+    fill   = count[:n_buckets].copy()
+
+    for i in range(index.size):
+        b = bucket[i]; oi[fill[b]] = index[i]; ov[fill[b]] = values[i]; fill[b] += 1
+
+    return oi, ov, count
+
+
+@njit(nogil = True, cache = True)
+def _add_at_slice(target, index, values, a, b):
+    """`_add_at` for the entries a..b - 1."""
+
+    for i in range(a, b): target[index[i]] += values[i]
+    return target
+
+
+@njit(nogil = True, cache = True)
 def _fill_zeros(flat, lo, hi):
     """`flat[lo:hi] = 0`."""
 
@@ -129,6 +178,29 @@ def _sum(values, n_threads):
     blocks = np.array_split(values.ravel(), n_threads)
     with ThreadPoolExecutor(max_workers = n_threads) as pool:
         return sum(pool.map(np.sum, blocks))
+
+
+@contextmanager
+def _adder(n_threads):
+    """
+    Yields `add(target, index, values)`, the same as `_add_at` (1D target), which with `n_threads > 1` splits the target into
+    `n_threads` ranges handled by separate threads; every entry receives its contributions in the original order.
+    """
+
+    if n_threads == 1:
+        yield lambda target, index, values, starts = None: _add_at(target, index, values)
+        return
+
+    with ThreadPoolExecutor(max_workers = n_threads) as pool:
+        def add(target, index, values, starts = None):
+            #starts: the entries already sorted into the threads' ranges (_bucket_entries), so each thread adds only its own
+            if starts is not None:
+                futures = [pool.submit(_add_at_slice, target, index, values, starts[t], starts[t + 1]) for t in range(n_threads)]
+            else:
+                bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
+                futures = [pool.submit(_add_at_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
+            for f in futures: f.result()
+        yield add
 
 
 @contextmanager
@@ -225,7 +297,7 @@ def _precompile():
 
     from numba import types as T
     f1, i1, f2, i8 = T.float64[::1], T.int64[::1], T.float64[:, ::1], T.int64
-    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)),
+    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)), (_add_at_range, (f1, i1, f1, i8, i8)), (_add_at_slice, (f1, i1, f1, i8, i8)), (_bucket_entries, (i1, f1, i8, i8)),
             (_fill_zeros, (f1, i8, i8)), (_all_close_to_zero, (f1,)), (_count_nonzero, (f1, i8, i8)),
             (_fill_nonzero, (f1, i8, i8, i1, i8))]
     for f, s in sigs:

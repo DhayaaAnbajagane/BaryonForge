@@ -5,17 +5,19 @@ import healpy as hp
 from numba import njit
 import warnings
 import functools
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 from scipy import interpolate
 from tqdm import tqdm
 from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
-from ._chunks import (_add_at, _add_rows_at, _row_adder, _zeros, _all_close_to_zero, _nonzero, 
+from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _zeros, _all_close_to_zero, _nonzero, 
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _axis_weight, _cum_at, _table_at_centres, _poly_normals,
                        _poly_range, _arc_fraction, _ring_sums, _polar_masses, _divergence_kernel, regrid_pixels_hpix,
-                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors)
+                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors, _background_deposits,
+                       _nonzero_entries, _cell_neighbours)
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
@@ -28,7 +30,7 @@ _PAIR_MARGIN    = 1.0 #The correction's pairs extend this many pixels beyond the
 _TABLE_NX       = 256 #Profile tables of the correction: radii (log, 1e-3 to epsilon_max R200c), masses, redshifts
 _TABLE_NM       = 16
 _TABLE_NZ       = 2
-_CROSS_TOL      = 1e-3 #The cross term's translation and compression only where a pixel holds more than this share of the one-halo mass
+_CROSS_TOL      = 1e-2 #The cross term's translation and compression only where a pixel holds more than this share of the one-halo mass
 
 
 class DefaultRunner(object):
@@ -488,7 +490,7 @@ class BaryonifyShell(DefaultRunner):
             c_bkg  = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
 
             #3D neighbours k of each halo j (comoving separation < k's cutout radius), CSR by j, for the cross term
-            los_ptr, los_k = _los_neighbours(c_chi[:, None] * H['vec'], H['radius'] * c_chi)
+            los_ptr, los_k = _los_neighbours(c_chi[:, None] * H['vec'], H['radius'] * c_chi, n_threads)
 
 
         #Sub-pixel tracers near halo centers (pixels with count > 0 are represented by their tracers)
@@ -614,7 +616,7 @@ class BaryonifyShell(DefaultRunner):
                 #the deposits of the own and cross terms
                 halos    = np.asarray(halos)
                 pix, hid = self._chunk_pixels(halos, H_corr, NSIDE, min_pixels = 4)
-                if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0)
+                if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0), None
 
                 key = hid * npix + pix
                 if np.any(key[1:] <= key[:-1]):
@@ -662,21 +664,26 @@ class BaryonifyShell(DefaultRunner):
                                   c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
                                   c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
                                   ang, idx, val)
-                return idx, val
+                idx, val = _nonzero_entries(idx, val)
+                return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
 
             correction = _zeros(orig_map.size, n_threads)
 
-            for c_idx, c_val in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
-                if c_idx.size > 0: _add_at(correction, c_idx, c_val)
-
             #The background's whole-pixel transport, once, with the total offsets: - (W_tot[b] - b)
+            def chunk_background(mp):
+                idx, val = np.empty(5 * mp.size, dtype = np.int64), np.empty(5 * mp.size)
+                _background_deposits(NSIDE, mp, pix_offsets, float(c_bkg), *c_rings, idx, val)
+                return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
+
             moved_all = np.where(np.any(pix_offsets != 0, axis = 1))[0]
 
-            for s0 in range(0, moved_all.size, 2_000_000):
-                mp     = moved_all[s0:s0 + 2_000_000]
-                na     = np.stack(_vec2lonlat(np.stack(hp.pix2vec(NSIDE, mp), axis = 1) + pix_offsets[mp]), axis = 1)
-                tp, tw = hp.get_interp_weights(NSIDE, na[:, 0], na[:, 1], lonlat = True)
-                _add_at(correction, np.concatenate([tp.T.ravel(), mp]), np.concatenate([-(c_bkg * tw.T).ravel(), np.full(mp.size, c_bkg)]))
+            #The chunks' deposits are accumulated by threads (each a range of pixels), in chunk order
+            with _adder(n_threads) as add:
+                for c_idx, c_val, c_st in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
+                    if c_idx.size > 0: add(correction, c_idx, c_val, c_st)
+
+                for c_idx, c_val, c_st in self._run_chunks(chunk_background, np.array_split(moved_all, max(1, int(np.ceil(moved_all.size / 250_000))))):
+                    if c_idx.size > 0: add(correction, c_idx, c_val, c_st)
 
 
         #Only select regions with non-zero map-values. Zero value pixels don't matter.
@@ -1246,22 +1253,47 @@ class PaintProfilesAnisShell(DefaultRunner):
 #=======================================================================================================================
 
 
-def _los_neighbours(pos, reach):
+def _los_neighbours(pos, reach, n_threads = 1):
     """
     Halos near each other in 3D, for the line-of-sight cross term: k is a neighbour of j if their comoving separation is
     below k's cutout radius (comoving), `|pos_k - pos_j| < reach_k`. Returns (ptr, k) in compressed sparse row form
-    over j: the neighbours of j are k[ptr[j]:ptr[j + 1]].
+    over j: the neighbours of j are k[ptr[j]:ptr[j + 1]] (in increasing k). A cell list (cells at least as large as the
+    largest reach), the halos split over `n_threads` threads.
     """
 
-    from scipy.spatial import cKDTree
-    pr = cKDTree(pos).query_pairs(float(reach.max()), output_type = 'ndarray') if len(pos) > 1 else np.zeros((0, 2), dtype = np.int64)
-    if pr.size == 0: pr = np.zeros((0, 2), dtype = np.int64)
+    pos  = np.ascontiguousarray(pos, dtype = float)
+    reach = np.ascontiguousarray(reach, dtype = float)
+    n    = len(pos)
+    if n == 0: return np.zeros(1, dtype = np.int64), np.zeros(0, dtype = np.int64)
 
-    dd = np.linalg.norm(pos[pr[:, 0]] - pos[pr[:, 1]], axis = 1)
-    jj = np.concatenate([pr[:, 0][dd < reach[pr[:, 1]]], pr[:, 1][dd < reach[pr[:, 0]]]]) #halo j ...
-    kk = np.concatenate([pr[:, 1][dd < reach[pr[:, 1]]], pr[:, 0][dd < reach[pr[:, 0]]]]) #... moved by k
-    o  = np.argsort(jj, kind = 'stable')
-    return np.concatenate([[0], np.cumsum(np.bincount(jj, minlength = len(pos)))]), kk[o]
+    lo   = pos.min(axis = 0)
+    side = max(float(reach.max()), 1e-300)
+    dims = np.floor((pos.max(axis = 0) - lo) / side).astype(np.int64) + 1
+    while np.prod(dims) > 20_000_000:                                          #at most 2e7 cells (a few very large reaches)
+        side *= 1.5
+        dims  = np.floor((pos.max(axis = 0) - lo) / side).astype(np.int64) + 1
+
+    cell   = np.minimum(np.floor((pos - lo) / side).astype(np.int64), dims - 1)
+    cid    = (cell[:, 0] * dims[1] + cell[:, 1]) * dims[2] + cell[:, 2]
+    order  = np.argsort(cid, kind = 'stable')
+    cstart = np.searchsorted(cid[order], np.arange(np.prod(dims) + 1))
+    bounds = np.linspace(0, n, max(1, n_threads) + 1).astype(np.int64)
+    cnt    = np.zeros(n + 1, dtype = np.int64)
+    out    = np.zeros(0, dtype = np.int64)
+
+    def run(count, buf, ptr):
+        if n_threads == 1:
+            _cell_neighbours(pos, reach, order, cstart, cell, dims, 0, n, count, buf, ptr)
+            return
+        with ThreadPoolExecutor(max_workers = n_threads) as pool:
+            fs = [pool.submit(_cell_neighbours, pos, reach, order, cstart, cell, dims, bounds[t], bounds[t + 1], count, buf, ptr) for t in range(n_threads)]
+            for f in fs: f.result()
+
+    run(True, out, cnt)
+    ptr = np.concatenate([[0], np.cumsum(cnt[:n])]).astype(np.int64)
+    out = np.empty(ptr[-1], dtype = np.int64)
+    run(False, out, ptr)
+    return ptr, out
 
 
 def _per_group_sum(group, values):

@@ -1289,6 +1289,77 @@ def _pix_vectors(nside, pix, x, y, z):
     for n in range(pix.size): x[n], y[n], z[n] = hp_pix2vec(nside, pix[n])
 
 
+@njit(nogil = True, cache = True)
+def _background_deposits(nside, mp, offsets, c_bkg, rt0, rt1, rt2, rt3, idx, val):
+    """The whole-pixel transport of a uniform background c_bkg by the offsets of the moved pixels mp, minus the background:
+    idx/val[5 n .. 5 n + 3] = its 4 deposits (-c_bkg times the weights; the sign of the runner's background term), and
+    idx/val[5 n + 4] = + c_bkg at the pixel."""
+
+    cp = np.empty(4, dtype = np.int64)
+    cw = np.empty(4)
+
+    for n in range(mp.size):
+        p          = mp[n]
+        x, y, z    = hp_pix2vec(nside, p)
+        hp_interp_tab(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, cp, cw)
+        for k in range(4): idx[5*n + k] = cp[k]; val[5*n + k] = -c_bkg * cw[k]
+        idx[5*n + 4] = p; val[5*n + 4] = c_bkg
+
+
+@njit(nogil = True, cache = True)
+def _nonzero_entries(idx, val):
+    """The (index, value) entries with a non-zero value, in order."""
+
+    m = 0
+    for i in range(val.size):
+        if val[i] != 0.0: m += 1
+    oi, ov = np.empty(m, dtype = np.int64), np.empty(m)
+    m = 0
+    for i in range(val.size):
+        if val[i] != 0.0: oi[m] = idx[i]; ov[m] = val[i]; m += 1
+    return oi, ov
+
+
+@njit(nogil = True, cache = True)
+def _cell_neighbours(pos, reach, order, cstart, cell, dims, j0, j1, count, out, ptr):
+    """
+    For halos j in [j0, j1): the halos k with |pos_k - pos_j| < reach_k (k != j), from the cells (side >= max reach) around j's
+    cell: halos sorted by cell (order), cell c holding order[cstart[c]:cstart[c + 1]], cell[j] = (ix, iy, iz) of halo j. With
+    count = True, ptr[j] = their number; else written to out[ptr[j]:ptr[j + 1]] in increasing k.
+    """
+
+    for j in range(j0, j1):
+        m = ptr[j] if not count else 0
+
+        for dx in range(-1, 2):
+            cx = cell[j, 0] + dx
+            if cx < 0 or cx >= dims[0]: continue
+            for dy in range(-1, 2):
+                cy = cell[j, 1] + dy
+                if cy < 0 or cy >= dims[1]: continue
+                for dz in range(-1, 2):
+                    cz = cell[j, 2] + dz
+                    if cz < 0 or cz >= dims[2]: continue
+                    c = (cx * dims[1] + cy) * dims[2] + cz
+
+                    for q in range(cstart[c], cstart[c + 1]):
+                        k = order[q]
+                        if k == j: continue
+                        d2 = (pos[k, 0] - pos[j, 0])**2 + (pos[k, 1] - pos[j, 1])**2 + (pos[k, 2] - pos[j, 2])**2
+                        if d2 < reach[k]**2:
+                            if not count: out[m] = k
+                            m += 1
+
+        if count: ptr[j] = m
+        else:
+            #increasing k (insertion sort; few neighbours)
+            for a in range(ptr[j] + 1, m):
+                v, b = out[a], a
+                while b > ptr[j] and out[b - 1] > v:
+                    out[b] = out[b - 1]; b -= 1
+                out[b] = v
+
+
 def _precompile():
     """
     Compiles (or loads from numba's cache) the runners' kernels at import, for the argument types the runners call them
@@ -1315,6 +1386,9 @@ def _precompile():
             (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
             (_los_pairs,         (f1, f1, f1, i1, i1, i1, f2, f1, f1)),
             (_pix_vectors,       (i8, i1, f1, f1, f1)),
+            (_background_deposits, (i8, i1, f2, f, i1, i1, f1, i1, i1, f1)),
+            (_nonzero_entries,   (i1, f1)),
+            (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
                                   i1, i1, f1, i1, f, f1, i1, f1))]
     for fn, s in sigs:
