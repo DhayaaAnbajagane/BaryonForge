@@ -97,3 +97,25 @@ def test_query_disc_matches_healpy(nside):
     for i in range(v.shape[0]):
         n = K.hp_query_disc(nside, v[i, 0], v[i, 1], v[i, 2], radii[i], buf, True)
         assert np.array_equal(buf[:n], hp.query_disc(nside, v[i], radii[i], inclusive = False))
+
+
+@njit
+def _fast_many(x, y, o1, o2, o3, o4):
+    for i in range(x.size):
+        o1[i] = K._acos_c(max(min(x[i], 1.0), -1.0))
+        o2[i] = K._atan2_c(y[i], x[i])
+        o3[i], o4[i] = K._sincos_c(7 * x[i])
+
+
+def test_inline_elementary_functions():
+    """The correction's inline arccos, atan2 and sin/cos agree with numpy's to a few ulp."""
+
+    rng  = np.random.default_rng(4)
+    x, y = rng.uniform(-1, 1, 200000), rng.normal(size = 200000)
+    x[:3], y[3:6] = 0.0, 0.0
+    o    = [np.empty(x.size) for _ in range(4)]
+    _fast_many(x, y, *o)
+
+    assert np.allclose(o[0], np.arccos(x), rtol = 0, atol = 1e-15)
+    assert np.allclose(np.angle(np.exp(1j * (o[1] - np.arctan2(y, x)))), 0, atol = 1e-15)
+    assert np.allclose(o[2], np.sin(7 * x), rtol = 0, atol = 1e-15) and np.allclose(o[3], np.cos(7 * x), rtol = 0, atol = 1e-15)

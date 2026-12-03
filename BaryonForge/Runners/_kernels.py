@@ -26,6 +26,109 @@ _NB_FACE = np.array([[ 8,  9, 10, 11, -1, -1, -1, -1, 10, 11,  8,  9],
 _NB_SWAP = np.array([[0, 0, 3], [0, 0, 6], [0, 0, 0], [0, 0, 5], [0, 0, 0], [5, 0, 0], [0, 0, 0], [6, 0, 0], [3, 0, 0]], dtype = np.int64)
 
 
+#Elementary functions inlined in the correction's kernels (Cephes' approximations, within ~1 ulp of libm's): their calls are a
+#large part of the per-pair cost. Not used where results must equal healpy's (pixel centres, query_disc, whole pixels)
+_PIO4     = 7.85398163397448309616E-1
+_MOREBITS = 6.123233995736765886130E-17
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _asin_c(x):
+    a = abs(x)
+
+    if a > 0.625:
+        zz = 1.0 - a
+        p  = zz * ((((2.967721961301243206100E-3 * zz - 5.634242780008963776856E-1) * zz + 6.968710824104713396794E0) * zz
+                    - 2.556901049652824852289E1) * zz + 2.853665548261061424989E1)
+        q  = ((((zz - 2.194779531642920639778E1) * zz + 1.470656354026814941758E2) * zz - 3.838770957603691357202E2) * zz
+              + 3.424398657913078477438E2)
+        p  = p / q
+        zz = np.sqrt(zz + zz)
+        z  = _PIO4 - zz
+        zz = zz * p - _MOREBITS
+        z  = z - zz
+        z  = z + _PIO4
+    else:
+        if a < 1.0e-8: return x
+        zz = a * a
+        p  = (((((4.253011369004428248960E-3 * zz - 6.019598008014123785661E-1) * zz + 5.444622390564711410273E0) * zz
+                 - 1.626247967210700244449E1) * zz + 1.956261983317594739197E1) * zz - 8.198089802484824371615E0)
+        q  = (((((zz - 1.474091372988853791896E1) * zz + 7.049610280856842141659E1) * zz - 1.471791292232726029859E2) * zz
+               + 1.395105614657485689735E2) * zz - 4.918853881490881290097E1)
+        z  = a * (zz * p / q) + a
+
+    return -z if x < 0 else z
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _acos_c(x):
+    if x > 0.5: return 2.0 * _asin_c(np.sqrt(0.5 - 0.5 * x))
+    z = _PIO4 - _asin_c(x)
+    z = z + _MOREBITS
+    return z + _PIO4
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _atan_c(x):
+    a = abs(x)
+
+    if a > 2.41421356237309504880:
+        y, f, t = 1.57079632679489661923, 1, -1.0 / a
+    elif a <= 0.66:
+        y, f, t = 0.0, 0, a
+    else:
+        y, f, t = _PIO4, 2, (a - 1.0) / (a + 1.0)
+
+    z = t * t
+    p = ((((-8.750608600031904122785E-1 * z - 1.615753718733365076637E1) * z - 7.500855792314704667340E1) * z
+          - 1.228866684490136173410E2) * z - 6.485021904942025371773E1)
+    q = (((((z + 2.485846490142306297962E1) * z + 1.650270098316988542046E2) * z + 4.328810604912902668951E2) * z
+          + 4.853903996359136964868E2) * z + 1.945506571482613964425E2)
+    z = z * p / q
+    z = t * z + t
+    if f == 2:   z += 0.5 * _MOREBITS
+    elif f == 1: z += _MOREBITS
+    y = y + z
+    return -y if x < 0 else y
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _atan2_c(y, x):
+    if x == 0.0:
+        if y > 0: return 1.57079632679489661923
+        if y < 0: return -1.57079632679489661923
+        return 0.0
+
+    z = _atan_c(y / x)
+    if x < 0: z += 3.14159265358979323846 if y >= 0 else -3.14159265358979323846
+    return z
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _sincos_c(x):
+    """(sin x, cos x) for moderate |x| (one range reduction to an octant)."""
+
+    sgn = 1.0
+    if x < 0: x = -x; sgn = -1.0
+    y = np.floor(x / _PIO4)
+    j = np.int64(y)
+    if j & 1: j += 1; y += 1.0
+    j  = j & 7
+    z  = ((x - y * 7.85398125648498535156E-1) - y * 3.77489470793079817668E-8) - y * 2.69515142907905952645E-15
+    zz = z * z
+    sp = z + z * zz * (((((1.58962301576546568060E-10 * zz - 2.50507477628578072866E-8) * zz + 2.75573136213857245213E-6) * zz
+                         - 1.98412698295895385996E-4) * zz + 8.33333333332211858878E-3) * zz - 1.66666666666666307295E-1)
+    cp = 1.0 - 0.5 * zz + zz * zz * (((((-1.13585365213876817300E-11 * zz + 2.08757008419747316778E-9) * zz - 2.75573141792967388112E-7) * zz
+                                       + 2.48015872888517045348E-5) * zz - 1.38888888888730564116E-3) * zz + 4.16666666666665929218E-2)
+
+    if j == 0:   s, c = sp, cp
+    elif j == 2: s, c = cp, -sp
+    elif j == 4: s, c = -sp, -cp
+    else:        s, c = -cp, sp
+
+    return sgn * s, c
+
+
 @njit(nogil = True, cache = True)
 def _isqrt(v):
     return np.int64(np.sqrt(v + 0.5))
@@ -206,6 +309,48 @@ def hp_corners(nside, pix, out):
     out[1, 0], out[1, 1], out[1, 2] = _xyf2vec(xc - dc, yc + dc, face)
     out[2, 0], out[2, 1], out[2, 2] = _xyf2vec(xc - dc, yc - dc, face)
     out[3, 0], out[3, 1], out[3, 2] = _xyf2vec(xc + dc, yc - dc, face)
+
+
+@njit(nogil = True, cache = True)
+def _xyf2vec_c(x, y, face):
+    jr = _JRLL[face] - x - y
+    sth, have_sth = 0.0, False
+
+    if jr < 1:
+        nr  = jr
+        tmp = nr * nr / 3.0
+        z   = 1.0 - tmp
+        if z > 0.99: sth = np.sqrt(tmp * (2.0 - tmp)); have_sth = True
+    elif jr > 3:
+        nr  = 4.0 - jr
+        tmp = nr * nr / 3.0
+        z   = tmp - 1.0
+        if z < -0.99: sth = np.sqrt(tmp * (2.0 - tmp)); have_sth = True
+    else:
+        nr = 1.0
+        z  = (2.0 - jr) * 2.0 / 3.0
+
+    tmp = _JPLL[face] * nr + x - y
+    if tmp < 0:  tmp += 8
+    if tmp >= 8: tmp -= 8
+    phi = 0.0 if nr < 1e-15 else (0.25 * np.pi * tmp) / nr
+    if not have_sth: sth = np.sqrt((1.0 - z) * (1.0 + z))
+    sp, cp = _sincos_c(phi)
+    return sth * cp, sth * sp, z
+
+
+@njit(nogil = True, cache = True)
+def hp_corners_c(nside, pix, out):
+    """hp_corners with the inline sin and cos (within ~1 ulp), for the correction."""
+
+    ix, iy, face = _ring2xyf(nside, pix)
+    dc = 0.5 / nside
+    xc = (ix + 0.5) / nside
+    yc = (iy + 0.5) / nside
+    out[0, 0], out[0, 1], out[0, 2] = _xyf2vec_c(xc + dc, yc + dc, face)
+    out[1, 0], out[1, 1], out[1, 2] = _xyf2vec_c(xc - dc, yc + dc, face)
+    out[2, 0], out[2, 1], out[2, 2] = _xyf2vec_c(xc - dc, yc - dc, face)
+    out[3, 0], out[3, 1], out[3, 2] = _xyf2vec_c(xc + dc, yc - dc, face)
 
 
 @njit(nogil = True, cache = True)
@@ -440,7 +585,7 @@ def _poly_normals(px, py, psi, d):
         dx, dy = px[(e + 1) % 4] - x0, py[(e + 1) % 4] - y0
         L      = max(np.sqrt(dx*dx + dy*dy), 1e-300)
         nx, ny = (dy / L, -dx / L) if sgn > 0 else (-dy / L, dx / L)
-        psi[e] = np.arctan2(ny, nx)
+        psi[e] = _atan2_c(ny, nx)
         d[e]   = nx * x0 + ny * y0
 
 
@@ -451,19 +596,20 @@ def _poly_range(px, py, d):
     farthest corner."""
 
     inside = d[0] > 0 and d[1] > 0 and d[2] > 0 and d[3] > 0
-    dmax   = 0.0
-    for e in range(4): dmax = max(dmax, np.hypot(px[e], py[e]))
+    dmax2  = 0.0
+    for e in range(4): dmax2 = max(dmax2, px[e]*px[e] + py[e]*py[e])           #squared distances, one root each
 
-    if inside: return 0.0, min(min(d[0], d[1]), min(d[2], d[3])), dmax
-    dmin = 1e300
+    if inside: return 0.0, min(min(d[0], d[1]), min(d[2], d[3])), np.sqrt(dmax2)
+    dmin2 = 1e300
 
     for e in range(4):
         x0, y0 = px[e], py[e]
         dx, dy = px[(e + 1) % 4] - x0, py[(e + 1) % 4] - y0
         t      = min(max(-(x0*dx + y0*dy) / max(dx*dx + dy*dy, 1e-300), 0.0), 1.0)
-        dmin   = min(dmin, np.hypot(x0 + t*dx, y0 + t*dy))
+        qx, qy = x0 + t*dx, y0 + t*dy
+        dmin2  = min(dmin2, qx*qx + qy*qy)
 
-    return dmin, 0.0, dmax
+    return np.sqrt(dmin2), 0.0, np.sqrt(dmax2)
 
 
 @njit(nogil = True, cache = True)
@@ -474,22 +620,27 @@ def _arc_fraction(rho, psi, d, iv):
     work array (8, 2).
     """
 
-    n = 0
+    n  = 0
+    TP = 2 * np.pi
 
     for e in range(4):
-        if d[e] >= rho:  continue
-        if d[e] <= -rho: return 0.0
-        a = np.arccos(d[e] / rho)
-        s = (psi[e] - a) % (2*np.pi)
+        de = d[e]
+        if de >= rho:  continue
+        if de <= -rho: return 0.0
+        a = _acos_c(de / rho)
+        s = psi[e] - a
+        if s < 0:   s += TP                                                     #psi in [-pi, pi], a in [0, pi]
+        if s >= TP: s -= TP
         t = s + 2*a
 
-        if t > 2*np.pi:
-            iv[n, 0] = s;   iv[n, 1] = 2*np.pi;     n += 1
-            iv[n, 0] = 0.0; iv[n, 1] = t - 2*np.pi; n += 1
+        if t > TP:
+            iv[n, 0] = s;   iv[n, 1] = TP;     n += 1
+            iv[n, 0] = 0.0; iv[n, 1] = t - TP; n += 1
         else:
             iv[n, 0] = s; iv[n, 1] = t; n += 1
 
     if n == 0: return 1.0
+    if n == 1: return max(1.0 - (iv[0, 1] - iv[0, 0]) / TP, 0.0)
 
     for i in range(1, n):                                                       #insertion sort of the arcs by start
         j = i
@@ -497,15 +648,18 @@ def _arc_fraction(rho, psi, d, iv):
         while j > 0 and iv[j - 1, 0] > iv[j, 0]:
             a0, a1       = iv[j - 1, 0], iv[j - 1, 1]
             iv[j - 1, 0] = iv[j, 0]; iv[j - 1, 1] = iv[j, 1]
-            iv[j, 0]     = a0;           iv[j, 1] = a1
+            iv[j, 0]     = a0;       iv[j, 1]     = a1
             j           -= 1
 
     tot, cs, ce = 0.0, iv[0, 0], iv[0, 1]
 
     for i in range(1, n):
-        if iv[i, 0] <= ce: ce = max(ce, iv[i, 1])
-        else:              tot += ce - cs; cs, ce = iv[i, 0], iv[i, 1]
-    return max(1.0 - (tot + ce - cs) / (2*np.pi), 0.0)
+        if iv[i, 0] <= ce:
+            if iv[i, 1] > ce: ce = iv[i, 1]
+        else:
+            tot += ce - cs; cs, ce = iv[i, 0], iv[i, 1]
+
+    return max(1.0 - (tot + ce - cs) / TP, 0.0)
 
 
 @njit(nogil = True, cache = True)
@@ -884,6 +1038,70 @@ def hp_interp_tab(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt):
 
 
 @njit(nogil = True, cache = True)
+def hp_interp_tab_c(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt):
+    """hp_interp_tab with the inline atan2 (within ~1 ulp), for the correction's deposits."""
+
+    npix  = 12 * nside * nside
+    r     = np.sqrt(x*x + y*y + z*z)
+    cz    = z / r
+    theta = _atan2_c(np.sqrt(x*x + y*y), z)
+    phi   = _atan2_c(y, x)
+    if phi < 0: phi += 2 * np.pi
+    az    = abs(cz)
+
+    if az <= 2.0 / 3.0:
+        ir1 = np.int64(nside * (2 - 1.5 * cz))
+    else:
+        ir1 = np.int64(nside * np.sqrt(3 * (1 - az)))
+        if cz <= 0: ir1 = 4 * nside - ir1 - 1
+    ir2 = ir1 + 1
+    theta1, theta2 = 0.0, 0.0
+
+    if ir1 > 0:
+        sp, nr, theta1, shift = rstart[ir1], rnpix[ir1], rtheta[ir1], rshift[ir1]
+        dphi = 2 * np.pi / nr
+        tmp  = phi / dphi - 0.5 * shift
+        i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
+        w1   = (phi - (i1 + 0.5 * shift) * dphi) / dphi
+        i2   = i1 + 1
+        if i1 < 0:   i1 += nr
+        if i2 >= nr: i2 -= nr
+        pix[0] = sp + i1; pix[1] = sp + i2
+        wgt[0] = 1 - w1;  wgt[1] = w1
+
+    if ir2 < 4 * nside:
+        sp, nr, theta2, shift = rstart[ir2], rnpix[ir2], rtheta[ir2], rshift[ir2]
+        dphi = 2 * np.pi / nr
+        tmp  = phi / dphi - 0.5 * shift
+        i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
+        w1   = (phi - (i1 + 0.5 * shift) * dphi) / dphi
+        i2   = i1 + 1
+        if i1 < 0:   i1 += nr
+        if i2 >= nr: i2 -= nr
+        pix[2] = sp + i1; pix[3] = sp + i2
+        wgt[2] = 1 - w1;  wgt[3] = w1
+
+    if ir1 == 0:
+        wtheta  = theta / theta2
+        wgt[2] *= wtheta; wgt[3] *= wtheta
+        fac     = (1 - wtheta) * 0.25
+        wgt[0]  = fac; wgt[1] = fac; wgt[2] += fac; wgt[3] += fac
+        pix[0]  = (pix[2] + 2) & 3
+        pix[1]  = (pix[3] + 2) & 3
+    elif ir2 == 4 * nside:
+        wtheta  = (theta - theta1) / (np.pi - theta1)
+        wgt[0] *= (1 - wtheta); wgt[1] *= (1 - wtheta)
+        fac     = wtheta * 0.25
+        wgt[0] += fac; wgt[1] += fac; wgt[2] = fac; wgt[3] = fac
+        pix[2]  = ((pix[0] + 2) & 3) + npix - 4
+        pix[3]  = ((pix[1] + 2) & 3) + npix - 4
+    else:
+        wtheta  = (theta - theta1) / (theta2 - theta1)
+        wgt[0] *= (1 - wtheta); wgt[1] *= (1 - wtheta)
+        wgt[2] *= wtheta;       wgt[3] *= wtheta
+
+
+@njit(nogil = True, cache = True)
 def _deposit_weights(nside, pix, x, y, z, off, rt0, rt1, rt2, rt3, cp, cw):
     """Bilinear deposit of the pixel pix (centre x, y, z) displaced by the unit-vector offset off: its 4 pixels and weights; a pixel
     with no offset stays in place (weights 1, 0, 0, 0), as in the map's transport."""
@@ -893,7 +1111,7 @@ def _deposit_weights(nside, pix, x, y, z, off, rt0, rt1, rt2, rt3, cp, cw):
         cw[0], cw[1], cw[2], cw[3] = 1.0, 0.0, 0.0, 0.0
         return
 
-    hp_interp_tab(nside, x + off[0], y + off[1], z + off[2], rt0, rt1, rt2, rt3, cp, cw)
+    hp_interp_tab_c(nside, x + off[0], y + off[1], z + off[2], rt0, rt1, rt2, rt3, cp, cw)
 
 
 @njit(nogil = True, cache = True)
@@ -1044,7 +1262,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
 
             for jj in range(m):
                 j = a + jj
-                hp_corners(nside, pix[j], crn)
+                hp_corners_c(nside, pix[j], crn)
                 cmax = 0.0
 
                 for k in range(4):
@@ -1301,7 +1519,7 @@ def _background_deposits(nside, mp, offsets, c_bkg, rt0, rt1, rt2, rt3, idx, val
     for n in range(mp.size):
         p          = mp[n]
         x, y, z    = hp_pix2vec(nside, p)
-        hp_interp_tab(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, cp, cw)
+        hp_interp_tab_c(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, cp, cw)
         for k in range(4): idx[5*n + k] = cp[k]; val[5*n + k] = -c_bkg * cw[k]
         idx[5*n + 4] = p; val[5*n + 4] = c_bkg
 
