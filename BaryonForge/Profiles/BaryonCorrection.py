@@ -6,7 +6,7 @@ import warnings
 from itertools import product
 from concurrent.futures import ThreadPoolExecutor
 
-from ..utils.Tabulate import _set_parameter, _record_parameters, _restore_parameters, _interpolate, _interpolate_curves, _map_table_slices
+from ..utils.Tabulate import _set_parameter, _record_parameters, _restore_parameters, _interpolate, _interpolate_curves, _map_table_slices, _interpolate_pairs_3d
 from ..utils.misc     import destory_Pk, _default_mass_def, _halo_radius
 
 __all__ = ['BaryonificationClass', 'Baryonification3D', 'Baryonification2D']
@@ -464,6 +464,13 @@ class BaryonificationClass(object):
         R     = _halo_radius(self.mass_def, self.cosmo, M, a)/a #in comoving Mpc
         used  = np.zeros(M.size, dtype = bool); used[halo] = True #Halos with at least one radius
         self._warn_outside_table(1/a[used] - 1, M[used], r)
+
+        #A 3D table (no extra parameters): one kernel gathers each radius's halo coordinates, reads the table and applies the
+        #cutoff (the same values as below)
+        if not self.p_keys:
+            out = _interpolate_pairs_3d(self.interp_d, np.log(1/a), np.log(M), halo, r, np.log(R) if self.Rdelta_sampling else np.zeros(M.size),
+                                        self.epsilon_max * R)
+            if out is not None: return out
 
         z_in  = np.log(1/a)[halo] #This is log(1 + z)
         M_in  = np.log(M)[halo]

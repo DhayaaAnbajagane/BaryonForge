@@ -11,11 +11,11 @@ from scipy import interpolate
 from tqdm import tqdm
 from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
-from ._chunks import (_add_at, _row_adder, _zeros, _all_close_to_zero, _nonzero, 
+from ._chunks import (_add_at, _add_rows_at, _row_adder, _zeros, _all_close_to_zero, _nonzero, 
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _axis_weight, _cum_at, _table_at_centres, _poly_normals,
                        _poly_range, _arc_fraction, _ring_sums, _polar_masses, _divergence_kernel, regrid_pixels_hpix,
-                       _correction_pairs, hp_ring_tables, _discs)
+                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs)
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
@@ -599,6 +599,9 @@ class BaryonifyShell(DefaultRunner):
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
             c_rings = _ring_tables(NSIDE)
+            c_hvec   = np.ascontiguousarray(H['vec'])
+            c_radius = np.ascontiguousarray(H['radius'], dtype = float)
+            los_ptr, los_k = np.ascontiguousarray(los_ptr, dtype = np.int64), np.ascontiguousarray(los_k, dtype = np.int64)
             npix    = 12 * NSIDE**2
 
             def chunk_correction(halos):
@@ -615,28 +618,21 @@ class BaryonifyShell(DefaultRunner):
                     order    = np.argsort(key, kind = 'stable')
                     pix, hid = pix[order], hid[order]
 
-                x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
-                hidx    = halos[hid]
-                ang     = np.arccos(np.clip(x*H['vec'][hidx, 0] + y*H['vec'][hidx, 1] + z*H['vec'][hidx, 2], -1, 1))
-                incut   = ang < H['radius'][hidx]                                     #pairs of the applied transport
+                hidx       = halos[hid]
+                x, y, z    = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
+                ang        = np.empty(pix.size)
+                _pair_vectors(NSIDE, pix, hidx, c_hvec, x, y, z, ang)
+                incut      = ang < H['radius'][hidx]                                  #pairs of the applied transport
                 own     = offsets(halos, hid, x, y, z) * incut[:, None]
 
                 #The offsets of the halos near this one in 3D (comoving separation < their cutout radius), for the cross term
-                tot = pix_offsets[pix]
-                u3d = np.zeros((pix.size, 3))
-                cnt = los_ptr[hidx + 1] - los_ptr[hidx]
+                tot    = pix_offsets[pix]
+                u3d    = np.zeros((pix.size, 3))
+                rp, ks = _los_pairs(x, y, z, hidx, los_ptr, los_k, c_hvec, c_radius)
 
-                if cnt.sum() > 0:
-                    rp     = np.repeat(np.arange(pix.size), cnt)
-                    st     = np.repeat(los_ptr[hidx] - np.cumsum(cnt) + cnt, cnt) + np.arange(cnt.sum())
-                    ks     = los_k[st]
-                    ak     = np.arccos(np.clip(x[rp]*H['vec'][ks, 0] + y[rp]*H['vec'][ks, 1] + z[rp]*H['vec'][ks, 2], -1, 1))
-                    inc    = ak < H['radius'][ks]
-                    rp, ks = rp[inc], ks[inc]
-
-                    if rp.size:
-                        uk, ik = np.unique(ks, return_inverse = True)
-                        np.add.at(u3d, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
+                if rp.size:
+                    uk, ik = np.unique(ks, return_inverse = True)
+                    _add_rows_at(u3d, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
 
                 #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1, Q0, Qu) from sub-pixel samples,
                 #correction_level of them within correction_epsilon R200c, else the centre

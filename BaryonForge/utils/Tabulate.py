@@ -390,6 +390,76 @@ def _interpolate_curves(table, points, axis, n_threads = 1):
     return out
 
 
+@njit(nogil = True, cache = True)
+def _linear_pairs_3d(grid, start, size, values, strides, fill, use_fill, x0h, x1h, halo, r, logR, rcut, out):
+    """
+    `_linear_regular_grid_3d` at the points (x0h[halo[p]], x1h[halo[p]], log r[p] - logR[halo[p]]) of many (halo, radius) pairs,
+    gathered per pair inside the kernel (the same arithmetic), and 0 where r[p] = 0 or r[p] >= rcut[halo[p]]: the batched
+    displacement readout of a 3D table (`Baryonification2D._displacement_batch`; logR = 0 unless the table is in r / Rdelta).
+    """
+
+    inv = _inverse_spacings(grid, start, size)
+    s0, s1, s2 = start[0], start[1], start[2]
+    n0, n1, n2 = size[0], size[1], size[2]
+    lo0, lo1, lo2 = grid[s0], grid[s1], grid[s2]
+    hi0, hi1, hi2 = grid[s0 + n0 - 1], grid[s1 + n1 - 1], grid[s2 + n2 - 1]
+
+    for p in range(r.size):
+        h = halo[p]
+        if r[p] == 0 or not (r[p] < rcut[h]):
+            out[p] = 0.0
+            continue
+
+        x0, x1, x2 = x0h[h], x1h[h], np.log(r[p]) - logR[h]
+        if (x0 != x0) or (x1 != x1) or (x2 != x2):
+            out[p] = np.nan
+            continue
+        if use_fill and ((x0 < lo0) or (x0 > hi0) or (x1 < lo1) or (x1 > hi1) or (x2 < lo2) or (x2 > hi2)):
+            out[p] = fill
+            continue
+
+        L0, U0, y0 = _axis_nodes(grid, s0, n0, x0, strides[0], inv[0])
+        L1, U1, y1 = _axis_nodes(grid, s1, n1, x1, strides[1], inv[1])
+        L2, U2, y2 = _axis_nodes(grid, s2, n2, x2, strides[2], inv[2])
+        m0, m1, m2 = 1 - y0, 1 - y1, 1 - y2
+        a, b, c, d = m0 * m1, m0 * y1, y0 * m1, y0 * y1
+
+        value = 0.0
+        value = value + values[L0 + L1 + L2] * (a * m2)
+        value = value + values[L0 + L1 + U2] * (a * y2)
+        value = value + values[L0 + U1 + L2] * (b * m2)
+        value = value + values[L0 + U1 + U2] * (b * y2)
+        value = value + values[U0 + L1 + L2] * (c * m2)
+        value = value + values[U0 + L1 + U2] * (c * y2)
+        value = value + values[U0 + U1 + L2] * (d * m2)
+        value = value + values[U0 + U1 + U2] * (d * y2)
+        out[p] = value
+
+    return out
+
+
+def _interpolate_pairs_3d(table, x0h, x1h, halo, r, logR, rcut):
+    """`_linear_pairs_3d` for a scipy `RegularGridInterpolator` table, or None if it is not a linear 3D float64 table."""
+
+    values = getattr(table, 'values', None)
+    if not (isinstance(table, interpolate.RegularGridInterpolator) and (table.method == 'linear') and
+            (not table.bounds_error) and (values is not None) and (values.dtype == np.float64) and
+            (values.ndim == 3) and (len(table.grid) == 3)):
+        return None
+
+    values = np.ascontiguousarray(values)
+    grid   = np.concatenate([np.asarray(g, dtype = float) for g in table.grid])
+    size   = np.array([len(g) for g in table.grid], dtype = np.int64)
+    start  = np.concatenate([[0], np.cumsum(size)[:-1]]).astype(np.int64)
+    fill   = np.nan if table.fill_value is None else float(table.fill_value)
+    stride = np.array(values.strides, dtype = np.int64) // 8
+    out    = np.empty(r.size)
+    _linear_pairs_3d(grid, start, size, values.ravel(), stride, fill, table.fill_value is not None, np.ascontiguousarray(x0h, dtype = float),
+                     np.ascontiguousarray(x1h, dtype = float), np.ascontiguousarray(halo, dtype = np.int64), np.ascontiguousarray(r, dtype = float),
+                     np.ascontiguousarray(logR, dtype = float), np.ascontiguousarray(rcut, dtype = float), out)
+    return out
+
+
 def _interpolate(table, points):
     """
     Evaluates `table` (a scipy `RegularGridInterpolator`) at `points`, a tuple with one array per dimension.
@@ -1409,7 +1479,8 @@ def _precompile():
     sigs = [(_linear_regular_grid_3d, (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, f1)),
             (_linear_regular_grid_4d, (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, f1)),
             (_linear_regular_grid,    (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, T.boolean, f1)),
-            (_linear_curves,          (f1, i1, i1, f1, i1, f2, T.int64, T.float64, T.boolean, f2))]
+            (_linear_curves,          (f1, i1, i1, f1, i1, f2, T.int64, T.float64, T.boolean, f2)),
+            (_linear_pairs_3d,        (f1, i1, i1, f1, i1, T.float64, T.boolean, f1, f1, i1, f1, f1, f1, f1))]
     for f, s in sigs:
         try: f.compile(s)
         except Exception: pass #compiled lazily at the first call instead

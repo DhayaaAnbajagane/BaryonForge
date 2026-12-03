@@ -1210,6 +1210,43 @@ def _discs(nside, hvec, radius, halos, min_pixels, rt0, rt1, rt2, rt3):
     return pix, hid
 
 
+@njit(nogil = True, cache = True)
+def _pair_vectors(nside, pix, hidx, hvec, x, y, z, ang):
+    """The unit vector (x, y, z) of each pair's pixel centre and its angle from the pair's halo hidx (as healpy.pix2vec and
+    arccos of the clipped dot product)."""
+
+    for n in range(pix.size):
+        x[n], y[n], z[n] = hp_pix2vec(nside, pix[n])
+        h      = hidx[n]
+        ang[n] = np.arccos(min(max(x[n] * hvec[h, 0] + y[n] * hvec[h, 1] + z[n] * hvec[h, 2], -1.0), 1.0))
+
+
+@njit(nogil = True, cache = True)
+def _los_pairs(x, y, z, hidx, los_ptr, los_k, hvec, radius):
+    """The (pair, halo) combinations of each pair n with the halos k near its halo in 3D (los_k[los_ptr[h]:los_ptr[h + 1]]) whose
+    cutout covers the pair's pixel (angle < radius[k]). Returns the pair and the halo of each."""
+
+    cnt = 0
+    for n in range(x.size):
+        h = hidx[n]
+        for q in range(los_ptr[h], los_ptr[h + 1]):
+            k = los_k[q]
+            if np.arccos(min(max(x[n] * hvec[k, 0] + y[n] * hvec[k, 1] + z[n] * hvec[k, 2], -1.0), 1.0)) < radius[k]: cnt += 1
+
+    rp = np.empty(cnt, dtype = np.int64)
+    ks = np.empty(cnt, dtype = np.int64)
+    m  = 0
+
+    for n in range(x.size):
+        h = hidx[n]
+        for q in range(los_ptr[h], los_ptr[h + 1]):
+            k = los_k[q]
+            if np.arccos(min(max(x[n] * hvec[k, 0] + y[n] * hvec[k, 1] + z[n] * hvec[k, 2], -1.0), 1.0)) < radius[k]:
+                rp[m] = n; ks[m] = k; m += 1
+
+    return rp, ks
+
+
 def _precompile():
     """
     Compiles (or loads from numba's cache) the runners' kernels at import, for the argument types the runners call them
@@ -1233,6 +1270,8 @@ def _precompile():
             (_divergence_kernel, (i1, i1, i1, i1, i2, i1, i8, f2, f2, i1, f1)),
             (_ring_info,         (i8, i8)),
             (_discs,             (i8, f2, f1, i1, i8, i1, i1, f1, i1)),
+            (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
+            (_los_pairs,         (f1, f1, f1, i1, i1, i1, f2, f1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
                                   i1, i1, f1, i1, i1, f1))]
     for fn, s in sigs:
