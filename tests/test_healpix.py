@@ -24,6 +24,8 @@ Test index:
 import warnings
 
 import numpy as np
+from BaryonForge.Runners import _kernels
+from numba import njit
 import healpy as hp
 import pyccl as ccl
 import pytest
@@ -584,6 +586,15 @@ def test_los_neighbours():
     assert ptr.tolist() == [0, 0] and k.size == 0
 
 
+@njit
+def _lsq_divergences(nside, pix, vec, u):
+    #The correction's divergence of u at every pixel of one halo's (sorted) pixels
+    out = np.empty(pix.size)
+    nb  = np.empty(8, dtype = np.int64)
+    for n in range(pix.size): out[n] = _kernels._lsq_divergence(nside, pix, 0, pix.size, n, vec, u, nb)
+    return out
+
+
 def test_pair_divergence_of_a_linear_field():
     #u = alpha * (tangential part of vec - c) has a 2D divergence of 2 alpha on the unit sphere near c
     NSIDE = 256
@@ -592,6 +603,6 @@ def test_pair_divergence_of_a_linear_field():
     vec   = np.stack(hp.pix2vec(NSIDE, pix), axis=1)
     d     = vec - c[None]
     u     = 0.01 * (d - np.einsum('ni,ni->n', d, vec)[:, None] * vec)
-    div   = bfg.BaryonifyShell._pair_divergence(NSIDE, pix, np.zeros(pix.size, dtype=int), u, vec)
+    div   = _lsq_divergences(NSIDE, pix.astype(np.int64), np.ascontiguousarray(vec), np.ascontiguousarray(u))
     inner = np.arccos(np.clip(vec @ c, -1, 1)) < np.radians(1.5)
     assert np.allclose(div[inner], 0.02, rtol=1e-3)

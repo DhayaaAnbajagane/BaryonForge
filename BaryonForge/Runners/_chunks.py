@@ -20,7 +20,6 @@ def _add_at(target, index, values):
 
     for i in range(index.size):
         target[index[i]] += values[i]
-
     return target
 
 
@@ -31,7 +30,6 @@ def _add_rows_at(target, index, values):
     for i in range(index.size):
         for k in range(values.shape[1]):
             target[index[i], k] += values[i, k]
-
     return target
 
 
@@ -41,6 +39,7 @@ def _add_rows_at_range(target, index, values, lo, hi):
 
     for i in range(index.size):
         j = index[i]
+
         if (j >= lo) and (j < hi):
             for k in range(values.shape[1]):
                 target[j, k] += values[i, k]
@@ -55,7 +54,6 @@ def _add_at_range(target, index, values, lo, hi):
     for i in range(index.size):
         j = index[i]
         if (j >= lo) and (j < hi): target[j] += values[i]
-
     return target
 
 
@@ -74,6 +72,7 @@ def _bucket_entries(index, values, n_buckets, size):
 
         while hi - lo > 1:                     #the bucket with bounds[b] <= index < bounds[b + 1]
             mid = (lo + hi) >> 1
+
             if index[i] >= bounds[mid]: lo = mid
             else:                       hi = mid
 
@@ -85,7 +84,6 @@ def _bucket_entries(index, values, n_buckets, size):
 
     for i in range(index.size):
         b = bucket[i]; oi[fill[b]] = index[i]; ov[fill[b]] = values[i]; fill[b] += 1
-
     return oi, ov, count
 
 
@@ -111,6 +109,7 @@ def _bucket_rows(index, values, n_buckets, size):
 
         while hi - lo > 1:
             mid = (lo + hi) >> 1
+
             if index[i] >= bounds[mid]: lo = mid
             else:                       hi = mid
 
@@ -134,7 +133,6 @@ def _add_rows_at_slice(target, index, values, a, b):
 
     for i in range(a, b):
         for k in range(values.shape[1]): target[index[i], k] += values[i, k]
-
     return target
 
 
@@ -154,13 +152,12 @@ def _zeros(shape, n_threads):
     """
 
     if n_threads == 1: return np.zeros(shape)
-
     out    = np.empty(shape)
     flat   = out.reshape(-1)
     bounds = np.linspace(0, flat.size, n_threads + 1).astype(np.int64)
+
     with ThreadPoolExecutor(max_workers = n_threads) as pool:
         for f in [pool.submit(_fill_zeros, flat, bounds[t], bounds[t + 1]) for t in range(n_threads)]: f.result()
-
     return out
 
 
@@ -177,6 +174,7 @@ def _all_close_to_zero(values):
 @njit(nogil = True, cache = True)
 def _count_nonzero(values, lo, hi):
     n = 0
+
     for i in range(lo, hi):
         if values[i] != 0: n += 1
     return n
@@ -187,7 +185,8 @@ def _fill_nonzero(values, lo, hi, out, start):
     for i in range(lo, hi):
         if values[i] != 0:
             out[start] = i
-            start += 1
+            start     += 1
+
     return out
 
 
@@ -196,18 +195,22 @@ def _nonzero(values, n_threads):
 
     bounds = np.linspace(0, values.size, n_threads + 1).astype(np.int64)
     blocks = list(zip(bounds[:-1], bounds[1:]))
+
     if n_threads == 1:
         counts = [_count_nonzero(values, lo, hi) for lo, hi in blocks]
     else:
         with ThreadPoolExecutor(max_workers = n_threads) as pool:
             counts = list(pool.map(lambda b: _count_nonzero(values, *b), blocks))
+
     out   = np.empty(int(sum(counts)), dtype = np.int64)
     start = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
+
     if n_threads == 1:
         _fill_nonzero(values, 0, values.size, out, 0)
     else:
         with ThreadPoolExecutor(max_workers = n_threads) as pool:
             list(pool.map(lambda k: _fill_nonzero(values, blocks[k][0], blocks[k][1], out, start[k]), range(n_threads)))
+
     return out
 
 
@@ -217,6 +220,7 @@ def _sum(values, n_threads):
 
     if n_threads == 1: return np.sum(values)
     blocks = np.array_split(values.ravel(), n_threads)
+
     with ThreadPoolExecutor(max_workers = n_threads) as pool:
         return sum(pool.map(np.sum, blocks))
 
@@ -240,7 +244,9 @@ def _adder(n_threads):
             else:
                 bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
                 futures = [pool.submit(_add_at_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
+
             for f in futures: f.result()
+
         yield add
 
 
@@ -264,7 +270,9 @@ def _row_adder(n_threads):
             else:
                 bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
                 futures = [pool.submit(_add_rows_at_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
+
             for f in futures: f.result()
+
         yield add
 
 
@@ -285,7 +293,6 @@ def _chunk_bounds(work, max_work, n_threads):
     size  = max(1, int(np.ceil(N / (8 * n_threads)))) if n_threads > 1 else max(N, 1)
     chunk = np.maximum(np.cumsum(work) // max_work, np.arange(N) // size).astype(int)
     chunk = np.maximum.accumulate(chunk)
-
     return np.split(np.arange(N), np.flatnonzero(np.diff(chunk)) + 1)
 
 
@@ -304,10 +311,12 @@ def _run_chunks(function, chunks, n_threads, verbose = False, desc = None):
 
         with ThreadPoolExecutor(max_workers = n_threads) as executor:
             pending = [executor.submit(function, c) for c in chunks[:2*n_threads]]
+
             for i in range(len(chunks)):
                 result = pending[i].result()
                 if i + 2*n_threads < len(chunks): pending.append(executor.submit(function, chunks[i + 2*n_threads]))
                 pending[i] = None
+
                 yield result
                 pbar.update(chunks[i].size)
 
@@ -321,20 +330,21 @@ def _evaluate_pairs(model, method, cosmo, r, hid, M, a, other):
     """
 
     batch = _batch_method(model, f'_{method}_batch', method, f'_{method}', '_readout')
+
     if batch is not None:
         return np.asarray(batch(r, hid, M, a, **other), dtype = float)
-
     out    = np.zeros(r.size)
     bounds = np.searchsorted(hid, np.arange(M.size + 1))
+
     for i in range(M.size):
         s, e = bounds[i], bounds[i + 1]
         if e == s: continue
         o_i = {k : v[i] for k, v in other.items()} #Other properties
+
         if method == 'displacement': out[s:e] = model.displacement(r[s:e], M[i], a[i], **o_i)
         else:                        out[s:e] = getattr(model, method)(cosmo, r[s:e], M[i], a[i], **o_i)
 
     return out
-
 
 
 def _precompile():
@@ -345,8 +355,10 @@ def _precompile():
     sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)), (_add_at_range, (f1, i1, f1, i8, i8)), (_add_at_slice, (f1, i1, f1, i8, i8)), (_bucket_entries, (i1, f1, i8, i8)), (_bucket_rows, (i1, f2, i8, i8)), (_add_rows_at_slice, (f2, i1, f2, i8, i8)),
             (_fill_zeros, (f1, i8, i8)), (_all_close_to_zero, (f1,)), (_count_nonzero, (f1, i8, i8)),
             (_fill_nonzero, (f1, i8, i8, i1, i8))]
+
     for f, s in sigs:
         try: f.compile(s)
         except Exception: pass #compiled lazily at the first call instead
+
 
 _precompile()

@@ -14,20 +14,18 @@ from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
 from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _zeros, _all_close_to_zero, _nonzero, 
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
-from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _axis_weight, _cum_at, _table_at_centres, _poly_normals,
-                       _poly_range, _arc_fraction, _ring_sums, _polar_masses, _divergence_kernel, regrid_pixels_hpix,
+from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors, _background_deposits,
                        _nonzero_entries, _cell_neighbours, _moved_pixels, _table_at_x)
 
+
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
-
-
-_POLAR_MAX_SIZE = 4   #Halos with R200c below this many pixels get the model correction's polar quadrature
-_RING_DU        = 0.5 #Its rings: log-spaced (dln r = _RING_DLN) from 1e-3 R200c until this many pixels apart, then uniform
+_POLAR_MAX_SIZE = 4    #Halos with R200c below this many pixels get the model correction's polar quadrature
+_RING_DU        = 0.5  #Its rings: log-spaced (dln r = _RING_DLN) from 1e-3 R200c until this many pixels apart, then uniform
 _RING_DLN       = 0.1
-_PAIR_MARGIN    = 1.0 #The correction's pairs extend this many pixels beyond the cutout (a pixel crossing its edge is within it)
-_TABLE_NX       = 256 #Profile tables of the correction: radii (log, 1e-3 to epsilon_max R200c), masses, redshifts
+_PAIR_MARGIN    = 1.0  #The correction's pairs extend this many pixels beyond the cutout (a pixel crossing its edge is within it)
+_TABLE_NX       = 256  #Profile tables of the correction: radii (log, 1e-3 to epsilon_max R200c), masses, redshifts
 _TABLE_NM       = 16
 _TABLE_NZ       = 2
 _CROSS_TOL      = 1e-2 #The cross term's translation and compression only where a pixel holds more than this share of the one-halo mass
@@ -531,7 +529,7 @@ class BaryonifyShell(DefaultRunner):
 
             x, y, z = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
             _pix_vectors(NSIDE, pix, x, y, z)
-            off     = offsets(halos, hid, x, y, z)
+            off = offsets(halos, hid, x, y, z)
 
             #sorted into the accumulating threads' pixel ranges (each thread then adds only its own)
             if n_threads > 1: return _bucket_rows(pix, off, n_threads, orig_map.size) + (tid, t_off)
@@ -603,17 +601,19 @@ class BaryonifyShell(DefaultRunner):
             #Per halo: the background b of its tables (their value at the largest radius) per pixel, whether its pixel masses come
             #from the polar quadrature (halos smaller than _POLAR_MAX_SIZE pixels) or from sub-pixel samples; ring tables of the
             #HEALPix interpolation
-            c_bk    = np.empty(H['M'].size)
+            c_bk = np.empty(H['M'].size)
             _table_at_x(tabs[0], lnMg, zg, lnxg, np.log(H['M']), np.ascontiguousarray(c_zc, dtype = float), float(lnxg[-1]), c_bk)
             c_bk   *= c_area * c_chi**2
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
             c_rings = _ring_tables(NSIDE)
+
             c_hvec   = np.ascontiguousarray(H['vec'])
             c_radius = np.ascontiguousarray(H['radius'], dtype = float)
             c_cosr   = np.cos(c_radius)
+
             los_ptr, los_k = np.ascontiguousarray(los_ptr, dtype = np.int64), np.ascontiguousarray(los_k, dtype = np.int64)
-            npix    = 12 * NSIDE**2
+            npix           = 12 * NSIDE**2
 
             def chunk_correction(halos):
                 #The model correction of a chunk of halos: the pairs (sorted by halo, then pixel), their own offsets, total offsets
@@ -623,18 +623,21 @@ class BaryonifyShell(DefaultRunner):
                 halos    = np.asarray(halos)
                 pix, hid = self._chunk_pixels(halos, H_corr, NSIDE, min_pixels = 4)
                 if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0), None
-
                 key = hid * npix + pix
+
                 if np.any(key[1:] <= key[:-1]):
                     order    = np.argsort(key, kind = 'stable')
                     pix, hid = pix[order], hid[order]
 
-                hidx       = halos[hid]
-                x, y, z    = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
-                ang        = np.empty(pix.size)
+                hidx    = halos[hid]
+                x, y, z = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
+                ang     = np.empty(pix.size)
+
                 _pair_vectors(NSIDE, pix, hidx, c_hvec, x, y, z, ang)
-                incut      = ang < H['radius'][hidx]                                  #pairs of the applied transport
-                own     = offsets(halos, hid, x, y, z) * incut[:, None]
+                incut = ang < H['radius'][hidx] #pairs of the applied transport
+                own   = np.zeros((pix.size, 3)) #the own offset, for the pairs of the transport
+                ic    = np.flatnonzero(incut)
+                if ic.size: own[ic] = offsets(halos, hid[ic], x[ic], y[ic], z[ic])
 
                 #The offsets of the halos near this one in 3D (comoving separation < their cutout radius), for the cross term
                 tot    = pix_offsets[pix]
@@ -654,9 +657,10 @@ class BaryonifyShell(DefaultRunner):
                     p1c = np.empty(nps.size)
                     _table_at_centres(tabs[2], lnMg, zg, lnxg, H['vec'], np.log(H['M']), c_zc, c_chi / c_R, c_unit,
                                       hidx[nps], x[nps], y[nps], z[nps], p1c)
-                    w   = (p1c / (p1c + c_bkg))[:, None]
-                    un  = w * u3d[nps] + (1 - w) * (tot[nps] - own[nps])
-                    lv  = np.where(ang[nps] * c_chi[hidx[nps]] < self.correction_epsilon * c_R[hidx[nps]], c_lvl, 0)
+
+                    w  = (p1c / (p1c + c_bkg))[:, None]
+                    un = w * u3d[nps] + (1 - w) * (tot[nps] - own[nps])
+                    lv = np.where(ang[nps] * c_chi[hidx[nps]] < self.correction_epsilon * c_R[hidx[nps]], c_lvl, 0)
 
                     for L in np.unique(lv):
                         sel, ps, hs = np.where(lv == L)[0], pix[nps[lv == L]], hidx[nps[lv == L]]
@@ -666,10 +670,12 @@ class BaryonifyShell(DefaultRunner):
                 hseg = np.searchsorted(hid, np.arange(halos.size + 1))
                 idx  = np.empty(9 * pix.size, dtype = np.int64)
                 val  = np.empty(9 * pix.size)
+
                 _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
                                   c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
                                   c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
                                   ang, x, y, z, idx, val)
+
                 idx, val = _nonzero_entries(idx, val)
                 return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
 
@@ -975,29 +981,6 @@ class BaryonifyShell(DefaultRunner):
 
 
     @staticmethod
-    def _pair_divergence(NSIDE, pix, hidx, u, vec, rows = None):
-        """
-        Divergence (on the unit sphere) of the per-pair offset field `u` (rows, unit-vector shifts) at each (halo, pixel)
-        pair, from a least-squares fit of u over the pixel's 8 neighbours that are pairs of the same halo. With `rows`, only
-        at those pairs (0 elsewhere).
-        """
-
-        npix = 12 * NSIDE**2
-        keys = hidx.astype(np.int64) * npix + pix
-        srt  = np.argsort(keys)
-        sk   = keys[srt]
-        lo   = np.searchsorted(sk, hidx.astype(np.int64) * npix)                #the halo's pairs in sk: [lo, hi)
-        hi   = np.searchsorted(sk, (hidx.astype(np.int64) + 1) * npix)
-        rows = np.arange(pix.size) if rows is None else np.asarray(rows)
-
-        out       = np.zeros(pix.size)
-        upix, inv = np.unique(pix[rows], return_inverse = True)              #neighbours once per pixel (shared by the halos)
-        _divergence_kernel(sk, srt, lo, hi, np.ascontiguousarray(hp.get_all_neighbours(NSIDE, upix)[:, inv]), hidx.astype(np.int64), npix,
-                           np.ascontiguousarray(u, dtype = float), np.ascontiguousarray(vec, dtype = float), rows, out)
-        return out
-
-
-    @staticmethod
     def _trilinear(tab, grids, pts):
         """Trilinear interpolation of `tab` (shape of the three regular `grids`) at points `pts` (3 arrays), clamped."""
 
@@ -1267,14 +1250,15 @@ def _los_neighbours(pos, reach, n_threads = 1):
     largest reach), the halos split over `n_threads` threads.
     """
 
-    pos  = np.ascontiguousarray(pos, dtype = float)
+    pos   = np.ascontiguousarray(pos, dtype = float)
     reach = np.ascontiguousarray(reach, dtype = float)
-    n    = len(pos)
-    if n == 0: return np.zeros(1, dtype = np.int64), np.zeros(0, dtype = np.int64)
+    n     = len(pos)
 
+    if n == 0: return np.zeros(1, dtype = np.int64), np.zeros(0, dtype = np.int64)
     lo   = pos.min(axis = 0)
     side = max(float(reach.max()), 1e-300)
     dims = np.floor((pos.max(axis = 0) - lo) / side).astype(np.int64) + 1
+
     while np.prod(dims) > 20_000_000:                                          #at most 2e7 cells (a few very large reaches)
         side *= 1.5
         dims  = np.floor((pos.max(axis = 0) - lo) / side).astype(np.int64) + 1
@@ -1291,6 +1275,7 @@ def _los_neighbours(pos, reach, n_threads = 1):
         if n_threads == 1:
             _cell_neighbours(pos, reach, order, cstart, cell, dims, 0, n, count, buf, ptr)
             return
+
         with ThreadPoolExecutor(max_workers = n_threads) as pool:
             fs = [pool.submit(_cell_neighbours, pos, reach, order, cstart, cell, dims, bounds[t], bounds[t + 1], count, buf, ptr) for t in range(n_threads)]
             for f in fs: f.result()
@@ -1298,6 +1283,7 @@ def _los_neighbours(pos, reach, n_threads = 1):
     run(True, out, cnt)
     ptr = np.concatenate([[0], np.cumsum(cnt[:n])]).astype(np.int64)
     out = np.empty(ptr[-1], dtype = np.int64)
+
     run(False, out, ptr)
     return ptr, out
 
