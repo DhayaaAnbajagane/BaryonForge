@@ -949,8 +949,10 @@ class BaryonifyShell(DefaultRunner):
 
     def _correction_tables(self, cosmo, H, n_x = None, n_M = None, n_z = None):
         """
-        log of the projected DMO and DMB model profiles (comoving surface density, Msun/Mpc^2) on a grid of
-        (log M, z, log x = log r/R200c), with r comoving. Returns the grids and the two tables.
+        log of the projected DMO model profile (comoving surface density, Msun/Mpc^2) and of its exact transport by the
+        runner's displacement, and the same for the one-halo DMO profile, on a grid of (log M, z, log x = log r/R200c),
+        with r comoving. Returns the grids and the four tables. (The DMB profile itself is not needed: the transported
+        tables are computed with the displacement the runner applies.)
         """
 
         n_x, n_M, n_z = n_x or _TABLE_NX, n_M or _TABLE_NM, n_z or _TABLE_NZ
@@ -961,16 +963,15 @@ class BaryonifyShell(DefaultRunner):
         tabs          = np.zeros([2, lnMg.size, zg.size, lnxg.size])
 
         #The two-halo term's correlation function depends only on z: tabulate it once per z node, not once per (M, z) node
-        with _shared_xi([self.model.DMO, self.model.DMB], _TabulatedXi(cosmo)):
+        with _shared_xi([self.model.DMO], _TabulatedXi(cosmo)):
             for j, zz in enumerate(zg):
                 a  = 1/(1 + zz)
                 Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
 
                 for i in range(lnMg.size):
-                    for k, prof in enumerate([self.model.DMO, self.model.DMB]):
-                        S             = np.asarray(prof.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
-                        S             = np.where(np.isfinite(S) & (S > 0), S, np.nan)
-                        tabs[k, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
+                    S             = np.asarray(self.model.DMO.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
+                    S             = np.where(np.isfinite(S) & (S > 0), S, np.nan)
+                    tabs[0, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
 
         #The displacement the runner applies (zero beyond the cutout, epsilon_max R200c), in units of R200c. The exact
         #transport of a profile is computed with it (`_transport_table`), so that it conserves mass like the map's
