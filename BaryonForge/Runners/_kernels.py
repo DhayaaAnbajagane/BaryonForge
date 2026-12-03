@@ -129,6 +129,15 @@ def _sincos_c(x):
     return sgn * s, c
 
 
+@njit(nogil = True, cache = True, inline = 'always')
+def _tan_small(x):
+    """tan x: its series to x^9 for |x| < 0.05 (error < 1e-17 relative), else np.tan."""
+
+    if abs(x) >= 0.05: return np.tan(x)
+    z = x * x
+    return x * (1.0 + z * (1.0 / 3 + z * (2.0 / 15 + z * (17.0 / 315 + z * (62.0 / 2835)))))
+
+
 @njit(nogil = True, cache = True)
 def _isqrt(v):
     return np.int64(np.sqrt(v + 0.5))
@@ -706,18 +715,20 @@ def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY,
     translation is skipped for pixels holding less than ctol of the halo's transported one-halo mass.
     """
 
-    #Ring edges: log-spaced from 1e-3 R200c until a quarter pixel apart, then uniform
+    #Ring edges: log-spaced from 1e-3 R200c until a quarter pixel apart (by multiplication), then uniform
     r0   = 1e-3 * R_ang
     top  = min(max(du / dln, r0), rmax)
     nlog = np.int64(np.ceil((np.log(top) - np.log(r0)) / dln)) if top > r0 else 0
 
     if nlog > 0:
-        last     = np.exp(np.log(r0) + (nlog - 1) * dln)
-        nuni     = max(np.int64(np.ceil((rmax - last) / du)), 0)
-        edges    = np.empty(1 + nlog + nuni)
+        q        = np.exp(dln)
+        edges    = np.empty(1 + nlog + max(np.int64(np.ceil((rmax - r0 * np.exp((nlog - 1) * dln)) / du)), 0))
         edges[0] = 0.0
+        edges[1] = r0
 
-        for i in range(nlog): edges[1 + i] = np.exp(np.log(r0) + i * dln)
+        for i in range(1, nlog): edges[1 + i] = edges[i] * q
+        last = edges[nlog]
+        nuni = edges.size - 1 - nlog
         for i in range(nuni): edges[1 + nlog + i] = last + du + i * du
     else:
         nuni  = max(np.int64(np.ceil((rmax + du) / du)), 0)
@@ -737,7 +748,7 @@ def _polar_halo(du, dln, R_ang, rmax, cm, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY,
     #shifted pixel's distance and inscribed radius are at most |u'| less than the pixel's
     nr  = edges.size - 1
     rho = np.empty(nr)
-    for i in range(nr): rho[i] = np.tan(np.sqrt(edges[i] * edges[i + 1]) if edges[i] > 0 else 0.5 * edges[i + 1])
+    for i in range(nr): rho[i] = _tan_small(np.sqrt(edges[i] * edges[i + 1]) if edges[i] > 0 else 0.5 * edges[i + 1])
 
     rneed = 1e300
     for j in range(np_h): rneed = min(rneed, max(rg[j, 0], rg[j, 1]) - np.hypot(DX[j], DY[j]))
@@ -1181,8 +1192,37 @@ def _lsq_divergence(nside, pix, a, b, n, vec, u, nb):
 
 
 @njit(nogil = True, cache = True)
+def _chunk_corners(nside, pix):
+    """The corners (hp_corners_c) of the distinct pixels among pix, and the index of each pixel's corners: an open-addressing
+    hash of the pixels."""
+
+    size = 1
+    while size < 2 * pix.size: size *= 2
+    keys = np.full(size, -1, dtype = np.int64)
+    slot = np.empty(size, dtype = np.int64)
+    uid  = np.empty(pix.size, dtype = np.int64)
+    upix = np.empty(pix.size, dtype = np.int64)
+    nu   = 0
+
+    for j in range(pix.size):
+        p = pix[j]
+        k = (p * 0x9E3779B1) & (size - 1)
+
+        while keys[k] != -1 and keys[k] != p: k = (k + 1) & (size - 1)
+
+        if keys[k] == -1:
+            keys[k] = p; slot[k] = nu; upix[nu] = p; nu += 1
+
+        uid[j] = slot[k]
+
+    ucrn = np.empty((nu, 4, 3))
+    for q in range(nu): hp_corners_c(nside, upix[q], ucrn[q])
+    return ucrn, uid
+
+
+@njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, u3d, Pnp, cum, tab1h,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, ang, idx, val):
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, ang, px, py, pz, idx, val):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
@@ -1208,7 +1248,6 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     qy    = np.empty(4)
     iv    = np.empty((8, 2))
     nb    = np.empty(8, dtype = np.int64)
-    crn   = np.empty((4, 3))
     cp    = np.empty(4, dtype = np.int64)
     cw    = np.empty(4)
     tp    = np.empty(4, dtype = np.int64)
@@ -1229,14 +1268,17 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     P     = np.empty((5, nmax))
     dQ    = np.empty(nmax)
 
+    #The corners of the chunk's pixels, once per pixel (pairs of neighbouring halos share pixels): a hash of the pixels
+    ucrn, uid = _chunk_corners(nside, pix)
+
     #u of each pair: the other halos' offsets, weighted by the halo's own share of the pixel's mass (as BaryonifyShell)
     for h in range(nh):
         iM, iM1, fM = _axis_weight(lnMg, lnM[h])
         iz, iz1, fz = _axis_weight(zg, zc[h])
 
         for j in range(hseg[h], hseg[h + 1]):
-            vec[j, 0], vec[j, 1], vec[j, 2] = hp_pix2vec(nside, pix[j])
-            lx = np.log(max(ang[j] * xr[h], 1e-3))       #ang: the pixel's angle from the halo (_pair_vectors)
+            vec[j, 0], vec[j, 1], vec[j, 2] = px[j], py[j], pz[j]   #the pixel centre and its angle from the halo (_pair_vectors)
+            lx = np.log(max(ang[j] * xr[h], 1e-3))
             k0, k1, f2 = _axis_weight(lnxg, lx)
             v  = ((1 - fM) * ((1 - fz) * ((1 - f2) * tab1h[iM, iz, k0] + f2 * tab1h[iM, iz, k1]) + fz * ((1 - f2) * tab1h[iM, iz1, k0] + f2 * tab1h[iM, iz1, k1])) +
                   fM * ((1 - fz) * ((1 - f2) * tab1h[iM1, iz, k0] + f2 * tab1h[iM1, iz, k1]) + fz * ((1 - f2) * tab1h[iM1, iz1, k0] + f2 * tab1h[iM1, iz1, k1])))
@@ -1262,7 +1304,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
 
             for jj in range(m):
                 j = a + jj
-                hp_corners_c(nside, pix[j], crn)
+                crn  = ucrn[uid[j]]
                 cmax = 0.0
 
                 for k in range(4):
@@ -1578,6 +1620,35 @@ def _cell_neighbours(pos, reach, order, cstart, cell, dims, j0, j1, count, out, 
                 out[b] = v
 
 
+@njit(nogil = True, cache = True)
+def _moved_pixels(offsets):
+    """The rows of `offsets` (pixels) with a non-zero offset (as np.where(np.any(offsets != 0, axis = 1))[0])."""
+
+    m = 0
+    for p in range(offsets.shape[0]):
+        if offsets[p, 0] != 0.0 or offsets[p, 1] != 0.0 or offsets[p, 2] != 0.0: m += 1
+    out = np.empty(m, dtype = np.int64)
+    m   = 0
+    for p in range(offsets.shape[0]):
+        if offsets[p, 0] != 0.0 or offsets[p, 1] != 0.0 or offsets[p, 2] != 0.0: out[m] = p; m += 1
+    return out
+
+
+@njit(nogil = True, cache = True)
+def _table_at_x(tab, lnMg, zg, lnxg, lnM, zc, lx, out):
+    """exp of the log table tab (on lnMg, zg, lnxg) at (lnM[n], zc[n], lx) for every n (trilinear, clamped, as
+    BaryonifyShell._trilinear): eg. the background of each halo's tables (lx at the largest radius)."""
+
+    k0, k1, f2 = _axis_weight(lnxg, lx)
+
+    for n in range(lnM.size):
+        i0, i1, f0 = _axis_weight(lnMg, lnM[n])
+        j0, j1, f1 = _axis_weight(zg, zc[n])
+        v = ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +
+             f0 * ((1 - f1) * ((1 - f2) * tab[i1, j0, k0] + f2 * tab[i1, j0, k1]) + f1 * ((1 - f2) * tab[i1, j1, k0] + f2 * tab[i1, j1, k1])))
+        out[n] = np.exp(v)
+
+
 def _precompile():
     """
     Compiles (or loads from numba's cache) the runners' kernels at import, for the argument types the runners call them
@@ -1606,9 +1677,11 @@ def _precompile():
             (_pix_vectors,       (i8, i1, f1, f1, f1)),
             (_background_deposits, (i8, i1, f2, f, i1, i1, f1, i1, i1, f1)),
             (_nonzero_entries,   (i1, f1)),
+            (_moved_pixels,      (f2,)),
+            (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f, f1, i1, f1))]
+                                  i1, i1, f1, i1, f, f1, f1, f1, f1, i1, f1))]
     for fn, s in sigs:
         try: fn.compile(s)
         except Exception: pass #compiled lazily at the first call instead

@@ -12,12 +12,12 @@ from scipy import interpolate
 from tqdm import tqdm
 from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
-from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _zeros, _all_close_to_zero, _nonzero, 
+from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _zeros, _all_close_to_zero, _nonzero, 
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _axis_weight, _cum_at, _table_at_centres, _poly_normals,
                        _poly_range, _arc_fraction, _ring_sums, _polar_masses, _divergence_kernel, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors, _background_deposits,
-                       _nonzero_entries, _cell_neighbours)
+                       _nonzero_entries, _cell_neighbours, _moved_pixels, _table_at_x)
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
@@ -531,7 +531,11 @@ class BaryonifyShell(DefaultRunner):
 
             x, y, z = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
             _pix_vectors(NSIDE, pix, x, y, z)
-            return pix, offsets(halos, hid, x, y, z), tid, t_off
+            off     = offsets(halos, hid, x, y, z)
+
+            #sorted into the accumulating threads' pixel ranges (each thread then adds only its own)
+            if n_threads > 1: return _bucket_rows(pix, off, n_threads, orig_map.size) + (tid, t_off)
+            return pix, off, None, tid, t_off
 
 
         #Accumulate the offsets in the UNIT VECTORS of the hpixels, halo by halo in catalog order. With threads,
@@ -541,8 +545,8 @@ class BaryonifyShell(DefaultRunner):
         t_offsets   = _zeros([t_count.sum() if t_count is not None else 0, 3], n_threads)
 
         with _row_adder(n_threads) as add:
-            for pix, offset, tid, t_off in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
-                add(pix_offsets, pix, offset)
+            for pix, offset, starts, tid, t_off in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
+                add(pix_offsets, pix, offset, starts)
                 if tid.size > 0: add(t_offsets, tid, t_off)
 
 
@@ -599,7 +603,9 @@ class BaryonifyShell(DefaultRunner):
             #Per halo: the background b of its tables (their value at the largest radius) per pixel, whether its pixel masses come
             #from the polar quadrature (halos smaller than _POLAR_MAX_SIZE pixels) or from sub-pixel samples; ring tables of the
             #HEALPix interpolation
-            c_bk    = np.exp(self._trilinear(tabs[0], (lnMg, zg, lnxg), [np.log(H['M']), c_zc, np.full(H['M'].size, lnxg[-1])])) * c_area * c_chi**2
+            c_bk    = np.empty(H['M'].size)
+            _table_at_x(tabs[0], lnMg, zg, lnxg, np.log(H['M']), np.ascontiguousarray(c_zc, dtype = float), float(lnxg[-1]), c_bk)
+            c_bk   *= c_area * c_chi**2
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
             c_rings = _ring_tables(NSIDE)
@@ -663,7 +669,7 @@ class BaryonifyShell(DefaultRunner):
                 _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
                                   c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
                                   c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
-                                  ang, idx, val)
+                                  ang, x, y, z, idx, val)
                 idx, val = _nonzero_entries(idx, val)
                 return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
 
@@ -675,7 +681,7 @@ class BaryonifyShell(DefaultRunner):
                 _background_deposits(NSIDE, mp, pix_offsets, float(c_bkg), *c_rings, idx, val)
                 return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
 
-            moved_all = np.where(np.any(pix_offsets != 0, axis = 1))[0]
+            moved_all = _moved_pixels(pix_offsets)
 
             #The chunks' deposits are accumulated by threads (each a range of pixels), in chunk order
             with _adder(n_threads) as add:

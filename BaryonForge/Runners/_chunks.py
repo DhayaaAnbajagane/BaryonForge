@@ -98,6 +98,47 @@ def _add_at_slice(target, index, values, a, b):
 
 
 @njit(nogil = True, cache = True)
+def _bucket_rows(index, values, n_buckets, size):
+    """`_bucket_entries` for rows: the (index, values[i, :]) entries sorted stably into `n_buckets` ranges of the target's rows."""
+
+    bounds = np.empty(n_buckets + 1, dtype = np.int64)
+    for b in range(n_buckets + 1): bounds[b] = np.int64(b * (size / n_buckets))
+    bucket = np.empty(index.size, dtype = np.int64)
+    count  = np.zeros(n_buckets + 1, dtype = np.int64)
+
+    for i in range(index.size):
+        lo, hi = 0, n_buckets
+
+        while hi - lo > 1:
+            mid = (lo + hi) >> 1
+            if index[i] >= bounds[mid]: lo = mid
+            else:                       hi = mid
+
+        bucket[i] = lo; count[lo + 1] += 1
+
+    for b in range(n_buckets): count[b + 1] += count[b]
+    oi, ov = np.empty(index.size, dtype = np.int64), np.empty(values.shape)
+    fill   = count[:n_buckets].copy()
+
+    for i in range(index.size):
+        b = bucket[i]; oi[fill[b]] = index[i]
+        for k in range(values.shape[1]): ov[fill[b], k] = values[i, k]
+        fill[b] += 1
+
+    return oi, ov, count
+
+
+@njit(nogil = True, cache = True)
+def _add_rows_at_slice(target, index, values, a, b):
+    """`_add_rows_at` for the entries a..b - 1."""
+
+    for i in range(a, b):
+        for k in range(values.shape[1]): target[index[i], k] += values[i, k]
+
+    return target
+
+
+@njit(nogil = True, cache = True)
 def _fill_zeros(flat, lo, hi):
     """`flat[lo:hi] = 0`."""
 
@@ -212,13 +253,17 @@ def _row_adder(n_threads):
     """
 
     if n_threads == 1:
-        yield _add_rows_at
+        yield lambda target, index, values, starts = None: _add_rows_at(target, index, values)
         return
 
     with ThreadPoolExecutor(max_workers = n_threads) as pool:
-        def add(target, index, values):
-            bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
-            futures = [pool.submit(_add_rows_at_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
+        def add(target, index, values, starts = None):
+            #starts: the entries already sorted into the threads' row ranges (_bucket_rows), so each thread adds only its own
+            if starts is not None:
+                futures = [pool.submit(_add_rows_at_slice, target, index, values, starts[t], starts[t + 1]) for t in range(n_threads)]
+            else:
+                bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
+                futures = [pool.submit(_add_rows_at_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
             for f in futures: f.result()
         yield add
 
@@ -297,7 +342,7 @@ def _precompile():
 
     from numba import types as T
     f1, i1, f2, i8 = T.float64[::1], T.int64[::1], T.float64[:, ::1], T.int64
-    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)), (_add_at_range, (f1, i1, f1, i8, i8)), (_add_at_slice, (f1, i1, f1, i8, i8)), (_bucket_entries, (i1, f1, i8, i8)),
+    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)), (_add_at_range, (f1, i1, f1, i8, i8)), (_add_at_slice, (f1, i1, f1, i8, i8)), (_bucket_entries, (i1, f1, i8, i8)), (_bucket_rows, (i1, f2, i8, i8)), (_add_rows_at_slice, (f2, i1, f2, i8, i8)),
             (_fill_zeros, (f1, i8, i8)), (_all_close_to_zero, (f1,)), (_count_nonzero, (f1, i8, i8)),
             (_fill_nonzero, (f1, i8, i8, i1, i8))]
     for f, s in sigs:
