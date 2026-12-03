@@ -1002,6 +1002,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             w  = p1 / (p1 + c_bkg)
             for i in range(3): u[j, i] = w * u3d[j, i] + (1 - w) * (tot[j, i] - own[j, i])
 
+
     for h in range(nh):
         a, b = hseg[h], hseg[h + 1]
         m    = b - a
@@ -1076,6 +1077,139 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
                 val[9*j + 5 + k] = -P[2, jj] * tw[k]
 
 
+@njit(nogil = True, cache = True)
+def _ring_z(nside, ring):
+    fact2 = 4.0 / (12 * nside * nside)
+    fact1 = (nside << 1) * fact2
+    if ring < nside: return 1 - ring * ring * fact2
+    if ring <= 3 * nside: return (2 * nside - ring) * fact1
+    ring = 4 * nside - ring
+    return ring * ring * fact2 - 1
+
+
+@njit(nogil = True, cache = True)
+def _ring_above(nside, z):
+    az = abs(z)
+    if az <= 2.0 / 3.0: return np.int64(nside * (2 - 1.5 * z))
+    iring = np.int64(nside * np.sqrt(3 * (1 - az)))
+    return iring if z > 0 else 4 * nside - iring - 1
+
+
+@njit(nogil = True, cache = True)
+def _ring_small(nside, ring):
+    """Start pixel, number of pixels and shift of ring `ring` (healpix get_ring_info_small)."""
+
+    if ring < nside: return 2 * ring * (ring - 1), 4 * ring, True
+    if ring < 3 * nside: return 2 * nside * (nside - 1) + (ring - nside) * 4 * nside, 4 * nside, ((ring - nside) & 1) == 0
+    m = 4 * nside - ring
+    return 12 * nside * nside - 2 * m * (m + 1), 4 * m, True
+
+
+@njit(nogil = True, error_model = 'numpy', cache = True) #numpy semantics: 1/0 = inf at the poles, as healpix_cxx
+def hp_query_disc(nside, vx, vy, vz, radius, out, write):
+    """
+    The RING pixels whose centres are within `radius` of the direction (vx, vy, vz), in increasing order (healpy.query_disc with
+    inclusive = False; healpix_cxx query_disc_internal). Written to out if `write`; returns their number.
+    """
+
+    npix  = 12 * nside * nside
+    n     = 0
+    theta = np.arctan2(np.sqrt(vx*vx + vy*vy), vz)
+    phi   = np.arctan2(vy, vx)
+    if phi < 0: phi += 2 * np.pi
+    if radius >= np.pi:
+        if write:
+            for p in range(npix): out[p] = p
+        return npix
+
+    cosr  = np.cos(radius)
+    z0    = np.cos(theta)
+    xa    = 1.0 / np.sqrt((1 - z0) * (1 + z0))
+    rlat1 = theta - radius
+    irmin = _ring_above(nside, np.cos(rlat1)) + 1
+
+    if rlat1 <= 0 and irmin > 1:   #north pole in the disc
+        sp, rp, sh = _ring_small(nside, irmin - 1)
+        if write:
+            for p in range(sp + rp): out[n + p] = p
+        n += sp + rp
+
+    rlat2 = theta + radius
+    irmax = _ring_above(nside, np.cos(rlat2))
+
+    for iz in range(irmin, irmax + 1):
+        z    = _ring_z(nside, iz)
+        x    = (cosr - z * z0) * xa
+        ysq  = 1 - z * z - x * x
+        dphi = 0.0 if ysq <= 0 else np.arctan2(np.sqrt(ysq), x)
+
+        if dphi > 0:
+            ipix1, nr, shifted = _ring_small(nside, iz)
+            shift = 0.5 if shifted else 0.0
+            ipix2 = ipix1 + nr - 1
+            ip_lo = np.int64(np.floor(nr * (0.5 / np.pi) * (phi - dphi) - shift)) + 1
+            ip_hi = np.int64(np.floor(nr * (0.5 / np.pi) * (phi + dphi) - shift))
+
+            if ip_lo <= ip_hi:
+                if ip_hi >= nr: ip_lo -= nr; ip_hi -= nr
+
+                if ip_lo < 0:
+                    if write:
+                        for p in range(ipix1, ipix1 + ip_hi + 1): out[n] = p; n += 1
+                        for p in range(ipix1 + ip_lo + nr, ipix2 + 1): out[n] = p; n += 1
+                    else:
+                        n += (ip_hi + 1) + (ipix2 + 1 - (ipix1 + ip_lo + nr))
+                else:
+                    if write:
+                        for p in range(ipix1 + ip_lo, ipix1 + ip_hi + 1): out[n] = p; n += 1
+                    else:
+                        n += ip_hi - ip_lo + 1
+
+    if rlat2 >= np.pi and irmax + 1 < 4 * nside:   #south pole in the disc
+        sp, rp, sh = _ring_small(nside, irmax + 1)
+        if write:
+            for p in range(sp, npix): out[n] = p; n += 1
+        else:
+            n += npix - sp
+
+    return n
+
+
+@njit(nogil = True, cache = True)
+def _discs(nside, hvec, radius, halos, min_pixels, rt0, rt1, rt2, rt3):
+    """The pixels within the cutout (radius) of every halo in `halos` (hp_query_disc), each halo's in increasing order and halos in
+    order; a halo with fewer than min_pixels uses the 4 pixels of HEALPix interpolation at its centre. Returns pixels and the
+    chunk-local halo index of each (as DefaultRunner._chunk_pixels)."""
+
+    cnt  = np.empty(halos.size, dtype = np.int64)
+    dum  = np.empty(0, dtype = np.int64)
+
+    for i in range(halos.size):
+        h      = halos[i]
+        cnt[i] = hp_query_disc(nside, hvec[h, 0], hvec[h, 1], hvec[h, 2], radius[h], dum, False)
+        if cnt[i] < min_pixels: cnt[i] = 4
+
+    pix = np.empty(cnt.sum(), dtype = np.int64)
+    hid = np.empty(cnt.sum(), dtype = np.int64)
+    tp  = np.empty(4, dtype = np.int64)
+    tw  = np.empty(4)
+    a   = 0
+
+    for i in range(halos.size):
+        h = halos[i]
+
+        if cnt[i] == 4 and hp_query_disc(nside, hvec[h, 0], hvec[h, 1], hvec[h, 2], radius[h], dum, False) < min_pixels:
+            hp_interp_tab(nside, hvec[h, 0], hvec[h, 1], hvec[h, 2], rt0, rt1, rt2, rt3, tp, tw)
+            for k in range(4): pix[a + k] = tp[k]
+        else:
+            hp_query_disc(nside, hvec[h, 0], hvec[h, 1], hvec[h, 2], radius[h], pix[a:a + cnt[i]], True)
+
+        hid[a:a + cnt[i]] = i
+        a += cnt[i]
+
+    return pix, hid
+
+
 def _precompile():
     """
     Compiles (or loads from numba's cache) the runners' kernels at import, for the argument types the runners call them
@@ -1098,6 +1232,7 @@ def _precompile():
             (_polar_masses,      (f, f, f1, f1, f4, f1, f1, f1, f1, f1, f1, f1, i1, f2, f2, f1, f1, f2)),
             (_divergence_kernel, (i1, i1, i1, i1, i2, i1, i8, f2, f2, i1, f1)),
             (_ring_info,         (i8, i8)),
+            (_discs,             (i8, f2, f1, i1, i8, i1, i1, f1, i1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
                                   i1, i1, f1, i1, i1, f1))]
     for fn, s in sigs:

@@ -4,6 +4,7 @@ import pyccl as ccl
 import healpy as hp
 from numba import njit
 import warnings
+import functools
 from contextlib import contextmanager
 
 from scipy import interpolate
@@ -14,7 +15,7 @@ from ._chunks import (_add_at, _row_adder, _zeros, _all_close_to_zero, _nonzero,
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _axis_weight, _cum_at, _table_at_centres, _poly_normals,
                        _poly_range, _arc_fraction, _ring_sums, _polar_masses, _divergence_kernel, regrid_pixels_hpix,
-                       _correction_pairs, hp_ring_tables)
+                       _correction_pairs, hp_ring_tables, _discs)
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
@@ -201,18 +202,9 @@ class DefaultRunner(object):
         pixels in its cutout uses the 4 pixels nearest to its center instead.
         """
 
-        pix = []
-
-        for j in halos:
-            p = hp.query_disc(NSIDE, H['vec'][j], H['radius'][j], inclusive = False, nest = False)
-
-            if p.size < min_pixels:
-                p = hp.get_interp_weights(NSIDE, H['ra'][j], H['dec'][j], lonlat = True)[0]
-            pix.append(p)
-
-        sizes = [p.size for p in pix]
-        pix   = np.concatenate(pix).astype(np.int64) if len(pix) > 0 else np.zeros(0, dtype = np.int64)
-        return pix, np.repeat(np.arange(len(halos)), sizes)
+        #As hp.query_disc (inclusive = False) per halo, and hp.get_interp_weights at its centre for the small ones, in one kernel
+        return _discs(NSIDE, np.ascontiguousarray(H['vec']), np.ascontiguousarray(H['radius'], dtype = float),
+                      np.asarray(halos, dtype = np.int64), min_pixels, *_ring_tables(NSIDE))
 
 
     def _chunk_geometry(self, halos, hid, pix, H, NSIDE, full = False):
@@ -606,7 +598,7 @@ class BaryonifyShell(DefaultRunner):
             c_bk    = np.exp(self._trilinear(tabs[0], (lnMg, zg, lnxg), [np.log(H['M']), c_zc, np.full(H['M'].size, lnxg[-1])])) * c_area * c_chi**2
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
-            c_rings = hp_ring_tables(NSIDE)
+            c_rings = _ring_tables(NSIDE)
             npix    = 12 * NSIDE**2
 
             def chunk_correction(halos):
@@ -1338,3 +1330,10 @@ def _vec2lonlat(vec):
     phi           = np.arctan2(np.ascontiguousarray(vec[:, 1]), np.ascontiguousarray(vec[:, 0]))
     phi[phi < 0] += 2 * np.pi
     return np.degrees(phi), 90.0 - np.degrees(theta)
+
+
+@functools.lru_cache(maxsize = 8)
+def _ring_tables(NSIDE):
+    """The HEALPix ring tables of the interpolation (hp_ring_tables), once per NSIDE."""
+
+    return hp_ring_tables(NSIDE)

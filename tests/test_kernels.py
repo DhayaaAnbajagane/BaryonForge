@@ -80,3 +80,20 @@ def test_interpolation_weights_match_healpy(nside):
     assert np.array_equal(np.sort(p, axis = 0), np.sort(ph, axis = 0))
     assert np.allclose(np.sort(w, axis = 0), np.sort(wh, axis = 0), atol = 1e-8)
     assert np.allclose(w.sum(axis = 0), 1, atol = 1e-14)
+
+
+@pytest.mark.parametrize("nside", [1, 4, 64, 1024])
+def test_query_disc_matches_healpy(nside):
+    """The pixels whose centres are within a disc (numba port) equal healpy.query_disc(inclusive = False), in the same order,
+    for discs anywhere (incl. over the poles and across phi = 0) and of any size."""
+
+    rng   = np.random.default_rng(3)
+    v     = rng.normal(size = (3000, 3)); v /= np.linalg.norm(v, axis = 1)[:, None]
+    v     = np.concatenate([v, [[0, 0, 1], [0, 0, -1], [1, 0, 0], [1, 1e-9, 0], [1e-6, 0, 1]]])
+    v    /= np.linalg.norm(v, axis = 1)[:, None]
+    radii = np.concatenate([rng.uniform(0, 0.1, 2000), rng.uniform(0.1, 1.0, 1000), [0.3] * 5]) * np.where(nside > 64, 0.05, 1)
+    buf   = np.empty(12 * nside**2, dtype = np.int64)
+
+    for i in range(v.shape[0]):
+        n = K.hp_query_disc(nside, v[i, 0], v[i, 1], v[i, 2], radii[i], buf, True)
+        assert np.array_equal(buf[:n], hp.query_disc(nside, v[i], radii[i], inclusive = False))
