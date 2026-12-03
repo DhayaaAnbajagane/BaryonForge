@@ -15,7 +15,7 @@ from ._chunks import (_add_at, _add_rows_at, _row_adder, _zeros, _all_close_to_z
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _axis_weight, _cum_at, _table_at_centres, _poly_normals,
                        _poly_range, _arc_fraction, _ring_sums, _polar_masses, _divergence_kernel, regrid_pixels_hpix,
-                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs)
+                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors)
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
@@ -527,7 +527,8 @@ class BaryonifyShell(DefaultRunner):
                 if tid.size > 0:
                     t_off = offsets(halos, t_hid, *[np.ascontiguousarray(t_vec[tid, i]) for i in range(3)])
 
-            x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
+            x, y, z = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
+            _pix_vectors(NSIDE, pix, x, y, z)
             return pix, offsets(halos, hid, x, y, z), tid, t_off
 
 
@@ -602,6 +603,7 @@ class BaryonifyShell(DefaultRunner):
             c_rings = _ring_tables(NSIDE)
             c_hvec   = np.ascontiguousarray(H['vec'])
             c_radius = np.ascontiguousarray(H['radius'], dtype = float)
+            c_cosr   = np.cos(c_radius)
             los_ptr, los_k = np.ascontiguousarray(los_ptr, dtype = np.int64), np.ascontiguousarray(los_k, dtype = np.int64)
             npix    = 12 * NSIDE**2
 
@@ -629,7 +631,7 @@ class BaryonifyShell(DefaultRunner):
                 #The offsets of the halos near this one in 3D (comoving separation < their cutout radius), for the cross term
                 tot    = pix_offsets[pix]
                 u3d    = np.zeros((pix.size, 3))
-                rp, ks = _los_pairs(x, y, z, hidx, los_ptr, los_k, c_hvec, c_radius)
+                rp, ks = _los_pairs(x, y, z, hidx, los_ptr, los_k, c_hvec, c_radius, c_cosr)
 
                 if rp.size:
                     uk, ik = np.unique(ks, return_inverse = True)
@@ -659,7 +661,7 @@ class BaryonifyShell(DefaultRunner):
                 _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
                                   c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
                                   c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
-                                  idx, val)
+                                  ang, idx, val)
                 return idx, val
 
             correction = _zeros(orig_map.size, n_threads)

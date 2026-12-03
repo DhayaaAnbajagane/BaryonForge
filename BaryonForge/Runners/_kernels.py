@@ -964,7 +964,7 @@ def _lsq_divergence(nside, pix, a, b, n, vec, u, nb):
 
 @njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, u3d, Pnp, cum, tab1h,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, idx, val):
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, ang, idx, val):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
@@ -1018,8 +1018,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
 
         for j in range(hseg[h], hseg[h + 1]):
             vec[j, 0], vec[j, 1], vec[j, 2] = hp_pix2vec(nside, pix[j])
-            cg = min(max(vec[j, 0] * hvec[h, 0] + vec[j, 1] * hvec[h, 1] + vec[j, 2] * hvec[h, 2], -1.0), 1.0)
-            lx = np.log(max(np.arccos(cg) * xr[h], 1e-3))
+            lx = np.log(max(ang[j] * xr[h], 1e-3))       #ang: the pixel's angle from the halo (_pair_vectors)
             k0, k1, f2 = _axis_weight(lnxg, lx)
             v  = ((1 - fM) * ((1 - fz) * ((1 - f2) * tab1h[iM, iz, k0] + f2 * tab1h[iM, iz, k1]) + fz * ((1 - f2) * tab1h[iM, iz1, k0] + f2 * tab1h[iM, iz1, k1])) +
                   fM * ((1 - fz) * ((1 - f2) * tab1h[iM1, iz, k0] + f2 * tab1h[iM1, iz, k1]) + fz * ((1 - f2) * tab1h[iM1, iz1, k0] + f2 * tab1h[iM1, iz1, k1])))
@@ -1247,16 +1246,27 @@ def _pair_vectors(nside, pix, hidx, hvec, x, y, z, ang):
 
 
 @njit(nogil = True, cache = True)
-def _los_pairs(x, y, z, hidx, los_ptr, los_k, hvec, radius):
+def _covers(x, y, z, hv, radius, cosr):
+    """arccos(clip(v.hv)) < radius (the angle test of the runners), from the dot product against cos(radius), with arccos only
+    within 1e-12 of it (the same result)."""
+
+    d = x * hv[0] + y * hv[1] + z * hv[2]
+    if d > cosr + 1e-12: return True
+    if d < cosr - 1e-12: return False
+    return np.arccos(min(max(d, -1.0), 1.0)) < radius
+
+
+@njit(nogil = True, cache = True)
+def _los_pairs(x, y, z, hidx, los_ptr, los_k, hvec, radius, cosr):
     """The (pair, halo) combinations of each pair n with the halos k near its halo in 3D (los_k[los_ptr[h]:los_ptr[h + 1]]) whose
-    cutout covers the pair's pixel (angle < radius[k]). Returns the pair and the halo of each."""
+    cutout covers the pair's pixel (angle < radius[k]; cosr = cos(radius)). Returns the pair and the halo of each."""
 
     cnt = 0
     for n in range(x.size):
         h = hidx[n]
         for q in range(los_ptr[h], los_ptr[h + 1]):
             k = los_k[q]
-            if np.arccos(min(max(x[n] * hvec[k, 0] + y[n] * hvec[k, 1] + z[n] * hvec[k, 2], -1.0), 1.0)) < radius[k]: cnt += 1
+            if _covers(x[n], y[n], z[n], hvec[k], radius[k], cosr[k]): cnt += 1
 
     rp = np.empty(cnt, dtype = np.int64)
     ks = np.empty(cnt, dtype = np.int64)
@@ -1266,10 +1276,17 @@ def _los_pairs(x, y, z, hidx, los_ptr, los_k, hvec, radius):
         h = hidx[n]
         for q in range(los_ptr[h], los_ptr[h + 1]):
             k = los_k[q]
-            if np.arccos(min(max(x[n] * hvec[k, 0] + y[n] * hvec[k, 1] + z[n] * hvec[k, 2], -1.0), 1.0)) < radius[k]:
+            if _covers(x[n], y[n], z[n], hvec[k], radius[k], cosr[k]):
                 rp[m] = n; ks[m] = k; m += 1
 
     return rp, ks
+
+
+@njit(nogil = True, cache = True)
+def _pix_vectors(nside, pix, x, y, z):
+    """The unit vector (x, y, z) of each pixel centre (healpy.pix2vec)."""
+
+    for n in range(pix.size): x[n], y[n], z[n] = hp_pix2vec(nside, pix[n])
 
 
 def _precompile():
@@ -1296,9 +1313,10 @@ def _precompile():
             (_ring_info,         (i8, i8)),
             (_discs,             (i8, f2, f1, i1, i8, i1, i1, f1, i1)),
             (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
-            (_los_pairs,         (f1, f1, f1, i1, i1, i1, f2, f1)),
+            (_los_pairs,         (f1, f1, f1, i1, i1, i1, f2, f1, f1)),
+            (_pix_vectors,       (i8, i1, f1, f1, f1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f, i1, f1))]
+                                  i1, i1, f1, i1, f, f1, i1, f1))]
     for fn, s in sigs:
         try: fn.compile(s)
         except Exception: pass #compiled lazily at the first call instead
