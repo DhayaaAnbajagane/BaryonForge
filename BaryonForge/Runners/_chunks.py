@@ -7,6 +7,7 @@ to the output in catalog order, so the result does not depend on the chunking or
 import numpy as np
 import joblib
 from numba import njit
+from collections import deque
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
@@ -57,6 +58,16 @@ def _add_at_range(target, index, values, lo, hi):
     return target
 
 
+@njit(nogil = True, cache = True, inline = 'always')
+def _bucket_of(j, bounds, n_buckets, size):
+    """The bucket b with bounds[b] <= j < bounds[b + 1]: the uniform guess, then moved to the neighbouring bucket if needed."""
+
+    b = min(max(np.int64(j * (n_buckets / size)), 0), n_buckets - 1)
+    while b > 0 and j < bounds[b]:                  b -= 1
+    while b < n_buckets - 1 and j >= bounds[b + 1]: b += 1
+    return b
+
+
 @njit(nogil = True, cache = True)
 def _bucket_entries(index, values, n_buckets, size):
     """The (index, value) entries sorted stably into `n_buckets` ranges of the target (bucket b: b * size // n_buckets <= index <
@@ -68,15 +79,7 @@ def _bucket_entries(index, values, n_buckets, size):
     count  = np.zeros(n_buckets + 1, dtype = np.int64)
 
     for i in range(index.size):
-        lo, hi = 0, n_buckets
-
-        while hi - lo > 1:                     #the bucket with bounds[b] <= index < bounds[b + 1]
-            mid = (lo + hi) >> 1
-
-            if index[i] >= bounds[mid]: lo = mid
-            else:                       hi = mid
-
-        bucket[i] = lo; count[lo + 1] += 1
+        b = _bucket_of(index[i], bounds, n_buckets, size); bucket[i] = b; count[b + 1] += 1
 
     for b in range(n_buckets): count[b + 1] += count[b]
     oi, ov = np.empty(index.size, dtype = np.int64), np.empty(index.size)
@@ -105,15 +108,7 @@ def _bucket_rows(index, values, n_buckets, size):
     count  = np.zeros(n_buckets + 1, dtype = np.int64)
 
     for i in range(index.size):
-        lo, hi = 0, n_buckets
-
-        while hi - lo > 1:
-            mid = (lo + hi) >> 1
-
-            if index[i] >= bounds[mid]: lo = mid
-            else:                       hi = mid
-
-        bucket[i] = lo; count[lo + 1] += 1
+        b = _bucket_of(index[i], bounds, n_buckets, size); bucket[i] = b; count[b + 1] += 1
 
     for b in range(n_buckets): count[b + 1] += count[b]
     oi, ov = np.empty(index.size, dtype = np.int64), np.empty(values.shape)
@@ -226,53 +221,67 @@ def _sum(values, n_threads):
 
 
 @contextmanager
+def _range_adder(n_threads, add_slice, add_range):
+    """
+    Yields `add(target, index, values, starts = None)`: the target split into `n_threads` ranges, each accumulated by its own
+    thread in the order of the calls (`add_slice` for the entries starts[t]..starts[t + 1] - 1 already sorted into range t,
+    else `add_range`, which scans the entries for its range), so every entry receives its contributions in the original
+    order whatever the threads' timing. `add` returns without waiting (the main thread goes on with the next chunk; at most
+    2 n_threads calls pending), and the context waits for all of them at its end.
+    """
+
+    queues  = [ThreadPoolExecutor(max_workers = 1) for t in range(n_threads)]
+    pending = deque()
+
+    def add(target, index, values, starts = None):
+        if starts is not None:
+            futures = [queues[t].submit(add_slice, target, index, values, starts[t], starts[t + 1]) for t in range(n_threads) if starts[t + 1] > starts[t]]
+        else:
+            bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
+            futures = [queues[t].submit(add_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
+
+        pending.append(futures)
+        while len(pending) > 2 * n_threads:
+            for f in pending.popleft(): f.result()
+
+    try:
+        yield add
+        for futures in pending:
+            for f in futures: f.result()
+    finally:
+        for q in queues: q.shutdown(wait = True)
+
+
+@contextmanager
 def _adder(n_threads):
     """
-    Yields `add(target, index, values)`, the same as `_add_at` (1D target), which with `n_threads > 1` splits the target into
-    `n_threads` ranges handled by separate threads; every entry receives its contributions in the original order.
+    Yields `add(target, index, values, starts = None)`, the same as `_add_at` (1D target); with `n_threads > 1`, the target
+    is accumulated in `n_threads` ranges by separate threads (`_range_adder`; starts: entries sorted by `_bucket_entries`),
+    and is complete at the end of the context. Every entry receives its contributions in the original order.
     """
 
     if n_threads == 1:
         yield lambda target, index, values, starts = None: _add_at(target, index, values)
         return
 
-    with ThreadPoolExecutor(max_workers = n_threads) as pool:
-        def add(target, index, values, starts = None):
-            #starts: the entries already sorted into the threads' ranges (_bucket_entries), so each thread adds only its own
-            if starts is not None:
-                futures = [pool.submit(_add_at_slice, target, index, values, starts[t], starts[t + 1]) for t in range(n_threads)]
-            else:
-                bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
-                futures = [pool.submit(_add_at_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
-
-            for f in futures: f.result()
-
+    with _range_adder(n_threads, _add_at_slice, _add_at_range) as add:
         yield add
 
 
 @contextmanager
 def _row_adder(n_threads):
     """
-    Yields `add(target, index, values)`, the same as `_add_rows_at`, which with `n_threads > 1` splits the target's
-    rows into `n_threads` ranges handled by separate threads (the GIL-free kernel scans the pairs for its range).
-    Every row receives its contributions in the original order, so the result is exactly that of `_add_rows_at`.
+    Yields `add(target, index, values, starts = None)`, the same as `_add_rows_at`; with `n_threads > 1`, the target's rows
+    are accumulated in `n_threads` ranges by separate threads (`_range_adder`; starts: entries sorted by `_bucket_rows`),
+    and are complete at the end of the context. Every row receives its contributions in the original order, so the result
+    is exactly that of `_add_rows_at`.
     """
 
     if n_threads == 1:
         yield lambda target, index, values, starts = None: _add_rows_at(target, index, values)
         return
 
-    with ThreadPoolExecutor(max_workers = n_threads) as pool:
-        def add(target, index, values, starts = None):
-            #starts: the entries already sorted into the threads' row ranges (_bucket_rows), so each thread adds only its own
-            if starts is not None:
-                futures = [pool.submit(_add_rows_at_slice, target, index, values, starts[t], starts[t + 1]) for t in range(n_threads)]
-            else:
-                bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
-                futures = [pool.submit(_add_rows_at_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
-
-            for f in futures: f.result()
-
+    with _range_adder(n_threads, _add_rows_at_slice, _add_rows_at_range) as add:
         yield add
 
 
