@@ -12,8 +12,8 @@ from scipy import interpolate
 from tqdm import tqdm
 from ..utils.Tabulate import _get_parameter
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius, _batch_method
-from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _zeros, _all_close_to_zero, _nonzero, 
-                      _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
+from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _bucket_bounds, _scatter_entries, _zeros,
+                      _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors, _background_deposits,
                        _cell_neighbours, _moved_pixels, _table_at_x)
@@ -632,6 +632,7 @@ class BaryonifyShell(DefaultRunner):
 
             los_ptr, los_k = np.ascontiguousarray(los_ptr, dtype = np.int64), np.ascontiguousarray(los_k, dtype = np.int64)
             npix           = 12 * NSIDE**2
+            c_bounds       = _bucket_bounds(n_threads, npix)                   #the accumulating threads' pixel ranges
 
             def chunk_correction(halos):
                 #The model correction of a chunk of halos: the pairs (sorted by halo, then pixel), their own offsets, total offsets
@@ -689,13 +690,14 @@ class BaryonifyShell(DefaultRunner):
                 idx  = np.empty(9 * pix.size, dtype = np.int64)
                 val  = np.empty(9 * pix.size)
 
-                nd = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
-                                       c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
-                                       c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
-                                       ang, x, y, z, idx, val)
+                count = np.zeros(c_bounds.size, dtype = np.int64)
+                nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
+                                          c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
+                                          c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
+                                          ang, x, y, z, idx, val, c_bounds, count)
 
-                idx, val = idx[:nd], val[:nd]
-                return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
+                #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own)
+                return _scatter_entries(idx, val, nd, c_bounds, count, npix) if n_threads > 1 else (idx[:nd], val[:nd], None)
 
             correction = _zeros(orig_map.size, n_threads)
 

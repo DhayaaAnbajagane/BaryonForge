@@ -59,35 +59,55 @@ def _add_at_range(target, index, values, lo, hi):
 
 
 @njit(nogil = True, cache = True, inline = 'always')
-def _bucket_of(j, bounds, n_buckets, size):
-    """The bucket b with bounds[b] <= j < bounds[b + 1]: the uniform guess, then moved to the neighbouring bucket if needed."""
+def _bucket_of(j, bounds, n_buckets, inv):
+    """The bucket b with bounds[b] <= j < bounds[b + 1]: the uniform guess (inv = n_buckets / size of the target), then moved to
+    the neighbouring bucket if needed."""
 
-    b = min(max(np.int64(j * (n_buckets / size)), 0), n_buckets - 1)
+    b = min(max(np.int64(j * inv), 0), n_buckets - 1)
     while b > 0 and j < bounds[b]:                  b -= 1
     while b < n_buckets - 1 and j >= bounds[b + 1]: b += 1
     return b
 
 
 @njit(nogil = True, cache = True)
-def _bucket_entries(index, values, n_buckets, size):
-    """The (index, value) entries sorted stably into `n_buckets` ranges of the target (bucket b: b * size // n_buckets <= index <
-    (b + 1) * size // n_buckets, as the `np.linspace` bounds of `_adder`). Returns the sorted entries and the bucket starts."""
+def _bucket_bounds(n_buckets, size):
+    """The bounds of the `n_buckets` ranges of a target of `size` entries (bucket b: bounds[b] <= index < bounds[b + 1]), as
+    the `np.linspace` bounds of `_adder`."""
 
     bounds = np.empty(n_buckets + 1, dtype = np.int64)
     for b in range(n_buckets + 1): bounds[b] = np.int64(b * (size / n_buckets))
-    bucket = np.empty(index.size, dtype = np.int64)
-    count  = np.zeros(n_buckets + 1, dtype = np.int64)
+    return bounds
 
-    for i in range(index.size):
-        b = _bucket_of(index[i], bounds, n_buckets, size); bucket[i] = b; count[b + 1] += 1
 
+@njit(nogil = True, cache = True)
+def _scatter_entries(index, values, n, bounds, count, size):
+    """
+    The first `n` (index, value) entries sorted stably into the ranges of `bounds` (`_bucket_bounds` of a target of `size`
+    entries), with count[b + 1] the number of entries in range b (count[0] = 0; eg. counted by the kernel that wrote them).
+    Returns the sorted entries and the range starts (count, made cumulative).
+    """
+
+    n_buckets = bounds.size - 1
+    inv       = n_buckets / size
     for b in range(n_buckets): count[b + 1] += count[b]
-    oi, ov = np.empty(index.size, dtype = np.int64), np.empty(index.size)
+    oi, ov = np.empty(n, dtype = np.int64), np.empty(n)
     fill   = count[:n_buckets].copy()
 
-    for i in range(index.size):
-        b = bucket[i]; oi[fill[b]] = index[i]; ov[fill[b]] = values[i]; fill[b] += 1
+    for i in range(n):
+        b = _bucket_of(index[i], bounds, n_buckets, inv); oi[fill[b]] = index[i]; ov[fill[b]] = values[i]; fill[b] += 1
     return oi, ov, count
+
+
+@njit(nogil = True, cache = True)
+def _bucket_entries(index, values, n_buckets, size):
+    """The (index, value) entries sorted stably into `n_buckets` ranges of the target (`_bucket_bounds`). Returns the sorted
+    entries and the bucket starts."""
+
+    bounds = _bucket_bounds(n_buckets, size)
+    count  = np.zeros(n_buckets + 1, dtype = np.int64)
+    inv    = n_buckets / size
+    for i in range(index.size): count[_bucket_of(index[i], bounds, n_buckets, inv) + 1] += 1
+    return _scatter_entries(index, values, index.size, bounds, count, size)
 
 
 @njit(nogil = True, cache = True)
@@ -102,13 +122,13 @@ def _add_at_slice(target, index, values, a, b):
 def _bucket_rows(index, values, n_buckets, size):
     """`_bucket_entries` for rows: the (index, values[i, :]) entries sorted stably into `n_buckets` ranges of the target's rows."""
 
-    bounds = np.empty(n_buckets + 1, dtype = np.int64)
-    for b in range(n_buckets + 1): bounds[b] = np.int64(b * (size / n_buckets))
+    bounds = _bucket_bounds(n_buckets, size)
     bucket = np.empty(index.size, dtype = np.int64)
     count  = np.zeros(n_buckets + 1, dtype = np.int64)
+    inv    = n_buckets / size
 
     for i in range(index.size):
-        b = _bucket_of(index[i], bounds, n_buckets, size); bucket[i] = b; count[b + 1] += 1
+        b = _bucket_of(index[i], bounds, n_buckets, inv); bucket[i] = b; count[b + 1] += 1
 
     for b in range(n_buckets): count[b + 1] += count[b]
     oi, ov = np.empty(index.size, dtype = np.int64), np.empty(values.shape)
@@ -361,7 +381,7 @@ def _precompile():
 
     from numba import types as T
     f1, i1, f2, i8 = T.float64[::1], T.int64[::1], T.float64[:, ::1], T.int64
-    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)), (_add_at_range, (f1, i1, f1, i8, i8)), (_add_at_slice, (f1, i1, f1, i8, i8)), (_bucket_entries, (i1, f1, i8, i8)), (_bucket_rows, (i1, f2, i8, i8)), (_add_rows_at_slice, (f2, i1, f2, i8, i8)),
+    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)), (_add_at_range, (f1, i1, f1, i8, i8)), (_add_at_slice, (f1, i1, f1, i8, i8)), (_bucket_entries, (i1, f1, i8, i8)), (_bucket_bounds, (i8, i8)), (_scatter_entries, (i1, f1, i8, i1, i1, i8)), (_bucket_rows, (i1, f2, i8, i8)), (_add_rows_at_slice, (f2, i1, f2, i8, i8)),
             (_fill_zeros, (f1, i8, i8)), (_all_close_to_zero, (f1,)), (_count_nonzero, (f1, i8, i8)),
             (_fill_nonzero, (f1, i8, i8, i1, i8))]
 

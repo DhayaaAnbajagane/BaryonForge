@@ -12,6 +12,8 @@ get_interpol, query_disc) line by line, and agree with healpy (tests/test_kernel
 import numpy as np
 from numba import njit
 
+from ._chunks import _bucket_of
+
 
 _JRLL     = np.array([2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4], dtype = np.int64)
 _JPLL     = np.array([1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7], dtype = np.int64)
@@ -257,7 +259,7 @@ def _moved_pixels(offsets):
 
 @njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, u3d, Pnp, cum, tab1h,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, ang, px, py, pz, idx, val):
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, ang, px, py, pz, idx, val, bounds, count):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
@@ -267,12 +269,14 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     deposits of each pair: its pixel (Pb - c_bkg + dQ), the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the
     4 weights), and by the total offset (-P1 times the weights). The translation and compression of the cross term are skipped
     for pixels with less than ctol of the halo's one-halo mass. The non-zero deposits are written, in this order, to idx, val
-    (size 9 per pair); returns their number.
+    (size 9 per pair), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads'
+    ranges; not counted for a single range); returns their number.
     """
 
     n    = pix.size
     nh   = hseg.size - 1
     nx   = lnxg.size
+    inv  = (bounds.size - 1) / (12 * nside * nside)
     x0   = np.exp(lnxg[0])
     lnx0 = lnxg[0]
     dlx  = lnxg[1] - lnxg[0]
@@ -386,6 +390,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             sq0   += P[3, jj]
 
         fix = sdq / max(sq0, 1e-300)
+        nd0 = nd
 
         for jj in range(m):
             j  = a + jj
@@ -403,6 +408,10 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             for k in range(4):
                 v = -P[2, jj] * tw[k]
                 if v != 0.0: idx[nd] = tp[k]; val[nd] = v; nd += 1
+
+        #the halo's deposits counted in the threads' ranges (after they are written: counting inside the writes slows the kernel)
+        if bounds.size > 2:
+            for q in range(nd0, nd): count[_bucket_of(idx[q], bounds, bounds.size - 1, inv) + 1] += 1
 
     return nd
 
@@ -1462,7 +1471,7 @@ def _precompile():
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f, f1, f1, f1, f1, i1, f1))]
+                                  i1, i1, f1, i1, f, f1, f1, f1, f1, i1, f1, i1, i1))]
 
     for fn, s in sigs:
         try: fn.compile(s)
