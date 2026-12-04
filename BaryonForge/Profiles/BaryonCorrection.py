@@ -6,10 +6,20 @@ import warnings
 from itertools import product
 from concurrent.futures import ThreadPoolExecutor
 
-from ..utils.Tabulate import _set_parameter, _record_parameters, _restore_parameters, _interpolate, _interpolate_curves, _map_table_slices, _interpolate_pairs_3d
+from ..utils.Tabulate import (_set_parameter, _record_parameters, _restore_parameters, _interpolate, _interpolate_curves, _map_table_slices,
+                              _interpolate_pairs_3d, _pairs_3d_table, _linear_pairs_3d, _nonzero_range)
 from ..utils.misc     import destory_Pk, _default_mass_def, _halo_radius
 
 __all__ = ['BaryonificationClass', 'Baryonification3D', 'Baryonification2D']
+
+
+def _outside_range(values, lower, upper):
+    """Whether `values` extend beyond [lower, upper]. Comparing against exp(log(bound)) can move an exact endpoint by one or
+    two ulps and emit a false out-of-range warning, hence the tolerance."""
+
+    tol = 16 * np.finfo(float).eps * max(1.0, abs(lower), abs(upper))
+    return (np.min(values) < lower - tol) or (np.max(values) > upper + tol)
+
 
 class BaryonificationClass(object):
     """
@@ -403,19 +413,12 @@ class BaryonificationClass(object):
         #We saved log(1 + z) so converting back to z here...
         z_tab = np.exp(self.raw_input_z_range) - 1
         M_tab = np.exp(self.raw_input_M_range)
-        r_tab = np.exp(self.raw_input_r_range)
 
-        def outside(values, lower, upper):
-            # Comparing against exp(log(bound)) can move an exact endpoint by
-            # one or two ulps and emit a false out-of-range warning.
-            tol = 16 * np.finfo(float).eps * max(1.0, abs(lower), abs(upper))
-            return (np.min(values) < lower - tol) or (np.max(values) > upper + tol)
-
-        if outside(z, np.min(z_tab), np.max(z_tab)):
+        if _outside_range(z, np.min(z_tab), np.max(z_tab)):
             warn_text = f"Requested redshift range [{np.min(z)}, {np.max(z)}] outside table's range [{np.min(z_tab)}, {np.max(z_tab)}]"
             warnings.warn(warn_text, UserWarning)
 
-        if outside(M, np.min(M_tab), np.max(M_tab)):
+        if _outside_range(M, np.min(M_tab), np.max(M_tab)):
             warn_text = (f"Requested log_Mass range [{np.log10(np.min(M))}, {np.log10(np.max(M))}] outside "
                          f"table's range [{np.log10(np.min(M_tab))}, {np.log10(np.max(M_tab))}]")
             warnings.warn(warn_text, UserWarning)
@@ -423,9 +426,17 @@ class BaryonificationClass(object):
         if not self.Rdelta_sampling:
             r_checked = np.asarray(r)
             r_checked = r_checked[r_checked != 0]
-            if r_checked.size and outside(r_checked, np.min(r_tab), np.max(r_tab)):
-                warn_text = f"Requested Radius range [{np.min(r_checked)}, {np.max(r_checked)}] outside table's range [{np.min(r_tab)}, {np.max(r_tab)}]"
-                warnings.warn(warn_text, UserWarning)
+            if r_checked.size: self._warn_outside_radii(np.min(r_checked), np.max(r_checked))
+
+
+    def _warn_outside_radii(self, r_min, r_max):
+        """Warn if the requested non-zero radii (smallest r_min, largest r_max) fall outside the tabulated range."""
+
+        r_tab = np.exp(self.raw_input_r_range)
+
+        if _outside_range(np.array([r_min, r_max]), np.min(r_tab), np.max(r_tab)):
+            warn_text = f"Requested Radius range [{r_min}, {r_max}] outside table's range [{np.min(r_tab)}, {np.max(r_tab)}]"
+            warnings.warn(warn_text, UserWarning)
 
 
     def _check_table_kwargs(self, kwargs, method = 'displacement'):
@@ -481,6 +492,45 @@ class BaryonificationClass(object):
         displ = _interpolate(self.interp_d, tuple([z_in, M_in, r_in] + k_in))
 
         return np.where(r_zero, 0, np.where(r < self.epsilon_max*R[halo], displ, 0)) #Set large-scale displacements to 0
+
+
+    def _displacement_pairs(self, M, a, **kwargs):
+        """
+        Displacements of many (halo, radius) pairs of a fixed set of halos, as used by the runners within their loops.
+
+        `M`, `a` and the values of `kwargs` hold one entry per halo. Returns `read(r, halo, hsel)`, equal to
+        `_displacement_batch(r, halo, M[hsel], a[hsel], ...)` for the halos `hsel` of a chunk (`halo`: each radius's index
+        into `hsel`): the halos' table coordinates, radii and the redshift / mass range checks are computed once here, so
+        that a call is a GIL-free scan of the radii (for the radius check) and a GIL-free table read. Returns None if the
+        table is not read in one kernel (extra parameters, or not a linear 3D table); `_displacement_batch` is used then.
+        """
+
+        self._check_table_kwargs(kwargs)
+        table = _pairs_3d_table(self.interp_d)
+        if self.p_keys or (table is None): return None
+
+        M  = np.atleast_1d(np.asarray(M, dtype = float))
+        a  = np.broadcast_to(np.asarray(a, dtype = float), M.shape)
+        R  = _halo_radius(self.mass_def, self.cosmo, M, a)/a #in comoving Mpc
+        x0 = np.log(1/a) #log(1 + z)
+        x1 = np.log(M)
+        lR = np.log(R) if self.Rdelta_sampling else np.zeros(M.size)
+        rc = self.epsilon_max * R
+        self._warn_outside_table(1/a - 1, M, np.zeros(0)) #the radii are checked per call
+
+        def read(r, halo, hsel):
+            r   = np.ascontiguousarray(r, dtype = float)
+            out = np.empty(r.size)
+            if r.size == 0: return out
+
+            if not self.Rdelta_sampling:
+                r_min, r_max, n = _nonzero_range(r)
+                if n > 0: self._warn_outside_radii(r_min, r_max)
+
+            _linear_pairs_3d(*table, x0[hsel], x1[hsel], np.ascontiguousarray(halo, dtype = np.int64), r, lR[hsel], rc[hsel], out)
+            return out
+
+        return read
 
 
     def _displacement_curves(self, M, a, r = None, n_threads = 1, **kwargs):

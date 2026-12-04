@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from scipy import interpolate
 from tqdm import tqdm
 from ..utils.Tabulate import _get_parameter
-from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius
+from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius, _batch_method
 from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _zeros, _all_close_to_zero, _nonzero, 
                       _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
@@ -158,7 +158,7 @@ class DefaultRunner(object):
         """
         Quantities of every halo in the catalog, computed once rather than inside the loop over halos:
         mass `M`, scale factor `a`, angular diameter distance `D` (physical Mpc), unit vector `vec`,
-        angular cutout radius `radius`, and the extra (tabulated) properties `other`.
+        halo radius `R` (physical Mpc), angular cutout radius `radius`, and the extra (tabulated) properties `other`.
         """
 
         cat = self.HaloLightConeCatalog.cat
@@ -172,6 +172,7 @@ class DefaultRunner(object):
         D = np.asarray(D_a(z), dtype = float) #also physical Mpc since Ang. Diam. Dist.
         return {'M' : M, 'a' : a, 'D' : D, 'ra' : ra, 'dec' : dec,
                 'vec'    : np.atleast_2d(hp.ang2vec(ra, dec, lonlat = True)),
+                'R'      : R,
                 'radius' : R * self.epsilon_max / D,
                 'other'  : {key : np.asarray(cat[key]) for key in keys}}
 
@@ -231,6 +232,17 @@ class DefaultRunner(object):
         keys = _check_p_keys(model)
         return _evaluate_pairs(model, method, cosmo, r, hid, H['M'][halos], H['a'][halos],
                                {k : H['other'][k][halos] for k in keys})
+
+
+    def _displacement_reader(self, H, keys):
+        """
+        The model's reader of pair displacements for the halos of the halo table `H` (`_displacement_pairs`: their table
+        coordinates and range checks computed once, then one GIL-free read per call), or None if the model has none that
+        can stand in for its `displacement` (then `_evaluate` is used).
+        """
+
+        pairs = _batch_method(self.model, '_displacement_pairs', 'displacement', '_displacement', '_readout')
+        return None if pairs is None else pairs(H['M'], H['a'], **{k : H['other'][k] for k in keys})
 
 
     def build_Rmat(self, A, ref):
@@ -481,7 +493,7 @@ class BaryonifyShell(DefaultRunner):
 
             rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
             q_unit = _sum(orig_map, n_threads) / (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3)) #Map units per Msun
-            c_R    = _halo_radius(self.mass_def, cosmo, H['M'], H['a']) / H['a']               #Comoving R200c
+            c_R    = H['R'] / H['a']                                                           #Comoving R200c
             c_chi  = H['D'] / H['a']                                                           #Comoving distance
             c_area = 4*np.pi / orig_map.size                                                   #Pixel solid angle
             c_lvl  = self.correction_level
@@ -497,6 +509,10 @@ class BaryonifyShell(DefaultRunner):
         else:
             t_count = None
 
+        #The model's reader of pair displacements for the catalog's halos (table coordinates and checks computed once), if it
+        #has one; otherwise its batched readout per chunk
+        read_disp = self._displacement_reader(H, keys)
+
         def offsets(halos, hid, x, y, z):
             #Displacements of points with unit vectors (x, y, z), each paired with the chunk-local halo `hid`
             hvec, D     = np.ascontiguousarray(H['vec'][halos]), H['D'][halos]
@@ -505,7 +521,8 @@ class BaryonifyShell(DefaultRunner):
 
             #Compute the displacement needed. Convert input distance from physical --> comoving.
             #Then convert the output from comoving --> physical since "pos" is in physical distance
-            disp = self._evaluate(self.model, 'displacement', cosmo, r_sep/a, hid, halos, H) * a
+            if read_disp is not None: disp = read_disp(r_sep/a, hid, halos) * a
+            else:                     disp = self._evaluate(self.model, 'displacement', cosmo, r_sep/a, hid, halos, H) * a
 
             #Now convert the 3D offset (disp along diff/r_sep, set to 0 if it is weird) into a shift in the
             #unit vector of the pixel: the unit vector of the new position minus the original unit vector

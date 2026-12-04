@@ -18,6 +18,7 @@ Test index:
     test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
+    test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
     test_los_neighbours: checks the 3D neighbour lists of the line-of-sight cross term.
     test_los_pairs: checks the (pair, 3D-neighbour) combinations covering each pixel, and their order per pair.
     test_pair_divergence_of_a_linear_field: checks the correction's least-squares divergence of u.
@@ -574,6 +575,42 @@ def test_cross_term_conserves_mass():
     for zs in ([z_h, z_h], [0.285, 0.315]):                                #near in 3D; ~110 Mpc apart along the line of sight
         pair = run([0, 1], zs)
         assert abs(pair - run([0], zs) - run([1], zs)) < 1e-9 * dmo.sum()
+
+
+def test_displacement_pairs_match_batch():
+    #The model's pair reader (table coordinates once per catalog, one kernel per call) gives exactly the batched readout,
+    #including radii at 0 and beyond the cutoff, and BaryonifyShell gives the same map with it as with the batched readout
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    DMO, DMB = FloorGaussian(1.5, 1e12), FloorGaussian(2.5, 1e12)
+    DMO.DarkMatter = FloorGaussian(1.5, 0.0)
+    for P in (DMO, DMB, DMO.DarkMatter): P.set_parameter('proj_cutoff', 50.0)
+    Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+    Disp.setup_interpolator(z_min=0.2, z_max=0.4, N_samples_z=3, M_min=1e13, M_max=1e15, N_samples_Mass=4,
+                            R_min=1e-3, R_max=60, N_samples_R=300, verbose=False)
+
+    rng   = np.random.default_rng(5)
+    M, a  = 10**rng.uniform(13.2, 14.8, 30), 1/(1 + rng.uniform(0.22, 0.38, 30))
+    read  = Disp._displacement_pairs(M, a)
+    hsel  = np.array([3, 7, 8, 21, 29])
+    halo  = np.repeat(np.arange(hsel.size), 40)
+    r     = rng.uniform(0, 12, halo.size); r[::17] = 0.0
+    np.testing.assert_array_equal(read(r, halo, hsel), Disp._displacement_batch(r, halo, M[hsel], a[hsel]))
+
+    NSIDE   = 128
+    catalog = bfg.HaloLightConeCatalog(rng.uniform(20, 40, 12), rng.uniform(0, 20, 12), 10**rng.uniform(13.2, 14.8, 12),
+                                       rng.uniform(0.25, 0.35, 12), params.copy())
+    counts  = rng.poisson(20, hp.nside2npix(NSIDE)).astype(float)
+
+    def run(use_reader):
+        shell  = bfg.LightconeShell(map=counts, cosmo=params.copy())
+        runner = bfg.BaryonifyShell(catalog, shell, epsilon_max=4, model=Disp, verbose=False)
+        if not use_reader: runner._displacement_reader = lambda H, keys: None
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return runner.process()
+
+    np.testing.assert_array_equal(run(True), run(False))
 
 
 def test_los_neighbours():

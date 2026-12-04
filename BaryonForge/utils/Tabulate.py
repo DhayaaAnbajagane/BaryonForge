@@ -447,8 +447,12 @@ def _linear_pairs_3d(grid, start, size, values, strides, fill, use_fill, x0h, x1
     return out
 
 
-def _interpolate_pairs_3d(table, x0h, x1h, halo, r, logR, rcut):
-    """`_linear_pairs_3d` for a scipy `RegularGridInterpolator` table, or None if it is not a linear 3D float64 table."""
+def _pairs_3d_table(table):
+    """
+    The arguments of `_linear_pairs_3d` that describe a scipy `RegularGridInterpolator` table (flattened grids, their starts
+    and sizes, contiguous values, value strides, fill value, whether it is used), or None if it is not a linear 3D float64
+    table.
+    """
 
     values = getattr(table, 'values', None)
     if not (isinstance(table, interpolate.RegularGridInterpolator) and (table.method == 'linear') and
@@ -462,11 +466,32 @@ def _interpolate_pairs_3d(table, x0h, x1h, halo, r, logR, rcut):
     start  = np.concatenate([[0], np.cumsum(size)[:-1]]).astype(np.int64)
     fill   = np.nan if table.fill_value is None else float(table.fill_value)
     stride = np.array(values.strides, dtype = np.int64) // 8
-    out    = np.empty(r.size)
-    _linear_pairs_3d(grid, start, size, values.ravel(), stride, fill, table.fill_value is not None, np.ascontiguousarray(x0h, dtype = float),
-                     np.ascontiguousarray(x1h, dtype = float), np.ascontiguousarray(halo, dtype = np.int64), np.ascontiguousarray(r, dtype = float),
+    return grid, start, size, values.ravel(), stride, fill, table.fill_value is not None
+
+
+def _interpolate_pairs_3d(table, x0h, x1h, halo, r, logR, rcut):
+    """`_linear_pairs_3d` for a scipy `RegularGridInterpolator` table, or None if it is not a linear 3D float64 table."""
+
+    pieces = _pairs_3d_table(table)
+    if pieces is None: return None
+
+    out = np.empty(r.size)
+    _linear_pairs_3d(*pieces, np.ascontiguousarray(x0h, dtype = float), np.ascontiguousarray(x1h, dtype = float),
+                     np.ascontiguousarray(halo, dtype = np.int64), np.ascontiguousarray(r, dtype = float),
                      np.ascontiguousarray(logR, dtype = float), np.ascontiguousarray(rcut, dtype = float), out)
     return out
+
+
+@njit(nogil = True, cache = True)
+def _nonzero_range(values):
+    """The smallest and largest non-zero value and their number (as the radius check of `_warn_outside_table`)."""
+
+    lo, hi, n = np.inf, -np.inf, 0
+
+    for i in range(values.size):
+        v = values[i]
+        if v != 0: lo = min(lo, v); hi = max(hi, v); n += 1
+    return lo, hi, n
 
 
 def _interpolate(table, points):
@@ -1489,7 +1514,8 @@ def _precompile():
             (_linear_regular_grid_4d, (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, f1)),
             (_linear_regular_grid,    (f1, i1, i1, f1, i1, f2, T.float64, T.boolean, T.boolean, f1)),
             (_linear_curves,          (f1, i1, i1, f1, i1, f2, T.int64, T.float64, T.boolean, f2)),
-            (_linear_pairs_3d,        (f1, i1, i1, f1, i1, T.float64, T.boolean, f1, f1, i1, f1, f1, f1, f1))]
+            (_linear_pairs_3d,        (f1, i1, i1, f1, i1, T.float64, T.boolean, f1, f1, i1, f1, f1, f1, f1)),
+            (_nonzero_range,          (f1,))]
     for f, s in sigs:
         try: f.compile(s)
         except Exception: pass #compiled lazily at the first call instead
