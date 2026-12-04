@@ -120,25 +120,30 @@ def _pair_geometry(x, y, z, hid, hvec, D, full):
 
 
 @njit(nogil = True, error_model = 'numpy', cache = True) #numpy semantics: 0/0 = nan for a pixel at the halo center, as before
-def _unit_vector_shift(x, y, z, pos, diff, r, disp):
+def _unit_vector_shift(x, y, z, hid, hvec, D, r, disp):
     """
-    Change of each pixel's unit vector when its position `pos` moves by `disp` along `diff / r` (offsets that
-    are not finite, eg. for a pixel at the halo center, are set to zero). Same arithmetic, in the same order,
-    as the numpy expressions it replaces.
+    Change of each pixel's unit vector when its position moves by `disp` along its separation from its halo (`hid`), with
+    the position, the separation and its length `r` as in `_pair_geometry` (offsets that are not finite, eg. for a pixel at
+    the halo center, are set to zero). Same arithmetic, in the same order, as the numpy expressions it replaces.
     """
 
     P   = x.size
     out = np.empty((P, 3))
 
     for i in range(P):
-        ox = disp[i] * (diff[i, 0] / r[i])
-        oy = disp[i] * (diff[i, 1] / r[i])
-        oz = disp[i] * (diff[i, 2] / r[i])
+        h          = hid[i]
+        d          = D[h]
+        px, py, pz = x[i]*d, y[i]*d, z[i]*d
+        dx, dy, dz = px - hvec[h, 0]*d, py - hvec[h, 1]*d, pz - hvec[h, 2]*d
+
+        ox = disp[i] * (dx / r[i])
+        oy = disp[i] * (dy / r[i])
+        oz = disp[i] * (dz / r[i])
         ox = ox if np.isfinite(ox) else 0.0
         oy = oy if np.isfinite(oy) else 0.0
         oz = oz if np.isfinite(oz) else 0.0
 
-        nx, ny, nz = pos[i, 0] + ox, pos[i, 1] + oy, pos[i, 2] + oz
+        nx, ny, nz = px + ox, py + oy, pz + oz
         norm       = np.sqrt((nx*nx + ny*ny) + nz*nz)
         out[i, 0], out[i, 1], out[i, 2] = nx/norm - x[i], ny/norm - y[i], nz/norm - z[i]
 
@@ -1437,7 +1442,7 @@ def _precompile():
     i1, i2, i2F = T.int64[::1], T.int64[:, ::1], T.int64[::1, :]
     b1          = T.boolean[::1]
     sigs = [(_pair_geometry,     (f1, f1, f1, i1, f2, f1, b)),
-            (_unit_vector_shift, (f1, f1, f1, f2, f2, f1, f1)),
+            (_unit_vector_shift, (f1, f1, f1, i1, f2, f1, f1, f1)),
             (_split_moved,       (i1, f2, f1)),
             (regrid_pixels_hpix, (f1, f1, i2, f2)),
             (regrid_pixels_hpix, (f1, f1, i2F, f2F)),

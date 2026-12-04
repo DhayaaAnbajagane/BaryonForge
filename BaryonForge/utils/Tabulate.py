@@ -396,6 +396,7 @@ def _linear_pairs_3d(grid, start, size, values, strides, fill, use_fill, x0h, x1
     `_linear_regular_grid_3d` at the points (x0h[halo[p]], x1h[halo[p]], log r[p] - logR[halo[p]]) of many (halo, radius) pairs,
     gathered per pair inside the kernel (the same arithmetic), and 0 where r[p] = 0 or r[p] >= rcut[halo[p]]: the batched
     displacement readout of a 3D table (`Baryonification2D._displacement_batch`; logR = 0 unless the table is in r / Rdelta).
+    The nodes of the two halo axes are found once per run of consecutive pairs of the same halo.
     """
 
     inv = _inverse_spacings(grid, start, size)
@@ -403,6 +404,10 @@ def _linear_pairs_3d(grid, start, size, values, strides, fill, use_fill, x0h, x1
     n0, n1, n2 = size[0], size[1], size[2]
     lo0, lo1, lo2 = grid[s0], grid[s1], grid[s2]
     hi0, hi1, hi2 = grid[s0 + n0 - 1], grid[s1 + n1 - 1], grid[s2 + n2 - 1]
+
+    h_prev         = -1
+    L0, U0, L1, U1 = 0, 0, 0, 0
+    a, b, c, d     = 0.0, 0.0, 0.0, 0.0
 
     for p in range(r.size):
         h = halo[p]
@@ -418,11 +423,15 @@ def _linear_pairs_3d(grid, start, size, values, strides, fill, use_fill, x0h, x1
             out[p] = fill
             continue
 
-        L0, U0, y0 = _axis_nodes(grid, s0, n0, x0, strides[0], inv[0])
-        L1, U1, y1 = _axis_nodes(grid, s1, n1, x1, strides[1], inv[1])
+        if h != h_prev:   #the halo's (mass, redshift) nodes and their bilinear weights
+            L0, U0, y0 = _axis_nodes(grid, s0, n0, x0, strides[0], inv[0])
+            L1, U1, y1 = _axis_nodes(grid, s1, n1, x1, strides[1], inv[1])
+            m0, m1     = 1 - y0, 1 - y1
+            a, b, c, d = m0 * m1, m0 * y1, y0 * m1, y0 * y1
+            h_prev     = h
+
         L2, U2, y2 = _axis_nodes(grid, s2, n2, x2, strides[2], inv[2])
-        m0, m1, m2 = 1 - y0, 1 - y1, 1 - y2
-        a, b, c, d = m0 * m1, m0 * y1, y0 * m1, y0 * y1
+        m2         = 1 - y2
 
         value = 0.0
         value = value + values[L0 + L1 + L2] * (a * m2)

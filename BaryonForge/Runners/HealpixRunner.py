@@ -499,8 +499,9 @@ class BaryonifyShell(DefaultRunner):
 
         def offsets(halos, hid, x, y, z):
             #Displacements of points with unit vectors (x, y, z), each paired with the chunk-local halo `hid`
-            r_sep, pos, diff = _pair_geometry(x, y, z, hid, np.ascontiguousarray(H['vec'][halos]), H['D'][halos], True)
-            a = H['a'][halos][hid]
+            hvec, D     = np.ascontiguousarray(H['vec'][halos]), H['D'][halos]
+            r_sep, _, _ = _pair_geometry(x, y, z, hid, hvec, D, False)
+            a           = H['a'][halos][hid]
 
             #Compute the displacement needed. Convert input distance from physical --> comoving.
             #Then convert the output from comoving --> physical since "pos" is in physical distance
@@ -508,7 +509,7 @@ class BaryonifyShell(DefaultRunner):
 
             #Now convert the 3D offset (disp along diff/r_sep, set to 0 if it is weird) into a shift in the
             #unit vector of the pixel: the unit vector of the new position minus the original unit vector
-            return _unit_vector_shift(x, y, z, pos, diff, r_sep, np.asarray(disp, dtype = float))
+            return _unit_vector_shift(x, y, z, hid, hvec, D, r_sep, np.asarray(disp, dtype = float))
 
         def chunk_offsets(halos):
             #If there are less than 4 pixels in a cutout, use the 4 nearest pixels
