@@ -410,29 +410,33 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
 @njit(nogil = True, cache = True)
 def _los_pairs(x, y, z, hidx, los_ptr, los_k, hvec, radius, cosr):
     """The (pair, halo) combinations of each pair n with the halos k near its halo in 3D (los_k[los_ptr[h]:los_ptr[h + 1]]) whose
-    cutout covers the pair's pixel (angle < radius[k]; cosr = cos(radius)). Returns the pair and the halo of each."""
+    cutout covers the pair's pixel (angle < radius[k]; cosr = cos(radius)). Returns the pair and the halo of each: per run of
+    pairs of the same halo, by halo k, then pair (each pair's halos k in the order of los_k; the halos' readouts contiguous)."""
 
+    rp  = np.empty(0, dtype = np.int64)
+    ks  = np.empty(0, dtype = np.int64)
     cnt = 0
 
-    for n in range(x.size):
-        h = hidx[n]
+    for fill in (False, True):
+        if fill: rp, ks = np.empty(cnt, dtype = np.int64), np.empty(cnt, dtype = np.int64)
+        m, a = 0, 0
 
-        for q in range(los_ptr[h], los_ptr[h + 1]):
-            k = los_k[q]
-            if _covers(x[n], y[n], z[n], hvec[k], radius[k], cosr[k]): cnt += 1
+        while a < x.size:
+            h = hidx[a]
+            b = a + 1
+            while b < x.size and hidx[b] == h: b += 1
 
-    rp = np.empty(cnt, dtype = np.int64)
-    ks = np.empty(cnt, dtype = np.int64)
-    m  = 0
+            for q in range(los_ptr[h], los_ptr[h + 1]):
+                k = los_k[q]
 
-    for n in range(x.size):
-        h = hidx[n]
+                for n in range(a, b):
+                    if _covers(x[n], y[n], z[n], hvec[k], radius[k], cosr[k]):
+                        if fill: rp[m] = n; ks[m] = k
+                        m += 1
 
-        for q in range(los_ptr[h], los_ptr[h + 1]):
-            k = los_k[q]
+            a = b
 
-            if _covers(x[n], y[n], z[n], hvec[k], radius[k], cosr[k]):
-                rp[m] = n; ks[m] = k; m += 1
+        cnt = m
 
     return rp, ks
 

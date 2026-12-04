@@ -19,6 +19,8 @@ Test index:
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
     test_los_neighbours: checks the 3D neighbour lists of the line-of-sight cross term.
+    test_los_pairs: checks the (pair, 3D-neighbour) combinations covering each pixel, and their order per pair.
+    test_pair_divergence_of_a_linear_field: checks the correction's least-squares divergence of u.
 """
 
 import warnings
@@ -584,6 +586,25 @@ def test_los_neighbours():
     assert nb == [[1], [0], [], []]                                         #halo 2 only overlaps 0 and 1 in projection
     ptr, k = _los_neighbours(pos[:1], reach[:1])
     assert ptr.tolist() == [0, 0] and k.size == 0
+
+
+def test_los_pairs():
+    #Every (pair, halo k) with k a 3D neighbour of the pair's halo whose cutout covers the pixel, each pair's halos in the
+    #order of the neighbour lists (the order of the cross term's sums)
+    rng    = np.random.default_rng(3)
+    hvec   = rng.normal(size = (6, 3)) * 0.02 + np.array([0, 0, 1.0])
+    hvec  /= np.linalg.norm(hvec, axis = 1)[:, None]
+    radius = rng.uniform(0.01, 0.04, 6)
+    ptr    = np.array([0, 3, 3, 5, 6, 8, 9], dtype = np.int64)
+    los_k  = np.array([1, 2, 4, 0, 5, 3, 0, 1, 2], dtype = np.int64)
+    hidx   = np.repeat(np.array([0, 2, 0, 4, 5]), [7, 5, 3, 6, 4]).astype(np.int64)
+    vec    = rng.normal(size = (hidx.size, 3)) * 0.02 + np.array([0, 0, 1.0])
+    vec   /= np.linalg.norm(vec, axis = 1)[:, None]
+
+    rp, ks = _kernels._los_pairs(vec[:, 0].copy(), vec[:, 1].copy(), vec[:, 2].copy(), hidx, ptr, los_k, hvec, radius, np.cos(radius))
+    want   = [[k for k in los_k[ptr[h]:ptr[h + 1]] if np.arccos(np.clip(vec[n] @ hvec[k], -1, 1)) < radius[k]] for n, h in enumerate(hidx)]
+    got    = [ks[rp == n].tolist() for n in range(hidx.size)]
+    assert got == want and sum(len(w) for w in want) > 0
 
 
 @njit
