@@ -21,6 +21,8 @@ from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
            'regrid_pixels_hpix']
+
+
 _POLAR_MAX_SIZE = 4    #Halos with R200c below this many pixels get the model correction's polar quadrature
 _RING_DU        = 0.5  #Its rings: log-spaced (dln r = _RING_DLN) from 1e-3 R200c until this many pixels apart, then uniform
 _RING_DLN       = 0.1
@@ -43,26 +45,26 @@ class DefaultRunner(object):
     HaloLightConeCatalog : object
         An instance of a halo lightcone catalog, which contains data about the halos and their properties.
         It must have a `cosmology` attribute to specify the cosmological parameters.
-    
+
     LightconeShell : object
         An instance of a lightcone shell, representing a thin shell in the lightcone where halos are located.
-    
+
     epsilon_max : float
         A parameter specifying the maximum size, in units of halo radius, of cutouts made around
         each halo during painting/baryonification.
-    
+
     model : object, optional
         An object that generates profiles or displacements. For example, see `Baryonification2D` or `Pressure`
-    
+
     use_ellipticity : bool, optional
-        A flag indicating whether to use ellipticity in calculations. Default is False. 
-        If set to True, a NotImplementedError is raised, as this mode has not yet been 
+        A flag indicating whether to use ellipticity in calculations. Default is False.
+        If set to True, a NotImplementedError is raised, as this mode has not yet been
         implemented for curved, full-sky baryonification.
-    
+
     mass_def : object, optional
-        An instance of a mass definition object from the CCL (Core Cosmology Library), specifying 
+        An instance of a mass definition object from the CCL (Core Cosmology Library), specifying
         the mass definition to be used. Default is None, in which case the mass definition of `model` is used (or 200c, if `model` has none).
-    
+
     verbose : bool, optional
         A flag to enable verbose output for logging or debugging purposes. Default is True.
 
@@ -75,25 +77,25 @@ class DefaultRunner(object):
     ----------
     HaloLightConeCatalog : object
         The halo lightcone catalog instance.
-    
+
     LightconeShell : object
         The lightcone shell instance.
-    
+
     cosmo : object
         The cosmology object extracted from `HaloLightConeCatalog`.
-    
+
     model : object
         The model used for baryonification or profile painting.
-    
+
     epsilon_max : float
         The maximum radius, in halo radius units, of cutouts around halos.
-    
+
     mass_def : object
         The mass definition object.
-    
+
     verbose : bool, optional
         Whether verbose output is enabled. Defaults to True.
-    
+
     include_pixel_size : bool, optional
         Only used when painting, not baryonifying.
         If True, then the returned map is multiplied by the area/volume of the pixel.
@@ -108,13 +110,13 @@ class DefaultRunner(object):
 
     use_ellipticity : bool, optional
         Whether to use ellipticity in calculations. Defaults to False.
-    
+
 
     Methods
     -------
     build_Rmat(A, ref)
         Constructs a 2x2 rotation matrix to rotate vector A to align with the reference vector ref.
-    
+
     coord_array(*args)
         Flattens and stacks input arrays into a 2D array of coordinates.
 
@@ -257,7 +259,7 @@ class DefaultRunner(object):
         ----------
         A : ndarray
             A 1D array representing the vector to be rotated. It will be normalized within the method.
-        
+
         ref : ndarray
             A 1D array representing the reference vector to which A is to be aligned. It will also be normalized.
 
@@ -288,7 +290,7 @@ class DefaultRunner(object):
         Parameters
         ----------
         *args : list of ndarrays
-            Arrays to be flattened and stacked. Each input array represents one dimension of the 
+            Arrays to be flattened and stacked. Each input array represents one dimension of the
             coordinates. All arrays must have the same shape.
 
         Returns
@@ -306,7 +308,7 @@ class BaryonifyShell(DefaultRunner):
     A class to apply baryonification to lightcone shells using a halo catalog.
 
     The `BaryonifyShell` class inherits from `DefaultRunner` and is designed to process a lightcone shell
-    by applying baryonification techniques to adjust the matter distribution. It uses a halo catalog to 
+    by applying baryonification techniques to adjust the matter distribution. It uses a halo catalog to
     determine the necessary adjustments based on halo properties, cosmological parameters, and a specified model.
 
     The input maps should be MASS maps rather than density maps. This is because the method uses
@@ -441,14 +443,14 @@ class BaryonifyShell(DefaultRunner):
         Raises
         ------
         AssertionError
-            If the sum of the new map values does not match the sum of the original map values, 
+            If the sum of the new map values does not match the sum of the original map values,
             indicating an error in pixel regridding.
-        
+
         Notes
         -----
         - This method assumes flat cosmologies for distance calculations.
         - A `ParamTabulatedProfile` model is required if any property keys (eg. `cdelta`) are used in the model.
-        - The method performs a quick check to ensure mass conservation by comparing the sum of the 
+        - The method performs a quick check to ensure mass conservation by comparing the sum of the
           new map with the original map.
         """
 
@@ -508,6 +510,7 @@ class BaryonifyShell(DefaultRunner):
             t_start, t_count, t_parent, t_vec, t_mass = self._tracers(cosmo, H, NSIDE, orig_map)
         else:
             t_count = None
+
 
         #The model's reader of pair displacements for the catalog's halos (table coordinates and checks computed once), if it
         #has one; otherwise its batched readout per chunk
@@ -691,10 +694,10 @@ class BaryonifyShell(DefaultRunner):
                 val  = np.empty(9 * pix.size)
 
                 count = np.zeros(c_bounds.size, dtype = np.int64)
-                nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos], c_R[halos] / c_chi[halos],
-                                          c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos], c_polar[halos], own, tot, u3d, Pnp,
-                                          c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize, _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL,
-                                          ang, x, y, z, idx, val, c_bounds, count)
+                nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos],
+                                          c_R[halos] / c_chi[halos], c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos],
+                                          c_polar[halos], own, tot, u3d, Pnp, c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize,
+                                          _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL, ang, x, y, z, idx, val, c_bounds, count)
 
                 #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own)
                 return _scatter_entries(idx, val, nd, c_bounds, count, npix) if n_threads > 1 else (idx[:nd], val[:nd], None)
@@ -708,13 +711,14 @@ class BaryonifyShell(DefaultRunner):
                 return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
 
             moved_all = _moved_pixels(pix_offsets)
+            bg_chunks = np.array_split(moved_all, max(1, int(np.ceil(moved_all.size / 250_000))))
 
             #The chunks' deposits are accumulated by threads (each a range of pixels), in chunk order
             with _adder(n_threads) as add:
                 for c_idx, c_val, c_st in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
                     if c_idx.size > 0: add(correction, c_idx, c_val, c_st)
 
-                for c_idx, c_val, c_st in self._run_chunks(chunk_background, np.array_split(moved_all, max(1, int(np.ceil(moved_all.size / 250_000))))):
+                for c_idx, c_val, c_st in self._run_chunks(chunk_background, bg_chunks):
                     if c_idx.size > 0: add(correction, c_idx, c_val, c_st)
 
 
@@ -752,6 +756,7 @@ class BaryonifyShell(DefaultRunner):
             t_level = np.rint(np.log2(t_count[t_parent]) / 2).astype(int) #count = 4^L
 
             def chunk_tracers(idx):
+                #The bilinear deposits of a chunk of displaced tracers on their level's grid (NSIDE * 2^L), mapped to the parent pixels
                 out = []
 
                 for L in sorted(set(self.tracer_levels) - {0}):
@@ -832,6 +837,7 @@ class BaryonifyShell(DefaultRunner):
             table[i] = np.log(np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1, S))
 
         def index(v, grid):
+            #Lower and upper node of v on the uniform grid, and the weight of the upper one (clamped)
             step = grid[1] - grid[0]
             t    = np.zeros(v.size) if step == 0 else np.clip((v - grid[0]) / step, 0, grid.size - 1 - 1e-9)
             i0   = t.astype(int)
@@ -1126,8 +1132,8 @@ class PaintProfilesAnisShell(DefaultRunner):
     """
 
 
-    def __init__(self, HaloLightConeCatalog, LightConeShell, epsilon_max, model, Tracer_model, Mtot_model, 
-                 background_val, global_tracer_fraction, 
+    def __init__(self, HaloLightConeCatalog, LightConeShell, epsilon_max, model, Tracer_model, Mtot_model,
+                 background_val, global_tracer_fraction,
                  mass_def = None,
                  include_pixel_size = False, use_ellipticity = False, verbose = True, n_jobs = 1):
         self.Tracer_model           = Tracer_model
@@ -1180,10 +1186,10 @@ class PaintProfilesAnisShell(DefaultRunner):
 
 
         #First we need to generate a model for the total mass distribution, according to the mass model
-        Mtot_map = PaintProfilesShell(HaloLightConeCatalog = self.HaloLightConeCatalog, 
-                                      LightconeShell = self.LightconeShell, 
-                                      epsilon_max = self.epsilon_max, model = self.Mtot_model, 
-                                      use_ellipticity = self.use_ellipticity, 
+        Mtot_map = PaintProfilesShell(HaloLightConeCatalog = self.HaloLightConeCatalog,
+                                      LightconeShell = self.LightconeShell,
+                                      epsilon_max = self.epsilon_max, model = self.Mtot_model,
+                                      use_ellipticity = self.use_ellipticity,
                                       include_pixel_size = True,
                                       mass_def = self.mass_def, verbose = self.verbose, n_jobs = self.n_jobs).process()
 
@@ -1257,10 +1263,10 @@ class PaintProfilesAnisShell(DefaultRunner):
         return new_map
 
 
+
 #=======================================================================================================================
 #Module helpers (compiled kernels, geometry and table utilities) used by the runners above
 #=======================================================================================================================
-
 
 def _los_neighbours(pos, reach, n_threads = 1):
     """
@@ -1292,12 +1298,14 @@ def _los_neighbours(pos, reach, n_threads = 1):
     out    = np.zeros(0, dtype = np.int64)
 
     def run(count, buf, ptr):
+        #The neighbours' numbers (count = True) or lists of the halos, split over the threads
         if n_threads == 1:
             _cell_neighbours(pos, reach, order, cstart, cell, dims, 0, n, count, buf, ptr)
             return
 
         with ThreadPoolExecutor(max_workers = n_threads) as pool:
-            fs = [pool.submit(_cell_neighbours, pos, reach, order, cstart, cell, dims, bounds[t], bounds[t + 1], count, buf, ptr) for t in range(n_threads)]
+            fs = [pool.submit(_cell_neighbours, pos, reach, order, cstart, cell, dims, bounds[t], bounds[t + 1], count, buf, ptr)
+                  for t in range(n_threads)]
             for f in fs: f.result()
 
     run(True, out, cnt)
@@ -1344,6 +1352,7 @@ def _shared_xi(profiles, xi):
     seen, changed = set(), []
 
     def walk(p):
+        #Every (sub-)profile below p, once
         if isinstance(p, (list, tuple, dict)):
             for v in (p.values() if isinstance(p, dict) else p): walk(v)
             return

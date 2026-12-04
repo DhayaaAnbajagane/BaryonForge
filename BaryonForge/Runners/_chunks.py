@@ -90,6 +90,7 @@ def _scatter_entries(index, values, n, bounds, count, size):
     n_buckets = bounds.size - 1
     inv       = n_buckets / size
     for b in range(n_buckets): count[b + 1] += count[b]
+
     oi, ov = np.empty(n, dtype = np.int64), np.empty(n)
     fill   = count[:n_buckets].copy()
 
@@ -106,6 +107,7 @@ def _bucket_entries(index, values, n_buckets, size):
     bounds = _bucket_bounds(n_buckets, size)
     count  = np.zeros(n_buckets + 1, dtype = np.int64)
     inv    = n_buckets / size
+
     for i in range(index.size): count[_bucket_of(index[i], bounds, n_buckets, inv) + 1] += 1
     return _scatter_entries(index, values, index.size, bounds, count, size)
 
@@ -129,8 +131,8 @@ def _bucket_rows(index, values, n_buckets, size):
 
     for i in range(index.size):
         b = _bucket_of(index[i], bounds, n_buckets, inv); bucket[i] = b; count[b + 1] += 1
-
     for b in range(n_buckets): count[b + 1] += count[b]
+
     oi, ov = np.empty(index.size, dtype = np.int64), np.empty(values.shape)
     fill   = count[:n_buckets].copy()
 
@@ -188,6 +190,8 @@ def _all_close_to_zero(values):
 
 @njit(nogil = True, cache = True)
 def _count_nonzero(values, lo, hi):
+    """The number of non-zero values[lo:hi]."""
+
     n = 0
 
     for i in range(lo, hi):
@@ -197,6 +201,8 @@ def _count_nonzero(values, lo, hi):
 
 @njit(nogil = True, cache = True)
 def _fill_nonzero(values, lo, hi, out, start):
+    """The indices of the non-zero values[lo:hi], written to out from position start."""
+
     for i in range(lo, hi):
         if values[i] != 0:
             out[start] = i
@@ -254,18 +260,22 @@ def _range_adder(n_threads, add_slice, add_range):
     pending = deque()
 
     def add(target, index, values, starts = None):
+        #each range's entries to its own queue (all of them scanned per range without starts)
         if starts is not None:
-            futures = [queues[t].submit(add_slice, target, index, values, starts[t], starts[t + 1]) for t in range(n_threads) if starts[t + 1] > starts[t]]
+            futures = [queues[t].submit(add_slice, target, index, values, starts[t], starts[t + 1])
+                       for t in range(n_threads) if starts[t + 1] > starts[t]]
         else:
             bounds  = np.linspace(0, target.shape[0], n_threads + 1).astype(np.int64)
             futures = [queues[t].submit(add_range, target, index, values, bounds[t], bounds[t + 1]) for t in range(n_threads)]
 
         pending.append(futures)
+
         while len(pending) > 2 * n_threads:
             for f in pending.popleft(): f.result()
 
     try:
         yield add
+
         for futures in pending:
             for f in futures: f.result()
     finally:
@@ -381,9 +391,20 @@ def _precompile():
 
     from numba import types as T
     f1, i1, f2, i8 = T.float64[::1], T.int64[::1], T.float64[:, ::1], T.int64
-    sigs = [(_add_at, (f1, i1, f1)), (_add_rows_at, (f2, i1, f2)), (_add_rows_at_range, (f2, i1, f2, i8, i8)), (_add_at_range, (f1, i1, f1, i8, i8)), (_add_at_slice, (f1, i1, f1, i8, i8)), (_bucket_entries, (i1, f1, i8, i8)), (_bucket_bounds, (i8, i8)), (_scatter_entries, (i1, f1, i8, i1, i1, i8)), (_bucket_rows, (i1, f2, i8, i8)), (_add_rows_at_slice, (f2, i1, f2, i8, i8)),
-            (_fill_zeros, (f1, i8, i8)), (_all_close_to_zero, (f1,)), (_count_nonzero, (f1, i8, i8)),
-            (_fill_nonzero, (f1, i8, i8, i1, i8))]
+    sigs = [(_add_at,             (f1, i1, f1)),
+            (_add_rows_at,        (f2, i1, f2)),
+            (_add_rows_at_range,  (f2, i1, f2, i8, i8)),
+            (_add_at_range,       (f1, i1, f1, i8, i8)),
+            (_add_at_slice,       (f1, i1, f1, i8, i8)),
+            (_bucket_entries,     (i1, f1, i8, i8)),
+            (_bucket_bounds,      (i8, i8)),
+            (_scatter_entries,    (i1, f1, i8, i1, i1, i8)),
+            (_bucket_rows,        (i1, f2, i8, i8)),
+            (_add_rows_at_slice,  (f2, i1, f2, i8, i8)),
+            (_fill_zeros,         (f1, i8, i8)),
+            (_all_close_to_zero,  (f1,)),
+            (_count_nonzero,      (f1, i8, i8)),
+            (_fill_nonzero,       (f1, i8, i8, i1, i8))]
 
     for f, s in sigs:
         try: f.compile(s)

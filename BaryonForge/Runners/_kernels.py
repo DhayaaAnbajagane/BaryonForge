@@ -33,7 +33,9 @@ _PIO4     = 7.85398163397448309616E-1   #(the inline elementary functions)
 _MOREBITS = 6.123233995736765886130E-17
 
 
+#=======================================================================================================================
 #Kernels of the runners: pixel geometry of the pairs, the displacement of a pixel, the whole-pixel transport
+#=======================================================================================================================
 
 
 @njit(nogil = True, cache = True)
@@ -192,8 +194,8 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
 
     This function modifies a HEALPix map (`hmap`) by redistributing pixel values
     from displaced pixels (`parent_pix_vals`) to their corresponding positions
-    in the original grid. Each displaced pixel's value contributes to four 
-    neighboring pixels, determined by `child_pix`, with contributions weighted 
+    in the original grid. Each displaced pixel's value contributes to four
+    neighboring pixels, determined by `child_pix`, with contributions weighted
     by `child_weights`.
 
     Parameters
@@ -207,13 +209,13 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
         to be re-assigned to the original map grid.
 
     child_pix : ndarray of shape (N, 4)
-        A 2D array where N is the number of displaced pixels. Each row contains the 
-        indices of the four pixels in `hmap` to which the corresponding displaced 
+        A 2D array where N is the number of displaced pixels. Each row contains the
+        indices of the four pixels in `hmap` to which the corresponding displaced
         pixel contributes.
 
     child_weights : ndarray of shape (N, 4)
-        A 2D array where N is the number of displaced pixels. Each row contains the 
-        weights of the contributions of the corresponding displaced pixel to the four 
+        A 2D array where N is the number of displaced pixels. Each row contains the
+        weights of the contributions of the corresponding displaced pixel to the four
         pixels in `hmap`. The weights should sum to 1 for each displaced pixel.
 
     Returns
@@ -226,7 +228,7 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
     -----
     - This function utilizes Numba's `@njit` decorator for just-in-time compilation,
       optimizing performance.
-    - The `child_pix` and `child_weights` arrays can be obtained using 
+    - The `child_pix` and `child_weights` arrays can be obtained using
       `hp.interp_values()` from the HEALPix library.
     - The code runs this function once before import so that it's already compiled and
       ready for the njit speedup
@@ -254,7 +256,9 @@ def _moved_pixels(offsets):
     return out
 
 
+#=======================================================================================================================
 #Kernels of BaryonifyShell's model correction: the per-chunk correction, the halos near each in 3D, the background term, tables
+#=======================================================================================================================
 
 
 @njit(nogil = True, cache = True)
@@ -324,8 +328,10 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             vec[j, 0], vec[j, 1], vec[j, 2] = px[j], py[j], pz[j]   #the pixel centre and its angle from the halo (_pair_vectors)
             lx         = np.log(max(ang[j] * xr[h], 1e-3))
             k0, k1, f2 = _axis_weight(lnxg, lx)
-            v  = ((1 - fM) * ((1 - fz) * ((1 - f2) * tab1h[iM, iz, k0] + f2 * tab1h[iM, iz, k1]) + fz * ((1 - f2) * tab1h[iM, iz1, k0] + f2 * tab1h[iM, iz1, k1])) +
-                  fM * ((1 - fz) * ((1 - f2) * tab1h[iM1, iz, k0] + f2 * tab1h[iM1, iz, k1]) + fz * ((1 - f2) * tab1h[iM1, iz1, k0] + f2 * tab1h[iM1, iz1, k1])))
+            v  = ((1 - fM) * ((1 - fz) * ((1 - f2) * tab1h[iM, iz, k0] + f2 * tab1h[iM, iz, k1])
+                              + fz * ((1 - f2) * tab1h[iM, iz1, k0] + f2 * tab1h[iM, iz1, k1]))
+                  + fM * ((1 - fz) * ((1 - f2) * tab1h[iM1, iz, k0] + f2 * tab1h[iM1, iz, k1])
+                          + fz * ((1 - f2) * tab1h[iM1, iz1, k0] + f2 * tab1h[iM1, iz1, k1])))
 
             p1 = np.exp(v) * unit[h]
             w  = p1 / (p1 + c_bkg)
@@ -545,7 +551,9 @@ def _table_at_x(tab, lnMg, zg, lnxg, lnM, zc, lx, out):
         out[n] = np.exp(v)
 
 
+#=======================================================================================================================
 #The correction's internals: the polar quadrature (rings, arc fractions, pixel geometry), the divergence of u, deposits
+#=======================================================================================================================
 
 
 @njit(nogil = True, cache = True)
@@ -914,7 +922,9 @@ def _axis_weight(g, x):
     return i, min(i + 1, g.size - 1), t - i
 
 
+#=======================================================================================================================
 #HEALPix (RING) geometry: ports of healpix_cxx's T_Healpix_Base
+#=======================================================================================================================
 
 
 @njit(nogil = True, cache = True)
@@ -1172,11 +1182,15 @@ def hp_query_disc(nside, vx, vy, vz, radius, out, write):
 
 @njit(nogil = True, cache = True)
 def _isqrt(v):
+    """Integer square root of v (healpix_cxx isqrt)."""
+
     return np.int64(np.sqrt(v + 0.5))
 
 
 @njit(nogil = True, cache = True)
 def _ring2xyf(nside, pix):
+    """The (ix, iy, face) of RING pixel pix (healpix_cxx ring2xyf)."""
+
     npix = 12 * nside * nside
     ncap = 2 * nside * (nside - 1)
     nl2  = 2 * nside
@@ -1217,6 +1231,8 @@ def _ring2xyf(nside, pix):
 
 @njit(nogil = True, cache = True)
 def _xyf2ring(nside, ix, iy, face):
+    """The RING pixel of (ix, iy, face) (healpix_cxx xyf2ring)."""
+
     npix = 12 * nside * nside
     ncap = 2 * nside * (nside - 1)
     nl4  = 4 * nside
@@ -1239,6 +1255,9 @@ def _xyf2ring(nside, ix, iy, face):
 
 @njit(nogil = True, cache = True)
 def _xyf2vec(x, y, face, fast):
+    """Unit vector of the point (x, y) (continuous coordinates) of face `face` (healpix_cxx xyf2loc, loc2vec); fast: the inline
+    sin / cos (`_sincos_c`) instead of libm's."""
+
     jr            = _JRLL[face] - x - y
     sth, have_sth = 0.0, False
 
@@ -1298,6 +1317,8 @@ def _ring_info(nside, ring):
 
 @njit(nogil = True, cache = True)
 def _ring_z(nside, ring):
+    """z = cos(theta) of the centres of ring `ring` (healpix_cxx ring2z)."""
+
     fact2 = 4.0 / (12 * nside * nside)
     fact1 = (nside << 1) * fact2
     if ring < nside: return 1 - ring * ring * fact2
@@ -1309,6 +1330,8 @@ def _ring_z(nside, ring):
 
 @njit(nogil = True, cache = True)
 def _ring_above(nside, z):
+    """The ring just north of z = cos(theta) (healpix_cxx ring_above)."""
+
     az = abs(z)
     if az <= 2.0 / 3.0: return np.int64(nside * (2 - 1.5 * z))
     iring = np.int64(nside * np.sqrt(3 * (1 - az)))
@@ -1325,12 +1348,16 @@ def _ring_small(nside, ring):
     return 12 * nside * nside - 2 * m * (m + 1), 4 * m, True
 
 
+#=======================================================================================================================
 #Elementary functions inlined in the correction's kernels (Cephes' approximations, within ~1 ulp of libm's): their calls are a
 #large part of the per-pair cost. Not used where results must equal healpy's (pixel centres, query_disc, whole pixels)
+#=======================================================================================================================
 
 
 @njit(nogil = True, cache = True, inline = 'always')
 def _asin_c(x):
+    """arcsin (Cephes asin)."""
+
     a = abs(x)
 
     if a > 0.625:
@@ -1361,6 +1388,8 @@ def _asin_c(x):
 
 @njit(nogil = True, cache = True, inline = 'always')
 def _acos_c(x):
+    """arccos (Cephes acos, from `_asin_c`)."""
+
     if x > 0.5: return 2.0 * _asin_c(np.sqrt(0.5 - 0.5 * x))
     z = _PIO4 - _asin_c(x)
     z = z + _MOREBITS
@@ -1369,6 +1398,8 @@ def _acos_c(x):
 
 @njit(nogil = True, cache = True, inline = 'always')
 def _atan_c(x):
+    """arctan (Cephes atan)."""
+
     a = abs(x)
 
     if a > 2.41421356237309504880:
@@ -1395,6 +1426,8 @@ def _atan_c(x):
 
 @njit(nogil = True, cache = True, inline = 'always')
 def _atan2_c(y, x):
+    """atan2(y, x), from `_atan_c`."""
+
     if x == 0.0:
         if y > 0: return 1.57079632679489661923
         if y < 0: return -1.57079632679489661923
