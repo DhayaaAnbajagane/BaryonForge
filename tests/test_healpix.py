@@ -17,7 +17,8 @@ Test index:
     test_subpixel_tracer_levels_structure: checks configurable rings/levels (eg. 64 / 16 / 4 tracers) and validation.
     test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
-    test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
+    test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs, at both cross
+        levels, and that both levels agree exactly for an isolated halo (no motion by other halos).
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
     test_los_neighbours: checks the 3D neighbour lists of the line-of-sight cross term.
     test_los_pairs: checks the (pair, 3D-neighbour) combinations covering each pixel, and their order per pair.
@@ -541,7 +542,8 @@ def test_model_correction_recovers_exact_model_halo():
 def test_cross_term_conserves_mass():
     #The cross term and the background's whole-pixel terms are mass conserving, so the net mass of the correction of a
     #pair of overlapping halos is the sum of the halos' own terms, each as if alone (on the same map: same units and
-    #background), both for a pair near each other in 3D and for one that only overlaps on the sky
+    #background), both for a pair near each other in 3D and for one that only overlaps on the sky; for both cross terms
+    #(first order, correction_cross_level 0, and sub-pixel, 2), which agree exactly for an isolated halo (u = 0)
     cosmo  = _cosmology()
     params = bfg.utils.build_cosmodict(cosmo)
     NSIDE, M, z_h = 256, 1e15, 0.3
@@ -571,10 +573,13 @@ def test_cross_term_conserves_mass():
             R = bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True, correction_level=2, **kw)
             out = R.process()
         assert np.isfinite(out).all()
-        return R.correction_net_mass
-    for zs in ([z_h, z_h], [0.285, 0.315]):                                #near in 3D; ~110 Mpc apart along the line of sight
-        pair = run([0, 1], zs)
-        assert abs(pair - run([0], zs) - run([1], zs)) < 1e-9 * dmo.sum()
+        return R.correction_net_mass, out
+    for lvl in (0, 2):
+        for zs in ([z_h, z_h], [0.285, 0.315]):                            #near in 3D; ~110 Mpc apart along the line of sight
+            pair = run([0, 1], zs, correction_cross_level = lvl)[0]
+            assert abs(pair - run([0], zs, correction_cross_level = lvl)[0] - run([1], zs, correction_cross_level = lvl)[0]) < 1e-9 * dmo.sum()
+    np.testing.assert_allclose(run([0], [z_h, z_h], correction_cross_level = 2)[1], run([0], [z_h, z_h], correction_cross_level = 0)[1],
+                               rtol = 1e-12, atol = 1e-12 * dmo.max())
 
 
 def test_displacement_pairs_match_batch():

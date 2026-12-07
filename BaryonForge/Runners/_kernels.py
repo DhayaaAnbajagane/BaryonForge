@@ -257,13 +257,14 @@ def _moved_pixels(offsets):
 
 
 #=======================================================================================================================
-#Kernels of BaryonifyShell's model correction: the per-chunk correction, the halos near each in 3D, the background term, tables
+#Kernels of BaryonifyShell's model correction: the per-chunk correction, 
+#the halos near each in 3D, the background term, tables
 #=======================================================================================================================
 
 
 @njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, u3d, Pnp, cum, tab1h,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, ang, px, py, pz, idx, val, bounds, count):
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, translate, ang, px, py, pz, idx, val, bounds, count):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
@@ -272,7 +273,8 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     u (ownership-weighted u3d and tot - own, with the one-halo table tab1h at the pixel centre), the divergence of u, and the 9
     deposits of each pair: its pixel (Pb - c_bkg + dQ), the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the
     4 weights), and by the total offset (-P1 times the weights). The translation and compression of the cross term are skipped
-    for pixels with less than ctol of the halo's one-halo mass. The non-zero deposits are written, in this order, to idx, val
+    for pixels with less than ctol of the halo's one-halo mass, and for all pixels if not `translate` (the cores' motion by the
+    other halos then added by BaryonifyShell at sub-pixel level). The non-zero deposits are written, in this order, to idx, val
     (size 9 per pair), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads'
     ranges; not counted for a single range); returns their number.
     """
@@ -390,6 +392,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
         sdq, sq0 = 0.0, 0.0
 
         for jj in range(m):
+            if not translate: dQ[jj] = 0.0; continue
             div    = _lsq_divergence(nside, pix, a, b, a + jj, vec, u, nb) if abs(P[3, jj]) > max(ctol, 1e-10) * q0h else 0.0
             dQ[jj] = P[4, jj] - P[3, jj] - P[3, jj] * div
             sdq   += dQ[jj]
