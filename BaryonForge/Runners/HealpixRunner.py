@@ -16,7 +16,7 @@ from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries
                       _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors, _background_deposits,
-                       _cell_neighbours, _moved_pixels, _table_at_x)
+                       _cell_neighbours, _moved_pixels, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits)
 
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
@@ -642,6 +642,8 @@ class BaryonifyShell(DefaultRunner):
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
             c_rings = _ring_tables(NSIDE)
+            c_rings_f = _ring_tables(NSIDE << self.correction_cross_level) if self.correction_cross_level > 0 else None   #the children's (sub-pixel cross term)
+            c_lnM   = np.log(H['M'])
 
             c_hvec   = np.ascontiguousarray(H['vec'])
             c_radius = np.ascontiguousarray(H['radius'], dtype = float)
@@ -723,26 +725,22 @@ class BaryonifyShell(DefaultRunner):
                     #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
                     sel = np.flatnonzero(incut & (ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]))
                     if sel.size > 0:
-                        n_ch       = 4**self.correction_cross_level; nf = NSIDE * 2**self.correction_cross_level
-                        child      = (hp.ring2nest(NSIDE, pix[sel])[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                        cx, cy, cz = [np.ascontiguousarray(v) for v in hp.pix2vec(nf, child, nest = True)]
-                        rep        = np.repeat(sel, n_ch)
-                        sub        = (child[:, None] * 16 + np.arange(16)[None, :]).ravel()   #each child's mass from its 16 sub-pixels
-                        sx, sy, sz = [np.ascontiguousarray(v) for v in hp.pix2vec(4 * nf, sub, nest = True)]
-                        ms         = np.empty(sub.size)
-                        _table_at_centres(tabs[2], lnMg, zg, lnxg, H['vec'], np.log(H['M']), c_zc, c_chi / c_R, c_unit / (16 * n_ch),
-                                          np.repeat(hidx[rep], 16), sx, sy, sz, ms)
-                        m    = ms.reshape(-1, 16).sum(axis = 1)
-                        o_c  = offsets(halos, hid[rep], cx, cy, cz)
+                        lvl, n_ch  = self.correction_cross_level, 4**self.correction_cross_level
+                        n_c        = sel.size * n_ch
+                        cring      = np.empty(n_c, dtype = np.int64)
+                        cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
+                        _subpixel_children(NSIDE, lvl, pix, sel, cx, cy, cz, cring)
 
-                        def land(off):
-                            #bilinear deposit at the children's level (as the map's at the pixels'), summed into the parent pixels
-                            th, ph = hp.vec2ang(np.stack([cx + off[:, 0], cy + off[:, 1], cz + off[:, 2]], axis = 1))
-                            fp, fw = hp.get_interp_weights(nf, th, ph)
-                            return hp.nest2ring(NSIDE, hp.ring2nest(nf, fp.T.ravel()) // n_ch), (fw.T * m[:, None]).ravel()
+                        #each child's mass from its 16 sub-pixels, and its own offset (the halo's displacement at the child)
+                        rep = np.repeat(sel, n_ch)
+                        m   = np.empty(n_c)
+                        _subpixel_masses(NSIDE << lvl, cring, hidx[rep], tabs[2], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R,
+                                         c_unit / n_ch, m)
+                        o_c = offsets(halos, hid[rep], cx, cy, cz)
 
-                        (p_t, w_t), (p_o, w_o) = land(o_c + (tot - own)[rep]), land(o_c)
-                        e_idx    = np.concatenate([p_t, p_o]); e_val = np.concatenate([w_t, -w_o])
+                        e_idx, e_val = np.empty(8 * n_c, dtype = np.int64), np.empty(8 * n_c)
+                        _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), np.ascontiguousarray((tot - own)[rep]),
+                                           m, *c_rings_f, e_idx, e_val)
                         idx, val = np.concatenate([idx[:nd], e_idx]), np.concatenate([val[:nd], e_val]); nd = idx.size
                         if n_threads > 1: np.add.at(count, np.searchsorted(c_bounds, e_idx, side = 'right'), 1)
 

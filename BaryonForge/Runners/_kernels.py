@@ -426,6 +426,75 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
 
 
 @njit(nogil = True, cache = True)
+def _subpixel_children(nside, level, pix, sel, cx, cy, cz, cring):
+    """The 4^level children of the pixels pix[sel] (RING), each pixel's children contiguous: their RING index at nside 2^level (cring)
+    and centre unit vector (cx, cy, cz)."""
+
+    n2 = 1 << level
+    nf = nside * n2
+    k  = 0
+
+    for j in sel:
+        ix, iy, f = _ring2xyf(nside, pix[j])
+        for a in range(n2):
+            for b in range(n2):
+                c        = _xyf2ring(nf, ix * n2 + a, iy * n2 + b, f)
+                cring[k] = c
+                cx[k], cy[k], cz[k] = hp_pix2vec(nf, c)
+                k += 1
+
+
+@njit(nogil = True, cache = True)
+def _subpixel_masses(nf, cring, hc, tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit, out):
+    """The one-halo mass of each child (RING cring at nf, of halo hc): the log-profile table (as _table_at_centres) at its 4 x 4 sub-pixels
+    (nside 4 nf), averaged, times unit[h]."""
+
+    n4 = 4 * nf
+
+    for n in range(cring.size):
+        h          = hc[n]
+        ix, iy, f  = _ring2xyf(nf, cring[n])
+        i0, i1, f0 = _axis_weight(lnMg, lnM[h])
+        j0, j1, f1 = _axis_weight(zg, zc[h])
+        s          = 0.0
+
+        for a in range(4):
+            for b in range(4):
+                x, y, z    = hp_pix2vec(n4, _xyf2ring(n4, 4 * ix + a, 4 * iy + b, f))
+                cg         = min(max(x * vec[h, 0] + y * vec[h, 1] + z * vec[h, 2], -1.0), 1.0)
+                k0, k1, f2 = _axis_weight(lnxg, np.log(max(np.arccos(cg) * xr[h], 1e-3)))
+                v  = ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +
+                      f0 * ((1 - f1) * ((1 - f2) * tab[i1, j0, k0] + f2 * tab[i1, j0, k1]) + f1 * ((1 - f2) * tab[i1, j1, k0] + f2 * tab[i1, j1, k1])))
+                s += np.exp(v)
+
+        out[n] = s / 16 * unit[h]
+
+
+@njit(nogil = True, cache = True)
+def _subpixel_deposits(nside, level, cring, cx, cy, cz, own, u, m, rt0, rt1, rt2, rt3, idx, val):
+    """The sub-pixel cross term's deposits, 8 per child: + its mass m deposited bilinearly at the children's NSIDE (_deposit_weights, ring
+    tables rt* of nside 2^level) with its own offset + u, - with its own offset; each into the parent pixel (RING, nside) of the landing pixel."""
+
+    n2     = 1 << level
+    nf     = nside * n2
+    cp, cw = np.empty(4, dtype = np.int64), np.empty(4)
+    off    = np.empty(3)
+    k      = 0
+
+    for n in range(cring.size):
+        for t in range(2):
+            sgn = 1.0 if t == 0 else -1.0
+            for d in range(3): off[d] = own[n, d] + (u[n, d] if t == 0 else 0.0)
+
+            _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], off, rt0, rt1, rt2, rt3, cp, cw)
+            for q in range(4):
+                gx, gy, gf = _ring2xyf(nf, cp[q])
+                idx[k]     = _xyf2ring(nside, gx // n2, gy // n2, gf)
+                val[k]     = sgn * m[n] * cw[q]
+                k += 1
+
+
+@njit(nogil = True, cache = True)
 def _los_pairs(x, y, z, hidx, los_ptr, los_k, hvec, radius, cosr):
     """The (pair, halo) combinations of each pair n with the halos k near its halo in 3D (los_k[los_ptr[h]:los_ptr[h + 1]]) whose
     cutout covers the pair's pixel (angle < radius[k]; cosr = cos(radius)). Returns the pair and the halo of each: per run of
