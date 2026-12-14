@@ -582,6 +582,45 @@ def test_cross_term_conserves_mass():
                                rtol = 1e-12, atol = 1e-12 * dmo.max())
 
 
+def test_cross_term_los_weighting():
+    #A pair overlapping on the sky. Far apart along the line of sight (beyond each other's cutout), each halo should change only its own
+    #surroundings, so the pair's change should be the sum of the single halos' changes: the line-of-sight weighting of the sub-pixel
+    #cross term (correction_cross_u3d) must make that non-additivity smaller than u = u_2D does. For 3D neighbours it changes nothing.
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE, M, z_h = 256, 1e15, 0.3
+    z_lo, z_hi    = 0.28, 0.32
+    chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
+    chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
+    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - 2*M) / (4*np.pi*chi_h**2)
+    DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(2.5, floor)
+    DMO.DarkMatter = FloorGaussian(1.5, 0.0)
+    for P in (DMO, DMB, DMO.DarkMatter): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+    Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+    Disp.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                            R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
+    ras  = [30.0, 30.0 + np.degrees(1.5 / chi_h)]                          #1.5 Mpc apart on the sky: overlapping cores
+    vec  = np.stack(hp.pix2vec(NSIDE, np.arange(hp.nside2npix(NSIDE))), axis = 1)
+    def halo_map(idx):
+        m = np.full(vec.shape[0], floor * (4*np.pi/vec.shape[0]) * chi_h**2)
+        for i in idx:
+            R  = np.arccos(np.clip(vec @ hp.ang2vec(ras[i], 10.0, lonlat=True), -1, 1)) * chi_h
+            m += M / (2*np.pi*1.5**2) * np.exp(-R**2/2/1.5**2) * (4*np.pi/vec.shape[0]) * chi_h**2
+        return m
+    def change(idx, zs, **kw):
+        dmo   = halo_map(idx)
+        cat   = bfg.HaloLightConeCatalog([ras[i] for i in idx], [10.0] * len(idx), [M] * len(idx), [zs[i] for i in idx], params.copy())
+        shell = bfg.LightconeShell(map=dmo, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True, correction_level=2, **kw).process() - dmo
+    far, near = [0.285, 0.315], [z_h, z_h]                                 #~110 Mpc apart along the line of sight; 3D neighbours
+    N = {u3: change([0, 1], far, correction_cross_u3d = u3) - change([0], far) - change([1], far) for u3 in (False, True)}
+    assert np.sqrt((N[True]**2).sum()) < 0.5 * np.sqrt((N[False]**2).sum())
+    np.testing.assert_allclose(change([0, 1], near, correction_cross_u3d = True), change([0, 1], near, correction_cross_u3d = False), rtol = 0, atol = 1e-12 * M)
+
+
 def test_displacement_pairs_match_batch():
     #The model's pair reader (table coordinates once per catalog, one kernel per call) gives exactly the batched readout,
     #including radii at 0 and beyond the cutoff, and BaryonifyShell gives the same map with it as with the batched readout

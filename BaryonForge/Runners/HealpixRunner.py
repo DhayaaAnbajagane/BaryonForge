@@ -392,7 +392,8 @@ class BaryonifyShell(DefaultRunner):
     correction_cross_u3d : bool, optional
         With correction_cross_level > 0: u of the cores' children is w u_3D + (1 - w) u_2D, as in the first-order term (the
         halo's one-halo share w of the pixel mass moved only by the halos near it in 3D, the rest by all the halos covering the
-        pixel in projection), instead of u_2D. Default False.
+        pixel in projection), instead of u_2D: cores overlapping only on the sky, far apart along the line of sight, do not
+        move each other, while 3D neighbours are unchanged. Default True.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -409,7 +410,7 @@ class BaryonifyShell(DefaultRunner):
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, subpixel_tracers = False, tracer_profile = None,
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3,
-                 correction_cross_level = 2, correction_cross_u3d = False):
+                 correction_cross_level = 2, correction_cross_u3d = True):
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
         self.subpixel_tracers = subpixel_tracers
