@@ -394,6 +394,13 @@ class BaryonifyShell(DefaultRunner):
         halo's one-halo share w of the pixel mass moved only by the halos near it in 3D, the rest by all the halos covering the
         pixel in projection), instead of u_2D: cores overlapping only on the sky, far apart along the line of sight, do not
         move each other, while 3D neighbours are unchanged. Default True.
+    correction_cross_model3d : object, optional
+        The 3D displacement model (eg. a `Baryonification3D` of the same DMO and DMB profiles) for u_3D: each 3D neighbour
+        moves the core by its 3D displacement at their 3D separation (the core point at its own halo's distance), projected
+        on the sky, as the 3D baryonification does, and not at all beyond the neighbour's cutout. If None, u_3D uses the 2D
+        model's displacement at the projected separation: that displacement is the average over the whole column, so a
+        3D neighbour's push on a core is underestimated (on average several times for the cores of other halos), and the
+        cores are moved too little in the mean. Default None.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -410,7 +417,7 @@ class BaryonifyShell(DefaultRunner):
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, subpixel_tracers = False, tracer_profile = None,
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3,
-                 correction_cross_level = 2, correction_cross_u3d = True):
+                 correction_cross_level = 2, correction_cross_u3d = True, correction_cross_model3d = None):
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
         self.subpixel_tracers = subpixel_tracers
@@ -422,6 +429,7 @@ class BaryonifyShell(DefaultRunner):
         self.correction_level   = int(correction_level)
         self.correction_cross_level = int(correction_cross_level)
         self.correction_cross_u3d   = bool(correction_cross_u3d)
+        self.correction_cross_model3d = correction_cross_model3d
 
         if model_correction:
             if subpixel_tracers:
@@ -550,6 +558,27 @@ class BaryonifyShell(DefaultRunner):
             #Now convert the 3D offset (disp along diff/r_sep, set to 0 if it is weird) into a shift in the
             #unit vector of the pixel: the unit vector of the new position minus the original unit vector
             return _unit_vector_shift(x, y, z, hid, hvec, D, r_sep, np.asarray(disp, dtype = float))
+
+        #The cross term's 3D displacement model (correction_cross_model3d), its pair reader as for the model
+        model3d = self.correction_cross_model3d
+        if model3d is not None:
+            pairs3 = _batch_method(model3d, '_displacement_pairs', 'displacement', '_displacement', '_readout')
+            read3  = None if pairs3 is None else pairs3(H['M'], H['a'], **{k : H['other'][k] for k in _check_p_keys(model3d)})
+
+        def offsets3d(halos, hid, dist, x, y, z):
+            #3D displacements by the halos `halos[hid]` of the points at physical distance `dist` along (x, y, z): the 3D model's
+            #displacement at the 3D separation (0 beyond the halo's cutout), along it, as a shift of the point's unit vector
+            hvec, D, a = H['vec'][halos][hid], H['D'][halos][hid], H['a'][halos][hid]
+            v     = np.stack([x, y, z], axis = 1)
+            diff  = v * dist[:, None] - hvec * D[:, None]
+            r_sep = np.sqrt(np.sum(diff**2, axis = 1))
+
+            if read3 is not None: disp = read3(r_sep/a, hid, halos) * a
+            else:                 disp = self._evaluate(model3d, 'displacement', cosmo, r_sep/a, hid, halos, H) * a
+            disp  = np.where(r_sep < H['radius'][halos][hid] * D, np.asarray(disp, dtype = float), 0.0)
+
+            new   = v * dist[:, None] + (disp / np.where(r_sep > 0, r_sep, np.inf))[:, None] * diff
+            return new / np.sqrt(np.sum(new**2, axis = 1))[:, None] - v
 
         def chunk_offsets(halos):
             #If there are less than 4 pixels in a cutout, use the 4 nearest pixels
@@ -692,7 +721,8 @@ class BaryonifyShell(DefaultRunner):
 
                 if rp.size:
                     uk, ik = np.unique(ks, return_inverse = True)
-                    _add_rows_at(u3d, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
+                    if model3d is not None: _add_rows_at(u3d, rp, offsets3d(uk, ik, H['D'][hidx[rp]], x[rp], y[rp], z[rp]))
+                    else:                   _add_rows_at(u3d, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
 
                 #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1, Q0, Qu) from sub-pixel samples,
                 #correction_level of them within correction_epsilon R200c, else the centre

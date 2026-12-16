@@ -621,6 +621,43 @@ def test_cross_term_los_weighting():
     np.testing.assert_allclose(change([0, 1], near, correction_cross_u3d = True), change([0, 1], near, correction_cross_u3d = False), rtol = 0, atol = 1e-12 * M)
 
 
+def test_cross_term_model3d_push():
+    #correction_cross_model3d: a 3D neighbour moves the core by the 3D model's displacement at their 3D separation. With the 2D model
+    #standing in for the 3D one, a pair at the same distance (3D separation = projected separation) gives the 2D u_3D map; a pair beyond
+    #the cutout along the line of sight is not moved either way; a pair within the cutout but offset along the line of sight is moved
+    #differently (displacement at the larger 3D separation)
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE, M, z_h = 256, 1e15, 0.3
+    z_lo, z_hi    = 0.28, 0.32
+    chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
+    chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
+    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - 2*M) / (4*np.pi*chi_h**2)
+    DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(2.5, floor)
+    DMO.DarkMatter = FloorGaussian(1.5, 0.0)
+    for P in (DMO, DMB, DMO.DarkMatter): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+    Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+    Disp.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                            R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
+    ras  = [30.0, 30.0 + np.degrees(1.5 / chi_h)]
+    vec  = np.stack(hp.pix2vec(NSIDE, np.arange(hp.nside2npix(NSIDE))), axis = 1)
+    dmo  = np.full(vec.shape[0], floor * (4*np.pi/vec.shape[0]) * chi_h**2)
+    for ra in ras:
+        R    = np.arccos(np.clip(vec @ hp.ang2vec(ra, 10.0, lonlat=True), -1, 1)) * chi_h
+        dmo += M / (2*np.pi*1.5**2) * np.exp(-R**2/2/1.5**2) * (4*np.pi/vec.shape[0]) * chi_h**2
+    def run(zs, **kw):
+        cat   = bfg.HaloLightConeCatalog(ras, [10.0, 10.0], [M, M], zs, params.copy())
+        shell = bfg.LightconeShell(map=dmo, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True, correction_level=2, **kw).process()
+    z_off = 1/ccl.scale_factor_of_chi(cosmo, chi_h + 3.0) - 1                    #3 Mpc behind: within the cutout
+    for zs in ([z_h, z_h], [0.285, 0.315]):
+        np.testing.assert_allclose(run(zs, correction_cross_model3d = Disp), run(zs), rtol = 0, atol = 1e-9 * M)
+    assert np.abs(run([z_h, z_off], correction_cross_model3d = Disp) - run([z_h, z_off])).max() > 1e-6 * M
+
+
 def test_displacement_pairs_match_batch():
     #The model's pair reader (table coordinates once per catalog, one kernel per call) gives exactly the batched readout,
     #including radii at 0 and beyond the cutoff, and BaryonifyShell gives the same map with it as with the batched readout
