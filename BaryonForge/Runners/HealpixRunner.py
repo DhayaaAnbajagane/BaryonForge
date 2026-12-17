@@ -401,6 +401,16 @@ class BaryonifyShell(DefaultRunner):
         model's displacement at the projected separation: that displacement is the average over the whole column, so a
         3D neighbour's push on a core is underestimated (on average several times for the cores of other halos), and the
         cores are moved too little in the mean. Default None.
+    correction_cross_share : bool, optional
+        With correction_cross_u3d and the sub-pixel cross term: True, u of the core's one-halo mass is w u_3D + (1 - w) u_2D with w
+        = P1 / (P1 + b) (its share of the pixel mass); False, w = 1: the whole one-halo mass follows u_3D (the background column is
+        moved by the map's transport, outside the cross term). Default True.
+    correction_cross_los : int, optional
+        With `correction_cross_model3d` and the sub-pixel cross term: the 3D push of the 3D neighbours is evaluated per child (rather
+        than at the pixel centre) and at `correction_cross_los` depths along the line of sight (an even number): each child's one-halo
+        mass is split into that many equal-mass parts at the depths of the halo's 3D one-halo profile (model.DMO.DarkMatter) at the
+        child's projected radius, each moved by the push at its own 3D position. This follows the stretching of a core by a close
+        neighbour, whose push varies across it. 0: one push per pixel (at the halo's distance). Default 0.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -417,7 +427,8 @@ class BaryonifyShell(DefaultRunner):
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, subpixel_tracers = False, tracer_profile = None,
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3,
-                 correction_cross_level = 2, correction_cross_u3d = True, correction_cross_model3d = None):
+                 correction_cross_level = 2, correction_cross_u3d = True, correction_cross_model3d = None, correction_cross_los = 0,
+                 correction_cross_share = True):
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
         self.subpixel_tracers = subpixel_tracers
@@ -430,6 +441,10 @@ class BaryonifyShell(DefaultRunner):
         self.correction_cross_level = int(correction_cross_level)
         self.correction_cross_u3d   = bool(correction_cross_u3d)
         self.correction_cross_model3d = correction_cross_model3d
+        self.correction_cross_los     = int(correction_cross_los)
+        self.correction_cross_share   = bool(correction_cross_share)
+        if self.correction_cross_los % 2:
+            raise ValueError("correction_cross_los must be even (depths in front of and behind the halo).")
 
         if model_correction:
             if subpixel_tracers:
@@ -680,6 +695,31 @@ class BaryonifyShell(DefaultRunner):
             c_rings_f = _ring_tables(NSIDE << self.correction_cross_level) if self.correction_cross_level > 0 else None   #the children's (sub-pixel cross term)
             c_lnM   = np.log(H['M'])
 
+            #correction_cross_los: the depths (in R200c, signed) of nL equal-mass parts of the one-halo profile along the line of sight
+            #at projected radius x R200c, on a grid of (log M, x) at the catalog's mean scale factor; read bilinearly per child
+            nL = self.correction_cross_los if (self.correction_cross_u3d and model3d is not None and self.correction_cross_level > 0) else 0
+            if nL > 0:
+                a_m   = float(np.mean(H['a']))
+                lnMq  = np.linspace(c_lnM.min() - 1e-3, c_lnM.max() + 1e-3, 16)
+                xq    = np.linspace(0.0, 1.2 * self.correction_epsilon, 31)
+                yg    = np.concatenate([[0.0], np.geomspace(1e-4, self.epsilon_max, 400)])
+                qs    = (np.arange(nL // 2) + 0.5) / (nL // 2)
+                Ty    = np.zeros((lnMq.size, xq.size, nL // 2))
+                Rq    = _halo_radius(self.mass_def, cosmo, np.exp(lnMq), np.full(lnMq.shape, a_m)) / a_m
+                for i in range(lnMq.size):
+                    for k in range(xq.size):
+                        r   = np.maximum(np.sqrt(xq[k]**2 + yg**2), 1e-4) * Rq[i]                #a cusp at r = 0 kept finite
+                        rho = np.nan_to_num(np.asarray(self.model.DMO.DarkMatter.real(cosmo, r, np.exp(lnMq[i]), a_m), dtype = float).ravel())
+                        cum = np.concatenate([[0.0], np.cumsum(0.5 * (rho[1:] + rho[:-1]) * np.diff(yg))])
+                        Ty[i, k] = np.interp(qs, cum / cum[-1], yg) if cum[-1] > 0 else 0.0
+
+                def los_nodes(lnM, xc):
+                    #signed depths (n, nL) / R200c: the equal-mass parts behind (+) and in front (-) of the halo
+                    fi = np.clip((lnM - lnMq[0]) / (lnMq[1] - lnMq[0]), 0, lnMq.size - 1 - 1e-9); i0 = fi.astype(np.int64); wi = (fi - i0)[:, None]
+                    fk = np.clip((xc - xq[0]) / (xq[1] - xq[0]), 0, xq.size - 1 - 1e-9);         k0 = fk.astype(np.int64); wk = (fk - k0)[:, None]
+                    y  = ((1 - wi) * ((1 - wk) * Ty[i0, k0] + wk * Ty[i0, k0 + 1]) + wi * ((1 - wk) * Ty[i0 + 1, k0] + wk * Ty[i0 + 1, k0 + 1]))
+                    return np.concatenate([y, -y], axis = 1)
+
             c_hvec   = np.ascontiguousarray(H['vec'])
             c_radius = np.ascontiguousarray(H['radius'], dtype = float)
             c_cosr   = np.cos(c_radius)
@@ -781,12 +821,35 @@ class BaryonifyShell(DefaultRunner):
                             p1s = np.empty(sel.size)
                             _table_at_centres(tabs[2], lnMg, zg, lnxg, H['vec'], np.log(H['M']), c_zc, c_chi / c_R, c_unit,
                                               hidx[sel], x[sel], y[sel], z[sel], p1s)
-                            w   = (p1s / (p1s + c_bkg))[:, None]
-                            u_c = w * u3d[sel] + (1 - w) * u_c
+                            w   = (p1s / (p1s + c_bkg))[:, None] if self.correction_cross_share else np.ones((sel.size, 1))
+                            if nL == 0: u_c = w * u3d[sel] + (1 - w) * u_c
 
-                        e_idx, e_val = np.empty(8 * n_c, dtype = np.int64), np.empty(8 * n_c)
-                        _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), np.ascontiguousarray(np.repeat(u_c, n_ch, axis = 0)),
-                                           m, *c_rings_f, e_idx, e_val)
+                        if nL == 0:
+                            U, mc, cr, ex, ey, ez, oc = np.repeat(u_c, n_ch, axis = 0), m, cring, cx, cy, cz, o_c
+                        else:
+                            #correction_cross_los: each child's one-halo mass in nL equal-mass parts along the line of sight, each moved by
+                            #the 3D push of the 3D neighbours at its own position (w of them, the rest by the 2D offsets as above)
+                            hj   = hidx[rep]
+                            ac   = np.arccos(np.clip(cx * c_hvec[hj, 0] + cy * c_hvec[hj, 1] + cz * c_hvec[hj, 2], -1, 1))
+                            dist = H['D'][hj][:, None] + los_nodes(c_lnM[hj], ac * c_chi[hj] / c_R[hj]) * H['R'][hj][:, None]
+                            U3   = np.zeros((n_c * nL, 3))
+                            psel = np.full(pix.size, -1, dtype = np.int64); psel[sel] = np.arange(sel.size)
+                            ent  = np.flatnonzero(psel[rp] >= 0) if rp.size else np.zeros(0, dtype = np.int64)
+                            if ent.size:
+                                rc   = (psel[rp[ent]][:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()     #the entries' children
+                                rows = (rc[:, None] * nL + np.arange(nL)[None, :]).ravel()                  #and their parts
+                                rcp  = np.repeat(rc, nL)
+                                uk2, ik2 = np.unique(np.repeat(ks[ent], n_ch * nL), return_inverse = True)
+                                _add_rows_at(U3, rows, offsets3d(uk2, ik2, dist.ravel()[rows], cx[rcp], cy[rcp], cz[rcp]))
+                            wr = np.repeat(w, n_ch * nL, axis = 0)
+                            U  = wr * U3 + (1 - wr) * np.repeat(u_c, n_ch * nL, axis = 0)
+                            cr, ex, ey, ez = (np.repeat(v, nL) for v in (cring, cx, cy, cz))
+                            oc, mc = np.repeat(o_c, nL, axis = 0), np.repeat(m / nL, nL)
+
+                        n_e = cr.size
+                        e_idx, e_val = np.empty(8 * n_e, dtype = np.int64), np.empty(8 * n_e)
+                        _subpixel_deposits(NSIDE, lvl, cr, ex, ey, ez, np.ascontiguousarray(oc), np.ascontiguousarray(U),
+                                           mc, *c_rings_f, e_idx, e_val)
                         idx, val = np.concatenate([idx[:nd], e_idx]), np.concatenate([val[:nd], e_val]); nd = idx.size
                         if n_threads > 1: np.add.at(count, np.searchsorted(c_bounds, e_idx, side = 'right'), 1)
 

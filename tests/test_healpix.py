@@ -656,6 +656,13 @@ def test_cross_term_model3d_push():
     for zs in ([z_h, z_h], [0.285, 0.315]):
         np.testing.assert_allclose(run(zs, correction_cross_model3d = Disp), run(zs), rtol = 0, atol = 1e-9 * M)
     assert np.abs(run([z_h, z_off], correction_cross_model3d = Disp) - run([z_h, z_off])).max() > 1e-6 * M
+    #correction_cross_los: the push per child and depth. Without 3D neighbours (far pair) the same map; it moves mass only (same total);
+    #with a 3D neighbour offset along the line of sight, a different map
+    far, off = [0.285, 0.315], [z_h, z_off]
+    np.testing.assert_allclose(run(far, correction_cross_model3d = Disp, correction_cross_los = 4), run(far, correction_cross_model3d = Disp), rtol = 0, atol = 1e-9 * M)
+    m_los, m_pix = run(off, correction_cross_model3d = Disp, correction_cross_los = 4), run(off, correction_cross_model3d = Disp)
+    np.testing.assert_allclose(m_los.sum(), m_pix.sum(), rtol = 1e-10)
+    assert np.abs(m_los - m_pix).max() > 1e-9 * M
 
 
 def test_displacement_pairs_match_batch():
