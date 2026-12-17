@@ -19,6 +19,9 @@ Test index:
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs, at both cross
         levels, and that both levels agree exactly for an isolated halo (no motion by other halos).
+    test_cross_term_los_weighting: checks the line-of-sight weighted cross term (correction_cross_u3d, not the default) makes a far
+        pair's map additive and leaves 3D neighbours unchanged.
+    test_cross_term_model3d_push: checks correction_cross_model3d / correction_cross_los (the 3D push per pixel, or per child and depth).
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
     test_los_neighbours: checks the 3D neighbour lists of the line-of-sight cross term.
     test_los_pairs: checks the (pair, 3D-neighbour) combinations covering each pixel, and their order per pair.
@@ -651,7 +654,8 @@ def test_cross_term_model3d_push():
         shell = bfg.LightconeShell(map=dmo, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
-            return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True, correction_level=2, **kw).process()
+            return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True, correction_level=2,
+                                      **{'correction_cross_u3d': True, **kw}).process()
     z_off = 1/ccl.scale_factor_of_chi(cosmo, chi_h + 3.0) - 1                    #3 Mpc behind: within the cutout
     for zs in ([z_h, z_h], [0.285, 0.315]):
         np.testing.assert_allclose(run(zs, correction_cross_model3d = Disp), run(zs), rtol = 0, atol = 1e-9 * M)

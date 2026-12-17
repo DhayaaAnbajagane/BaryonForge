@@ -360,13 +360,16 @@ class BaryonifyShell(DefaultRunner):
         The cross term X_h is the error of moving the halo's compact one-halo profile by the OTHER halos' displacement,
         u = o - o_h: with Q the one-halo profile exactly transported by the halo's own displacement, the map receives
         [Q translated by u and compressed by div u] - Q (with the halo's one-halo mass kept), minus [W_o - W_{o_h}] of
-        the one-halo pixel masses (what the map's transport did to them). Halos that merely overlap on the sky, far
-        along the line of sight, must not move each other's cores as close companions would, so u is weighted by the
-        halo's own share of each pixel's mass, w = P1 / (P1 + b) (P1 its one-halo model mass at the pixel centre):
-        u = w u_3D + (1 - w) u_2D, where u_3D sums only the displacements of the halos near it in 3D (comoving
-        separation below their cutout radius) and u_2D those of all the halos whose cutouts cover the pixel. The halo's
-        own mass follows 3D, the background column the 2D transport; the weighting adapts to halo mass and to the shell
-        thickness (through b).
+        the one-halo pixel masses (what the map's transport did to them). By default u = u_2D, the sum of the 2D
+        displacements of all the halos whose cutouts cover the pixel. Each is the average push over the whole column, so
+        u_2D is right for projected statistics on average, though not pair by pair: a core far from a halo along the line
+        of sight is pushed when it should not be, and a 3D neighbour less than its true push. The per-object alternative
+        (`correction_cross_u3d`, and `correction_cross_model3d` / `correction_cross_los`) weights u by the halo's own
+        share of each pixel's mass, w = P1 / (P1 + b) (P1 its one-halo model mass at the pixel centre): u = w u_3D +
+        (1 - w) u_2D, where u_3D sums only the displacements of the halos near it in 3D (comoving separation below their
+        cutout radius). It is closer to the 3D truth for isolated pairs, but moves the cores too little in the mean:
+        validated against 3D baryonification of a simulation, the additive u_2D converges with resolution and the
+        per-object variants do not. (The first-order term, correction_cross_level 0, always uses the weighted u.)
         Pixel masses of halos smaller than 4 pixels (R200c) are exact integrals over rings about the halo: each ring (radii
         log-spaced in the core, then half a pixel apart) carries its exact mass from the tabulated enclosed masses, times the
         fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane; the translation by u is the
@@ -393,9 +396,10 @@ class BaryonifyShell(DefaultRunner):
         With correction_cross_level > 0: u of the cores' children is w u_3D + (1 - w) u_2D, as in the first-order term (the
         halo's one-halo share w of the pixel mass moved only by the halos near it in 3D, the rest by all the halos covering the
         pixel in projection), instead of u_2D: cores overlapping only on the sky, far apart along the line of sight, do not
-        move each other, while 3D neighbours are unchanged. Default True.
+        move each other, while 3D neighbours are unchanged. More accurate per pair, but biased in the mean (the cores
+        are moved too little): for projected statistics use the default. Default False.
     correction_cross_model3d : object, optional
-        The 3D displacement model (eg. a `Baryonification3D` of the same DMO and DMB profiles) for u_3D: each 3D neighbour
+        With `correction_cross_u3d`: the 3D displacement model (eg. a `Baryonification3D` of the same DMO and DMB profiles) for u_3D: each 3D neighbour
         moves the core by its 3D displacement at their 3D separation (the core point at its own halo's distance), projected
         on the sky, as the 3D baryonification does, and not at all beyond the neighbour's cutout. If None, u_3D uses the 2D
         model's displacement at the projected separation: that displacement is the average over the whole column, so a
@@ -427,7 +431,7 @@ class BaryonifyShell(DefaultRunner):
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, subpixel_tracers = False, tracer_profile = None,
                  tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3,
-                 correction_cross_level = 2, correction_cross_u3d = True, correction_cross_model3d = None, correction_cross_los = 0,
+                 correction_cross_level = 2, correction_cross_u3d = False, correction_cross_model3d = None, correction_cross_los = 0,
                  correction_cross_share = True):
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
