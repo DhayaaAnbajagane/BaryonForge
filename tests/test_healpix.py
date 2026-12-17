@@ -17,12 +17,8 @@ Test index:
     test_subpixel_tracer_levels_structure: checks configurable rings/levels (eg. 64 / 16 / 4 tracers) and validation.
     test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
-    test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs, at both cross
-        levels, and that both levels agree exactly for an isolated halo (no motion by other halos).
+    test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
-    test_los_neighbours: checks the 3D neighbour lists of the line-of-sight cross term.
-    test_los_pairs: checks the (pair, 3D-neighbour) combinations covering each pixel, and their order per pair.
-    test_pair_divergence_of_a_linear_field: checks the correction's least-squares divergence of u.
 """
 
 import warnings
@@ -542,8 +538,7 @@ def test_model_correction_recovers_exact_model_halo():
 def test_cross_term_conserves_mass():
     #The cross term and the background's whole-pixel terms are mass conserving, so the net mass of the correction of a
     #pair of overlapping halos is the sum of the halos' own terms, each as if alone (on the same map: same units and
-    #background), both for a pair near each other in 3D and for one that only overlaps on the sky; for both cross terms
-    #(first order, correction_cross_level 0, and sub-pixel, 2), which agree exactly for an isolated halo (u = 0)
+    #background), both for a pair near each other in 3D and for one that only overlaps on the sky
     cosmo  = _cosmology()
     params = bfg.utils.build_cosmodict(cosmo)
     NSIDE, M, z_h = 256, 1e15, 0.3
@@ -574,12 +569,9 @@ def test_cross_term_conserves_mass():
             out = R.process()
         assert np.isfinite(out).all()
         return R.correction_net_mass, out
-    for lvl in (0, 2):
-        for zs in ([z_h, z_h], [0.285, 0.315]):                            #near in 3D; ~110 Mpc apart along the line of sight
-            pair = run([0, 1], zs, correction_cross_level = lvl)[0]
-            assert abs(pair - run([0], zs, correction_cross_level = lvl)[0] - run([1], zs, correction_cross_level = lvl)[0]) < 1e-9 * dmo.sum()
-    np.testing.assert_allclose(run([0], [z_h, z_h], correction_cross_level = 2)[1], run([0], [z_h, z_h], correction_cross_level = 0)[1],
-                               rtol = 1e-12, atol = 1e-12 * dmo.max())
+    for zs in ([z_h, z_h], [0.285, 0.315]):                                #near in 3D; ~110 Mpc apart along the line of sight
+        pair = run([0, 1], zs)[0]
+        assert abs(pair - run([0], zs)[0] - run([1], zs)[0]) < 1e-9 * dmo.sum()
 
 
 def test_displacement_pairs_match_batch():
@@ -616,56 +608,3 @@ def test_displacement_pairs_match_batch():
             return runner.process()
 
     np.testing.assert_array_equal(run(True), run(False))
-
-
-def test_los_neighbours():
-    #k is a neighbour of j if their 3D separation is below k's reach; the lists are in CSR form over j
-    from BaryonForge.Runners.HealpixRunner import _los_neighbours
-    pos   = np.array([[0.0, 0, 1000], [3.0, 0, 1000], [3.0, 0, 1110], [500.0, 0, 1000]])
-    reach = np.array([8.0, 8.0, 8.0, 2.0])
-    ptr, k = _los_neighbours(pos, reach)
-    nb = [sorted(k[ptr[j]:ptr[j + 1]].tolist()) for j in range(len(pos))]
-    assert nb == [[1], [0], [], []]                                         #halo 2 only overlaps 0 and 1 in projection
-    ptr, k = _los_neighbours(pos[:1], reach[:1])
-    assert ptr.tolist() == [0, 0] and k.size == 0
-
-
-def test_los_pairs():
-    #Every (pair, halo k) with k a 3D neighbour of the pair's halo whose cutout covers the pixel, each pair's halos in the
-    #order of the neighbour lists (the order of the cross term's sums)
-    rng    = np.random.default_rng(3)
-    hvec   = rng.normal(size = (6, 3)) * 0.02 + np.array([0, 0, 1.0])
-    hvec  /= np.linalg.norm(hvec, axis = 1)[:, None]
-    radius = rng.uniform(0.01, 0.04, 6)
-    ptr    = np.array([0, 3, 3, 5, 6, 8, 9], dtype = np.int64)
-    los_k  = np.array([1, 2, 4, 0, 5, 3, 0, 1, 2], dtype = np.int64)
-    hidx   = np.repeat(np.array([0, 2, 0, 4, 5]), [7, 5, 3, 6, 4]).astype(np.int64)
-    vec    = rng.normal(size = (hidx.size, 3)) * 0.02 + np.array([0, 0, 1.0])
-    vec   /= np.linalg.norm(vec, axis = 1)[:, None]
-
-    rp, ks = _kernels._los_pairs(vec[:, 0].copy(), vec[:, 1].copy(), vec[:, 2].copy(), hidx, ptr, los_k, hvec, radius, np.cos(radius))
-    want   = [[k for k in los_k[ptr[h]:ptr[h + 1]] if np.arccos(np.clip(vec[n] @ hvec[k], -1, 1)) < radius[k]] for n, h in enumerate(hidx)]
-    got    = [ks[rp == n].tolist() for n in range(hidx.size)]
-    assert got == want and sum(len(w) for w in want) > 0
-
-
-@njit
-def _lsq_divergences(nside, pix, vec, u):
-    #The correction's divergence of u at every pixel of one halo's (sorted) pixels
-    out = np.empty(pix.size)
-    nb  = np.empty(8, dtype = np.int64)
-    for n in range(pix.size): out[n] = _kernels._lsq_divergence(nside, pix, 0, pix.size, n, vec, u, nb)
-    return out
-
-
-def test_pair_divergence_of_a_linear_field():
-    #u = alpha * (tangential part of vec - c) has a 2D divergence of 2 alpha on the unit sphere near c
-    NSIDE = 256
-    c     = hp.ang2vec(40.0, 20.0, lonlat=True)
-    pix   = hp.query_disc(NSIDE, c, np.radians(2.0))
-    vec   = np.stack(hp.pix2vec(NSIDE, pix), axis=1)
-    d     = vec - c[None]
-    u     = 0.01 * (d - np.einsum('ni,ni->n', d, vec)[:, None] * vec)
-    div   = _lsq_divergences(NSIDE, pix.astype(np.int64), np.ascontiguousarray(vec), np.ascontiguousarray(u))
-    inner = np.arccos(np.clip(vec @ c, -1, 1)) < np.radians(1.5)
-    assert np.allclose(div[inner], 0.02, rtol=1e-3)

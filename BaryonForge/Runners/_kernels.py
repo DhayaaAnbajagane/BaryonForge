@@ -263,18 +263,16 @@ def _moved_pixels(offsets):
 
 
 @njit(nogil = True, cache = True)
-def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, u3d, Pnp, cum, tab1h,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ctol, translate, ang, px, py, pz, idx, val, bounds, count):
+def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, Pnp, cum,
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, bounds, count):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
     R_ang, chi / R200c xr, R200c^2 R2, map units per table mass unit = pixel area chi^2 q_unit unit, background bk, polar flag):
-    the pixel masses (the polar quadrature `_polar_halo`, or the given Pnp = P0, Pb, P1, Q0, Qu of the pair for the other halos),
-    u (ownership-weighted u3d and tot - own, with the one-halo table tab1h at the pixel centre), the divergence of u, and the 9
-    deposits of each pair: its pixel (Pb - c_bkg + dQ), the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the
-    4 weights), and by the total offset (-P1 times the weights). The translation and compression of the cross term are skipped
-    for pixels with less than ctol of the halo's one-halo mass, and for all pixels if not `translate` (the cores' motion by the
-    other halos then added by BaryonifyShell at sub-pixel level). The non-zero deposits are written, in this order, to idx, val
+    the pixel masses (the polar quadrature `_polar_halo`, or the given Pnp = P0, Pb, P1 of the pair for the other halos) and the
+    9 deposits of each pair: its pixel (Pb - c_bkg), the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the
+    4 weights), and by the total offset (-P1 times the weights). The cores' motion by the other halos (the cross term) is added
+    by BaryonifyShell at sub-pixel level. The non-zero deposits are written, in this order, to idx, val
     (size 9 per pair), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads'
     ranges; not counted for a single range); returns their number.
     """
@@ -288,12 +286,10 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     dlx  = lnxg[1] - lnxg[0]
     vec  = np.empty((n, 3))
 
-    u   = np.empty((n, 3))
     res = np.empty(4)
     qx  = np.empty(4)
     qy  = np.empty(4)
     iv  = np.empty((8, 2))
-    nb  = np.empty(8, dtype = np.int64)
     cp  = np.empty(4, dtype = np.int64)
 
     cw   = np.empty(4)
@@ -316,28 +312,11 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     DY  = np.empty(nmax)
     raw = np.empty((5, nmax))
     P   = np.empty((5, nmax))
-    dQ  = np.empty(nmax)
 
     #The corners of the chunk's pixels, once per pixel (pairs of neighbouring halos share pixels): a hash of the pixels
     ucrn, uid = _chunk_corners(nside, pix)
 
-    #u of each pair: the other halos' offsets, weighted by the halo's own share of the pixel's mass (as BaryonifyShell)
-    for h in range(nh):
-        iM, iM1, fM = _axis_weight(lnMg, lnM[h])
-        iz, iz1, fz = _axis_weight(zg, zc[h])
-
-        for j in range(hseg[h], hseg[h + 1]):
-            vec[j, 0], vec[j, 1], vec[j, 2] = px[j], py[j], pz[j]   #the pixel centre and its angle from the halo (_pair_vectors)
-            lx         = np.log(max(ang[j] * xr[h], 1e-3))
-            k0, k1, f2 = _axis_weight(lnxg, lx)
-            v  = ((1 - fM) * ((1 - fz) * ((1 - f2) * tab1h[iM, iz, k0] + f2 * tab1h[iM, iz, k1])
-                              + fz * ((1 - f2) * tab1h[iM, iz1, k0] + f2 * tab1h[iM, iz1, k1]))
-                  + fM * ((1 - fz) * ((1 - f2) * tab1h[iM1, iz, k0] + f2 * tab1h[iM1, iz, k1])
-                          + fz * ((1 - f2) * tab1h[iM1, iz1, k0] + f2 * tab1h[iM1, iz1, k1])))
-
-            p1 = np.exp(v) * unit[h]
-            w  = p1 / (p1 + c_bkg)
-            for i in range(3): u[j, i] = w * u3d[j, i] + (1 - w) * (tot[j, i] - own[j, i])
+    for j in range(n): vec[j, 0], vec[j, 1], vec[j, 2] = px[j], py[j], pz[j]   #the pixel centres (_pair_vectors)
 
     for h in range(nh):
         a, b = hseg[h], hseg[h + 1]
@@ -367,14 +346,12 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
                     PY[jj, k] = (crn[k, 0]*e2[0] + crn[k, 1]*e2[1] + crn[k, 2]*e2[2]) / cv
                     cmax      = max(cmax, np.hypot(PX[jj, k], PY[jj, k]))
 
-                pcv    = vec[j, 0]*hv[0] + vec[j, 1]*hv[1] + vec[j, 2]*hv[2]
-                DX[jj] = (u[j, 0]*e1[0] + u[j, 1]*e1[1] + u[j, 2]*e1[2]) / pcv
-                DY[jj] = (u[j, 0]*e2[0] + u[j, 1]*e2[1] + u[j, 2]*e2[2]) / pcv
-                rmax   = max(rmax, np.arctan(cmax + np.hypot(DX[jj], DY[jj])))
+                DX[jj], DY[jj] = 0.0, 0.0                                  #no translation (the polar quadrature's pixel masses only)
+                rmax   = max(rmax, np.arctan(cmax))
 
             raw[:, :m] = 0.0
             _polar_halo(du, dln, R_ang[h], rmax + du, cum, _axis_weight(lnMg, lnM[h]), _axis_weight(zg, zc[h]), x0, lnx0, dlx, xr[h], R2[h],
-                        PX[:m], PY[:m], DX[:m], DY[:m], raw[:, :m], psn, ddn, dsn, rg, iv, res, qx, qy, ctol)
+                        PX[:m], PY[:m], DX[:m], DY[:m], raw[:, :m], psn, ddn, dsn, rg, iv, res, qx, qy, 0.0)
 
             for jj in range(m):
                 P[0, jj] = (raw[0, jj] + bk[h]) * q_unit
@@ -384,30 +361,16 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
                 P[4, jj] = (raw[3, jj] + raw[4, jj]) * q_unit
         else:
             for jj in range(m):
-                for k in range(5): P[k, jj] = Pnp[k, a + jj]
+                for k in range(3): P[k, jj] = Pnp[k, a + jj]
 
-        #Compression by u (continuity), where the one-halo mass is, and the mass fix of the translation + compression
-        q0h = 0.0
-        for jj in range(m): q0h = max(q0h, abs(P[3, jj]))
-        sdq, sq0 = 0.0, 0.0
-
-        for jj in range(m):
-            if not translate: dQ[jj] = 0.0; continue
-            div    = _lsq_divergence(nside, pix, a, b, a + jj, vec, u, nb) if abs(P[3, jj]) > max(ctol, 1e-10) * q0h else 0.0
-            dQ[jj] = P[4, jj] - P[3, jj] - P[3, jj] * div
-            sdq   += dQ[jj]
-            sq0   += P[3, jj]
-
-        fix = sdq / max(sq0, 1e-300)
         nd0 = nd
 
         for jj in range(m):
             j  = a + jj
-            dq = dQ[jj] - fix * P[3, jj]
             _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], own[j], rt0, rt1, rt2, rt3, cp, cw)
             _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], tot[j], rt0, rt1, rt2, rt3, tp, tw)
 
-            v = P[1, jj] - c_bkg + dq
+            v = P[1, jj] - c_bkg
             if v != 0.0: idx[nd] = pix[j]; val[nd] = v; nd += 1
 
             for k in range(4):
@@ -492,40 +455,6 @@ def _subpixel_deposits(nside, level, cring, cx, cy, cz, own, u, m, rt0, rt1, rt2
                 idx[k]     = _xyf2ring(nside, gx // n2, gy // n2, gf)
                 val[k]     = sgn * m[n] * cw[q]
                 k += 1
-
-
-@njit(nogil = True, cache = True)
-def _los_pairs(x, y, z, hidx, los_ptr, los_k, hvec, radius, cosr):
-    """The (pair, halo) combinations of each pair n with the halos k near its halo in 3D (los_k[los_ptr[h]:los_ptr[h + 1]]) whose
-    cutout covers the pair's pixel (angle < radius[k]; cosr = cos(radius)). Returns the pair and the halo of each: per run of
-    pairs of the same halo, by halo k, then pair (each pair's halos k in the order of los_k; the halos' readouts contiguous)."""
-
-    rp  = np.empty(0, dtype = np.int64)
-    ks  = np.empty(0, dtype = np.int64)
-    cnt = 0
-
-    for fill in (False, True):
-        if fill: rp, ks = np.empty(cnt, dtype = np.int64), np.empty(cnt, dtype = np.int64)
-        m, a = 0, 0
-
-        while a < x.size:
-            h = hidx[a]
-            b = a + 1
-            while b < x.size and hidx[b] == h: b += 1
-
-            for q in range(los_ptr[h], los_ptr[h + 1]):
-                k = los_k[q]
-
-                for n in range(a, b):
-                    if _covers(x[n], y[n], z[n], hvec[k], radius[k], cosr[k]):
-                        if fill: rp[m] = n; ks[m] = k
-                        m += 1
-
-            a = b
-
-        cnt = m
-
-    return rp, ks
 
 
 @njit(nogil = True, cache = True)
@@ -860,57 +789,6 @@ def _edge_shift(px, py, e, dx, dy):
 
 
 @njit(nogil = True, cache = True)
-def _lsq_divergence(nside, pix, a, b, n, vec, u, nb):
-    """BaryonifyShell's divergence of u at pair n (pixels of its halo: the sorted pix[a:b]): a least-squares fit of the gradient
-    G of u over the pixel's 8 neighbours that are pairs of the same halo, the radial direction regularized, div = tr G - v.G.v;
-    0 with fewer than 3 such neighbours."""
-
-    A   = np.zeros((3, 3))
-    B   = np.zeros((3, 3))
-    cnt = 0
-    hp_neighbours(nside, pix[n], nb)
-
-    for k in range(8):
-        if nb[k] < 0: continue
-        m = _seg_find(pix, a, b, nb[k])
-        if m < 0: continue
-        cnt += 1
-
-        for i in range(3):
-            ei = vec[m, i] - vec[n, i]
-
-            for j in range(3):
-                A[i, j] += ei * (vec[m, j] - vec[n, j])
-                B[j, i] += (u[m, j] - u[n, j]) * ei
-
-    if cnt < 3: return 0.0
-    tr  = A[0, 0] + A[1, 1] + A[2, 2]
-    reg = 1e-6 * tr + (1.0 if tr == 0 else 0.0)
-
-    for i in range(3):
-        for j in range(3): A[i, j] += vec[n, i] * vec[n, j] * (tr / 2)
-        A[i, i] += reg
-
-    c00 = A[1, 1]*A[2, 2] - A[1, 2]*A[2, 1]; c01 = A[0, 2]*A[2, 1] - A[0, 1]*A[2, 2]; c02 = A[0, 1]*A[1, 2] - A[0, 2]*A[1, 1]
-    c10 = A[1, 2]*A[2, 0] - A[1, 0]*A[2, 2]; c11 = A[0, 0]*A[2, 2] - A[0, 2]*A[2, 0]; c12 = A[0, 2]*A[1, 0] - A[0, 0]*A[1, 2]
-    c20 = A[1, 0]*A[2, 1] - A[1, 1]*A[2, 0]; c21 = A[0, 1]*A[2, 0] - A[0, 0]*A[2, 1]; c22 = A[0, 0]*A[1, 1] - A[0, 1]*A[1, 0]
-
-    det = A[0, 0]*c00 + A[0, 1]*c10 + A[0, 2]*c20
-    Ai  = np.empty((3, 3))
-    Ai[0, 0], Ai[0, 1], Ai[0, 2] = c00 / det, c01 / det, c02 / det
-    Ai[1, 0], Ai[1, 1], Ai[1, 2] = c10 / det, c11 / det, c12 / det
-    Ai[2, 0], Ai[2, 1], Ai[2, 2] = c20 / det, c21 / det, c22 / det
-    div = 0.0
-
-    for i in range(3):
-        for j in range(3):
-            g    = B[i, 0]*Ai[0, j] + B[i, 1]*Ai[1, j] + B[i, 2]*Ai[2, j]
-            div += g * ((1.0 if i == j else 0.0) - vec[n, i] * vec[n, j])
-
-    return div
-
-
-@njit(nogil = True, cache = True)
 def _seg_find(pix, a, b, q):
     """Index of pixel q in the sorted pix[a:b], or -1."""
 
@@ -971,17 +849,6 @@ def _unique_pixels(pix):
         uid[j] = slot[k]
 
     return upix[:nu], uid
-
-
-@njit(nogil = True, cache = True)
-def _covers(x, y, z, hv, radius, cosr):
-    """arccos(clip(v.hv)) < radius (the angle test of the runners), from the dot product against cos(radius), with arccos only
-    within 1e-12 of it (the same result)."""
-
-    d = x * hv[0] + y * hv[1] + z * hv[2]
-    if d > cosr + 1e-12: return True
-    if d < cosr - 1e-12: return False
-    return np.arccos(min(max(d, -1.0), 1.0)) < radius
 
 
 @njit(nogil = True, cache = True)
@@ -1569,14 +1436,13 @@ def _precompile():
             (_ring_info,         (i8, i8)),
             (_discs,             (i8, f2, f1, i1, i8, i1, i1, f1, i1)),
             (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
-            (_los_pairs,         (f1, f1, f1, i1, i1, i1, f2, f1, f1)),
             (_pix_vectors,       (i8, i1, f1, f1, f1)),
             (_background_deposits, (i8, i1, f2, f, i1, i1, f1, i1, i1, f1)),
             (_moved_pixels,      (f2,)),
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
-            (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f2, f4, f3, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f, f1, f1, f1, f1, i1, f1, i1, i1))]
+            (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f4, f1, f1, f1, f, f, f, f,
+                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, i1, i1))]
 
     for fn, s in sigs:
         try: fn.compile(s)

@@ -15,7 +15,7 @@ from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _h
 from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _bucket_bounds, _scatter_entries, _zeros,
                       _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
-                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _los_pairs, _pix_vectors, _background_deposits,
+                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _pix_vectors, _background_deposits,
                        _cell_neighbours, _moved_pixels, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits)
 
 
@@ -30,7 +30,6 @@ _PAIR_MARGIN    = 1.0  #The correction's pairs extend this many pixels beyond th
 _TABLE_NX       = 256  #Profile tables of the correction: radii (log, 1e-3 to epsilon_max R200c), masses, redshifts
 _TABLE_NM       = 16
 _TABLE_NZ       = 2
-_CROSS_TOL      = 1e-2 #The cross term's translation and compression only where a pixel holds more than this share of the one-halo mass
 
 
 class DefaultRunner(object):
@@ -358,9 +357,9 @@ class BaryonifyShell(DefaultRunner):
         removed once, with the total offsets, rather than once per halo: it is not linear in the offset (its numerical
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
         The cross term X_h is the error of moving the halo's compact one-halo profile by the OTHER halos' displacement,
-        u = o - o_h: with Q the one-halo profile exactly transported by the halo's own displacement, the map receives
-        [Q translated by u and compressed by div u] - Q (with the halo's one-halo mass kept), minus [W_o - W_{o_h}] of
-        the one-halo pixel masses (what the map's transport did to them). u is the sum of the 2D displacements of all the
+        u = o - o_h: the core's pixels within `correction_epsilon` R200c are split into sub-pixel children
+        (`correction_cross_level`), each moved by the halo's own offset with and without u, and the difference is
+        deposited, minus [W_o - W_{o_h}] of the one-halo pixel masses (what the map's transport did to them). u is the sum of the 2D displacements of all the
         other halos whose cutouts cover the pixel. Each is the average push over the whole column, so u is right for
         projected statistics on average, though not pair by pair (a shell carries no line-of-sight positions within it):
         a core far from a halo along the line of sight is pushed when it should not be, and a close 3D neighbour less than
@@ -368,8 +367,7 @@ class BaryonifyShell(DefaultRunner):
         resolution, while per-object (3D) pushes of the cores move them too little in the mean and do not.
         Pixel masses of halos smaller than 4 pixels (R200c) are exact integrals over rings about the halo: each ring (radii
         log-spaced in the core, then half a pixel apart) carries its exact mass from the tabulated enclosed masses, times the
-        fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane; the translation by u is the
-        same sum over the pixel shifted by -u, minus that over the pixel. This resolves the transport within the pixel
+        fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane. This resolves the transport within the pixel
         holding such a halo at any resolution. Larger halos use 4^`correction_level` sub-pixel samples within
         `correction_epsilon` R200c, and the pixel-centre value beyond.
         The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
@@ -381,13 +379,11 @@ class BaryonifyShell(DefaultRunner):
     correction_level : int, optional
         The sub-pixel samples are the 4^level children of each pixel. Default 3 (64 samples).
     correction_cross_level : int, optional
-        How the cross term moves each halo's one-halo core by the other halos' displacement u. 0: translated by u at each pixel
-        and compressed by div u (first order). L > 0: the core's pixels within `correction_epsilon` R200c are split into their
-        4^L children (masses from 16 sub-samples each), each moved by the halo's own offset at the child with and without u
-        (u of its pixel), deposited bilinearly at the children's level and summed into the pixels; the cross term is the
-        difference, minus the map's [W_o - W_{o_h}] of the one-halo pixel masses. Both are whole-pixel transports of the same
-        mass by the same offsets, at two resolutions, so the cross term vanishes as the resolution increases (the first-order
-        translation leaves a resolution-independent residual, which grows relative to the signal with NSIDE). Default 2.
+        The cross term's sub-pixel level L >= 1: the core's pixels within `correction_epsilon` R200c are split into their 4^L
+        children (masses from 16 sub-samples each), each moved by the halo's own offset at the child with and without u (u of
+        its pixel), deposited bilinearly at the children's level and summed into the pixels; the cross term is the difference,
+        minus the map's [W_o - W_{o_h}] of the one-halo pixel masses. Both are whole-pixel transports of the same mass by the
+        same offsets, at two resolutions, so the cross term vanishes as the resolution increases. Default 2.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -415,6 +411,8 @@ class BaryonifyShell(DefaultRunner):
         self.correction_epsilon = float(correction_epsilon)
         self.correction_level   = int(correction_level)
         self.correction_cross_level = int(correction_cross_level)
+        if self.correction_cross_level < 1:
+            raise ValueError("correction_cross_level must be at least 1 (the sub-pixel level of the cross term).")
 
         if model_correction:
             if subpixel_tracers:
@@ -510,12 +508,6 @@ class BaryonifyShell(DefaultRunner):
             c_lvl  = self.correction_level
             c_bkg  = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
 
-            #The cross term: first order (translation and compression by u, ownership-weighted) or at sub-pixel level
-            translate = self.correction_cross_level == 0
-
-            #3D neighbours k of each halo j (comoving separation < k's cutout radius), CSR by j, for the first-order cross term
-            if translate: los_ptr, los_k = _los_neighbours(c_chi[:, None] * H['vec'], H['radius'] * c_chi, n_threads)
-            else:         los_ptr, los_k = np.zeros(H['M'].size + 1, dtype = np.int64), np.zeros(0, dtype = np.int64)
 
 
         #Sub-pixel tracers near halo centers (pixels with count > 0 are represented by their tracers)
@@ -606,19 +598,14 @@ class BaryonifyShell(DefaultRunner):
 
             c_cum_arr = np.ascontiguousarray(np.stack(c_cum))
 
-            def pixel_average(pix, hidx, lvl, k, shift = None):
-                #Pixel average of table k over the 4^lvl children of each pixel (lvl = 0: the pixel centre), optionally of
-                #the profile translated by `shift` (unit-vector offsets, per pixel)
+            def pixel_average(pix, hidx, lvl, k):
+                #Pixel average of table k over the 4^lvl children of each pixel (lvl = 0: the pixel centre)
                 n_ch  = 4**lvl
                 child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
                 cv    = np.stack(hp.pix2vec(NSIDE * 2**lvl, child, nest = True), axis = 1)
                 hs    = np.repeat(hidx, n_ch)
 
-                if shift is None:
-                    cosg = np.einsum('ij,ij->i', cv, H['vec'][hs])
-                else:
-                    cv   = cv - np.repeat(shift, n_ch, axis = 0)
-                    cosg = np.einsum('ij,ij->i', cv, H['vec'][hs]) / np.sqrt(np.einsum('ij,ij->i', cv, cv))
+                cosg  = np.einsum('ij,ij->i', cv, H['vec'][hs])
 
                 xs   = np.arccos(np.clip(cosg, -1, 1)) * c_chi[hs] / c_R[hs]
                 pts  = [np.log(H['M'][hs]), c_zc[hs], np.log(np.clip(xs, 1e-3, None))]
@@ -641,22 +628,17 @@ class BaryonifyShell(DefaultRunner):
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
             c_rings = _ring_tables(NSIDE)
-            c_rings_f = _ring_tables(NSIDE << self.correction_cross_level) if self.correction_cross_level > 0 else None   #the children's (sub-pixel cross term)
+            c_rings_f = _ring_tables(NSIDE << self.correction_cross_level)   #the children's (sub-pixel cross term)
             c_lnM   = np.log(H['M'])
 
             c_hvec   = np.ascontiguousarray(H['vec'])
-            c_radius = np.ascontiguousarray(H['radius'], dtype = float)
-            c_cosr   = np.cos(c_radius)
-
-            los_ptr, los_k = np.ascontiguousarray(los_ptr, dtype = np.int64), np.ascontiguousarray(los_k, dtype = np.int64)
             npix           = 12 * NSIDE**2
             c_bounds       = _bucket_bounds(n_threads, npix)                   #the accumulating threads' pixel ranges
 
             def chunk_correction(halos):
-                #The model correction of a chunk of halos: the pairs (sorted by halo, then pixel), their own offsets, total offsets
-                #and the offsets of the halos near each in 3D (u3d), then the rest per pair in `_correction_pairs`: the pixel
-                #masses (polar quadrature), u (ownership-weighted u3d and the 2D offsets of the other halos), its divergence, and
-                #the deposits of the own and cross terms
+                #The model correction of a chunk of halos: the pairs (sorted by halo, then pixel), their own and total offsets, then
+                #the rest per pair in `_correction_pairs` (the pixel masses, the polar quadrature, and the own term's deposits), and
+                #the cross term at sub-pixel level
                 halos    = np.asarray(halos)
                 pix, hid = self._chunk_pixels(halos, H_corr, NSIDE, min_pixels = 4)
                 if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0), None
@@ -676,36 +658,19 @@ class BaryonifyShell(DefaultRunner):
                 ic    = np.flatnonzero(incut)
                 if ic.size: own[ic] = offsets(halos, hid[ic], x[ic], y[ic], z[ic])
 
-                #The offsets of the halos near this one in 3D (comoving separation < their cutout radius), for the first-order
-                #cross term (correction_cross_level 0; the sub-pixel cross term uses tot - own)
-                tot    = pix_offsets[pix]
-                u3d    = np.zeros((pix.size, 3))
-                rp, ks = (_los_pairs(x, y, z, hidx, los_ptr, los_k, c_hvec, c_radius, c_cosr) if translate
-                          else (np.zeros(0, dtype = np.int64), np.zeros(0, dtype = np.int64)))
+                tot = pix_offsets[pix]
 
-                if rp.size:
-                    uk, ik = np.unique(ks, return_inverse = True)
-                    _add_rows_at(u3d, rp, offsets(uk, ik, x[rp], y[rp], z[rp]))
-
-                #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1, Q0, Qu) from sub-pixel samples,
+                #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1) from sub-pixel samples,
                 #correction_level of them within correction_epsilon R200c, else the centre
-                Pnp = np.zeros((5, pix.size))
+                Pnp = np.zeros((3, pix.size))
                 nps = np.where(~c_polar[hidx])[0]
 
                 if nps.size > 0:
                     lv = np.where(ang[nps] * c_chi[hidx[nps]] < self.correction_epsilon * c_R[hidx[nps]], c_lvl, 0)
 
-                    if translate:
-                        p1c = np.empty(nps.size)
-                        _table_at_centres(tabs[2], lnMg, zg, lnxg, H['vec'], np.log(H['M']), c_zc, c_chi / c_R, c_unit,
-                                          hidx[nps], x[nps], y[nps], z[nps], p1c)
-                        w  = (p1c / (p1c + c_bkg))[:, None]
-                        un = w * u3d[nps] + (1 - w) * (tot[nps] - own[nps])
-
                     for L in np.unique(lv):
                         sel, ps, hs = np.where(lv == L)[0], pix[nps[lv == L]], hidx[nps[lv == L]]
-                        for k in range(4): Pnp[k, nps[sel]] = pixel_average(ps, hs, int(L), k)
-                        if translate: Pnp[4, nps[sel]] = pixel_average(ps, hs, int(L), 3, shift = un[sel])
+                        for k in range(3): Pnp[k, nps[sel]] = pixel_average(ps, hs, int(L), k)
 
                 hseg = np.searchsorted(hid, np.arange(halos.size + 1))
                 idx  = np.empty(9 * pix.size, dtype = np.int64)
@@ -714,34 +679,33 @@ class BaryonifyShell(DefaultRunner):
                 count = np.zeros(c_bounds.size, dtype = np.int64)
                 nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos],
                                           c_R[halos] / c_chi[halos], c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos],
-                                          c_polar[halos], own, tot, u3d, Pnp, c_cum_arr, tabs[2], lnMg, zg, lnxg, _RING_DU * c_pixsize,
-                                          _RING_DLN, c_bkg, q_unit, *c_rings, _CROSS_TOL, translate, ang, x, y, z,
+                                          c_polar[halos], own, tot, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
+                                          _RING_DLN, c_bkg, q_unit, *c_rings, ang, x, y, z,
                                           idx, val, c_bounds, count)
 
-                if self.correction_cross_level > 0:
-                    #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_cross_level): each child's
-                    #one-halo mass moved by its own offset with and without u, deposited bilinearly at the children's level and
-                    #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
-                    sel = np.flatnonzero(incut & (ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]))
-                    if sel.size > 0:
-                        lvl, n_ch  = self.correction_cross_level, 4**self.correction_cross_level
-                        n_c        = sel.size * n_ch
-                        cring      = np.empty(n_c, dtype = np.int64)
-                        cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
-                        _subpixel_children(NSIDE, lvl, pix, sel, cx, cy, cz, cring)
+                #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_cross_level): each child's
+                #one-halo mass moved by its own offset with and without u, deposited bilinearly at the children's level and
+                #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
+                sel = np.flatnonzero(incut & (ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]))
+                if sel.size > 0:
+                    lvl, n_ch  = self.correction_cross_level, 4**self.correction_cross_level
+                    n_c        = sel.size * n_ch
+                    cring      = np.empty(n_c, dtype = np.int64)
+                    cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
+                    _subpixel_children(NSIDE, lvl, pix, sel, cx, cy, cz, cring)
 
-                        #each child's mass from its 16 sub-pixels, and its own offset (the halo's displacement at the child)
-                        rep = np.repeat(sel, n_ch)
-                        m   = np.empty(n_c)
-                        _subpixel_masses(NSIDE << lvl, cring, hidx[rep], tabs[2], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R,
-                                         c_unit / n_ch, m)
-                        o_c = offsets(halos, hid[rep], cx, cy, cz)
+                    #each child's mass from its 16 sub-pixels, and its own offset (the halo's displacement at the child)
+                    rep = np.repeat(sel, n_ch)
+                    m   = np.empty(n_c)
+                    _subpixel_masses(NSIDE << lvl, cring, hidx[rep], tabs[2], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R,
+                                     c_unit / n_ch, m)
+                    o_c = offsets(halos, hid[rep], cx, cy, cz)
 
-                        e_idx, e_val = np.empty(8 * n_c, dtype = np.int64), np.empty(8 * n_c)
-                        _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), np.ascontiguousarray((tot - own)[rep]),
-                                           m, *c_rings_f, e_idx, e_val)
-                        idx, val = np.concatenate([idx[:nd], e_idx]), np.concatenate([val[:nd], e_val]); nd = idx.size
-                        if n_threads > 1: np.add.at(count, np.searchsorted(c_bounds, e_idx, side = 'right'), 1)
+                    e_idx, e_val = np.empty(8 * n_c, dtype = np.int64), np.empty(8 * n_c)
+                    _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), np.ascontiguousarray((tot - own)[rep]),
+                                       m, *c_rings_f, e_idx, e_val)
+                    idx, val = np.concatenate([idx[:nd], e_idx]), np.concatenate([val[:nd], e_val]); nd = idx.size
+                    if n_threads > 1: np.add.at(count, np.searchsorted(c_bounds, e_idx, side = 'right'), 1)
 
                 #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own)
                 return _scatter_entries(idx, val, nd, c_bounds, count, npix) if n_threads > 1 else (idx[:nd], val[:nd], None)
@@ -1311,54 +1275,6 @@ class PaintProfilesAnisShell(DefaultRunner):
 #=======================================================================================================================
 #Module helpers (compiled kernels, geometry and table utilities) used by the runners above
 #=======================================================================================================================
-
-def _los_neighbours(pos, reach, n_threads = 1):
-    """
-    Halos near each other in 3D, for the line-of-sight cross term: k is a neighbour of j if their comoving separation is
-    below k's cutout radius (comoving), `|pos_k - pos_j| < reach_k`. Returns (ptr, k) in compressed sparse row form
-    over j: the neighbours of j are k[ptr[j]:ptr[j + 1]] (in increasing k). A cell list (cells at least as large as the
-    largest reach), the halos split over `n_threads` threads.
-    """
-
-    pos   = np.ascontiguousarray(pos, dtype = float)
-    reach = np.ascontiguousarray(reach, dtype = float)
-    n     = len(pos)
-
-    if n == 0: return np.zeros(1, dtype = np.int64), np.zeros(0, dtype = np.int64)
-    lo   = pos.min(axis = 0)
-    side = max(float(reach.max()), 1e-300)
-    dims = np.floor((pos.max(axis = 0) - lo) / side).astype(np.int64) + 1
-
-    while np.prod(dims) > 20_000_000:                                          #at most 2e7 cells (a few very large reaches)
-        side *= 1.5
-        dims  = np.floor((pos.max(axis = 0) - lo) / side).astype(np.int64) + 1
-
-    cell   = np.minimum(np.floor((pos - lo) / side).astype(np.int64), dims - 1)
-    cid    = (cell[:, 0] * dims[1] + cell[:, 1]) * dims[2] + cell[:, 2]
-    order  = np.argsort(cid, kind = 'stable')
-    cstart = np.searchsorted(cid[order], np.arange(np.prod(dims) + 1))
-    bounds = np.linspace(0, n, max(1, n_threads) + 1).astype(np.int64)
-    cnt    = np.zeros(n + 1, dtype = np.int64)
-    out    = np.zeros(0, dtype = np.int64)
-
-    def run(count, buf, ptr):
-        #The neighbours' numbers (count = True) or lists of the halos, split over the threads
-        if n_threads == 1:
-            _cell_neighbours(pos, reach, order, cstart, cell, dims, 0, n, count, buf, ptr)
-            return
-
-        with ThreadPoolExecutor(max_workers = n_threads) as pool:
-            fs = [pool.submit(_cell_neighbours, pos, reach, order, cstart, cell, dims, bounds[t], bounds[t + 1], count, buf, ptr)
-                  for t in range(n_threads)]
-            for f in fs: f.result()
-
-    run(True, out, cnt)
-    ptr = np.concatenate([[0], np.cumsum(cnt[:n])]).astype(np.int64)
-    out = np.empty(ptr[-1], dtype = np.int64)
-
-    run(False, out, ptr)
-    return ptr, out
-
 
 def _per_group_sum(group, values):
     """Sum of `values` over each group id (non-negative ints), indexed by group id."""
