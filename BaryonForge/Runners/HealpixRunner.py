@@ -374,8 +374,12 @@ class BaryonifyShell(DefaultRunner):
         the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
         density). Not combined with `subpixel_tracers`. Default False.
     correction_epsilon : float, optional
-        Radius, in R200c (comoving), within which the model's pixel masses of halos of at least 4 pixels use sub-pixel
-        samples. The correction itself covers each halo's whole cutout. Default 1.5.
+        Radius, in R200c (comoving), of each halo's core: its one-halo mass within it is moved by the other halos'
+        displacement (the cross term), and its pixel masses use sub-pixel samples (halos of at least 4 pixels). Beyond
+        it, the matter is the halo's correlated surroundings, moved by the map's transport and the other halos' own terms;
+        a larger radius would move it twice. The default is the radius where the DMO model's projected one-halo density
+        falls below its projected two-halo excess (1.3 - 1.6 R200c for 1e13 - 1e15 Msun halos; independent of the shell
+        thickness and of the baryonic model). The correction itself covers each halo's whole cutout. Default 1.5.
     correction_level : int, optional
         The sub-pixel samples are the 4^level children of each pixel. Default 3 (64 samples).
     correction_cross_level : int, optional
