@@ -18,6 +18,7 @@ Test index:
     test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
+    test_core_radii_crossover: checks the halos' core radius (one-halo / two-halo-excess crossover) on analytic tables.
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
 """
 
@@ -572,6 +573,23 @@ def test_cross_term_conserves_mass():
     for zs in ([z_h, z_h], [0.285, 0.315]):                                #near in 3D; ~110 Mpc apart along the line of sight
         pair = run([0, 1], zs)[0]
         assert abs(pair - run([0], zs)[0] - run([1], zs)[0]) < 1e-9 * dmo.sum()
+
+
+def test_core_radii_crossover():
+    #A one-halo profile A exp(-x^2 / 2 s^2) (x = r / R200c) over a constant two-halo excess B and a mean column b: the core radius is
+    #s sqrt(2 ln(A / B)), per (mass, z) node (here growing with mass) and bilinear between nodes; without the excess, the cutout
+    from BaryonForge.Runners.HealpixRunner import _core_radii
+    lnxg = np.linspace(np.log(1e-3), np.log(4.2), 400)
+    lnMg, zg = np.log(np.array([1e13, 1e14, 1e15])), np.array([0.2, 0.4])
+    sg, A, B, b = np.array([0.5, 0.6, 0.7]), 1e15, 1e13, 3e13
+    one = A * np.exp(-np.exp(2 * lnxg)[None, None, :] / 2 / sg[:, None, None]**2) * np.ones((1, zg.size, 1)) + 1e-30
+    exact = sg * np.sqrt(2 * np.log(A / B))
+    tab1h, tabd = np.log(one), np.log(one + B + b)
+    got = _core_radii(lnMg, zg, lnxg, tabd, tab1h, b, lnMg, np.array([0.2, 0.3, 0.4]), 4.0)
+    np.testing.assert_allclose(got, exact, rtol = 2e-3)
+    mid = _core_radii(lnMg, zg, lnxg, tabd, tab1h, b, np.array([0.5 * (lnMg[0] + lnMg[1])]), np.array([0.3]), 4.0)
+    np.testing.assert_allclose(mid, 0.5 * (exact[0] + exact[1]), rtol = 2e-3)
+    np.testing.assert_array_equal(_core_radii(lnMg, zg, lnxg, np.log(one + b), tab1h, b, lnMg, np.full(3, 0.3), 4.0), 4.0)
 
 
 def test_displacement_pairs_match_batch():

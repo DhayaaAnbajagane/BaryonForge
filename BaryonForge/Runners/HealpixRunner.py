@@ -357,7 +357,7 @@ class BaryonifyShell(DefaultRunner):
         removed once, with the total offsets, rather than once per halo: it is not linear in the offset (its numerical
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
         The cross term X_h is the error of moving the halo's compact one-halo profile by the OTHER halos' displacement,
-        u = o - o_h: the core's pixels within `correction_epsilon` R200c are split into sub-pixel children
+        u = o - o_h: the pixels within the halo's core radius are split into sub-pixel children
         (`correction_cross_level`), each moved by the halo's own offset with and without u, and the difference is
         deposited, minus [W_o - W_{o_h}] of the one-halo pixel masses (what the map's transport did to them). u is the sum of the 2D displacements of all the
         other halos whose cutouts cover the pixel. Each is the average push over the whole column, so u is right for
@@ -365,25 +365,24 @@ class BaryonifyShell(DefaultRunner):
         a core far from a halo along the line of sight is pushed when it should not be, and a close 3D neighbour less than
         its true push. Validated against 3D baryonification of a simulation, this additive cross term converges with
         resolution, while per-object (3D) pushes of the cores move them too little in the mean and do not.
+        A halo's core radius is where the DMO model's projected one-halo density falls below its projected two-halo
+        excess over the shell's mean column, found on the correction tables' grid of halo mass and redshift (an average
+        for halos of that mass and redshift; 1.3 - 1.6 R200c for 1e13 - 1e15 Msun at z = 0.5, independent of the shell
+        thickness and of the baryonic model). Beyond it, the matter is the halo's correlated surroundings, moved by the
+        map's transport and the other halos' own terms; pushing it in the cross term would move it twice. Without a
+        two-halo excess (a model with no two-halo term), the core extends to the cutout.
         Pixel masses of halos smaller than 4 pixels (R200c) are exact integrals over rings about the halo: each ring (radii
         log-spaced in the core, then half a pixel apart) carries its exact mass from the tabulated enclosed masses, times the
         fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane. This resolves the transport within the pixel
-        holding such a halo at any resolution. Larger halos use 4^`correction_level` sub-pixel samples within
-        `correction_epsilon` R200c, and the pixel-centre value beyond.
+        holding such a halo at any resolution. Larger halos use 4^`correction_level` sub-pixel samples within their
+        core radius, and the pixel-centre value beyond.
         The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
         the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
         density). Not combined with `subpixel_tracers`. Default False.
-    correction_epsilon : float, optional
-        Radius, in R200c (comoving), of each halo's core: its one-halo mass within it is moved by the other halos'
-        displacement (the cross term), and its pixel masses use sub-pixel samples (halos of at least 4 pixels). Beyond
-        it, the matter is the halo's correlated surroundings, moved by the map's transport and the other halos' own terms;
-        a larger radius would move it twice. The default is the radius where the DMO model's projected one-halo density
-        falls below its projected two-halo excess (1.3 - 1.6 R200c for 1e13 - 1e15 Msun halos; independent of the shell
-        thickness and of the baryonic model). The correction itself covers each halo's whole cutout. Default 1.5.
     correction_level : int, optional
         The sub-pixel samples are the 4^level children of each pixel. Default 3 (64 samples).
     correction_cross_level : int, optional
-        The cross term's sub-pixel level L >= 1: the core's pixels within `correction_epsilon` R200c are split into their 4^L
+        The cross term's sub-pixel level L >= 1: the pixels within each halo's core radius are split into their 4^L
         children (masses from 16 sub-samples each), each moved by the halo's own offset at the child with and without u (u of
         its pixel), deposited bilinearly at the children's level and summed into the pixels; the cross term is the difference,
         minus the map's [W_o - W_{o_h}] of the one-halo pixel masses. Both are whole-pixel transports of the same mass by the
@@ -403,7 +402,7 @@ class BaryonifyShell(DefaultRunner):
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, subpixel_tracers = False, tracer_profile = None,
-                 tracer_levels = (2, 1), model_correction = False, correction_epsilon = 1.5, correction_level = 3,
+                 tracer_levels = (2, 1), model_correction = False, correction_level = 3,
                  correction_cross_level = 2):
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
@@ -412,7 +411,6 @@ class BaryonifyShell(DefaultRunner):
         self.tracer_levels    = tuple(int(L) for L in tracer_levels)
 
         self.model_correction   = model_correction
-        self.correction_epsilon = float(correction_epsilon)
         self.correction_level   = int(correction_level)
         self.correction_cross_level = int(correction_cross_level)
         if self.correction_cross_level < 1:
@@ -588,6 +586,9 @@ class BaryonifyShell(DefaultRunner):
         if self.model_correction:
             lnMg, zg, lnxg, tabs = c_grids
 
+            #Each halo's core radius (R200c): the one-halo / two-halo-excess crossover of the DMO model (mean column: the shell's)
+            c_core = _core_radii(lnMg, zg, lnxg, tabs[0], tabs[2], rho_m * (chi_hi - chi_lo), np.log(H['M']), c_zc, self.epsilon_max)
+
             #Enclosed (excess) mass of each table, M_k(< x) = int (Sigma_k - b) 2 pi x dx in units of R200c^2 (b: the DMO
             #table's value at the largest x for tables 0, 1; none for the one-halo tables), for exact ring masses in the polar
             #quadrature (whatever the ring width, eg. across the thin pile-up the cut displacement makes at the cutout)
@@ -665,12 +666,12 @@ class BaryonifyShell(DefaultRunner):
                 tot = pix_offsets[pix]
 
                 #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1) from sub-pixel samples,
-                #correction_level of them within correction_epsilon R200c, else the centre
+                #correction_level of them within the halo's core radius, else the centre
                 Pnp = np.zeros((3, pix.size))
                 nps = np.where(~c_polar[hidx])[0]
 
                 if nps.size > 0:
-                    lv = np.where(ang[nps] * c_chi[hidx[nps]] < self.correction_epsilon * c_R[hidx[nps]], c_lvl, 0)
+                    lv = np.where(ang[nps] * c_chi[hidx[nps]] < c_core[hidx[nps]] * c_R[hidx[nps]], c_lvl, 0)
 
                     for L in np.unique(lv):
                         sel, ps, hs = np.where(lv == L)[0], pix[nps[lv == L]], hidx[nps[lv == L]]
@@ -690,7 +691,7 @@ class BaryonifyShell(DefaultRunner):
                 #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_cross_level): each child's
                 #one-halo mass moved by its own offset with and without u, deposited bilinearly at the children's level and
                 #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
-                sel = np.flatnonzero(incut & (ang * c_chi[hidx] < self.correction_epsilon * c_R[hidx]))
+                sel = np.flatnonzero(incut & (ang * c_chi[hidx] < c_core[hidx] * c_R[hidx]))
                 if sel.size > 0:
                     lvl, n_ch  = self.correction_cross_level, 4**self.correction_cross_level
                     n_c        = sel.size * n_ch
@@ -938,7 +939,7 @@ class BaryonifyShell(DefaultRunner):
         lnM           = np.log(H['M']); z = 1/H['a'] - 1
         lnMg          = np.linspace(lnM.min(), lnM.max(), n_M) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
         zg            = np.linspace(z.min(), z.max(), n_z) if z.max() > z.min() else z.min() + np.zeros(2)
-        lnxg          = np.linspace(np.log(1e-3), np.log(1.05 * max(self.correction_epsilon, self.epsilon_max)), n_x)
+        lnxg          = np.linspace(np.log(1e-3), np.log(1.05 * self.epsilon_max), n_x)
         tabs          = np.zeros([2, lnMg.size, zg.size, lnxg.size])
 
         #The two-halo term's correlation function depends only on z: tabulate it once per z node, not once per (M, z) node
@@ -1347,6 +1348,36 @@ def _vec2lonlat(vec):
     phi           = np.arctan2(np.ascontiguousarray(vec[:, 1]), np.ascontiguousarray(vec[:, 0]))
     phi[phi < 0] += 2 * np.pi
     return np.degrees(phi), 90.0 - np.degrees(theta)
+
+
+def _core_radii(lnMg, zg, lnxg, tab_dmo, tab_1h, bcol, lnM, zc, xmax, xmin = 0.3):
+    """
+    The core radius of each halo, in R200c: where the DMO model's projected one-halo density falls below its projected
+    two-halo excess, Sigma_DMO - Sigma_1h - bcol (comoving surface densities; bcol the shell's mean column), on each (log M, z)
+    node of the correction tables (log tables tab_dmo, tab_1h on log x = lnxg; the first crossing at x >= xmin), read
+    bilinearly at the halos' (lnM, zc). Where the one-halo density exceeds the two-halo excess out to the cutout (eg. a model
+    with no two-halo term), the core extends to xmax.
+    """
+
+    xc = np.full((lnMg.size, zg.size), float(xmax))
+
+    for i in range(lnMg.size):
+        for j in range(zg.size):
+            one = np.exp(tab_1h[i, j])
+            ex2 = np.exp(tab_dmo[i, j]) - one - bcol
+            d   = np.log(one) - np.log(np.maximum(ex2, 1e-300))
+            k   = np.flatnonzero((lnxg[:-1] >= np.log(xmin)) & (d[:-1] > 0) & (d[1:] <= 0))
+            if k.size:
+                k = k[0]
+                xc[i, j] = np.exp(np.interp(0.0, [d[k + 1], d[k]], [lnxg[k + 1], lnxg[k]]))
+
+    xc = np.minimum(xc, xmax)
+    fi = np.clip((lnM - lnMg[0]) / max(lnMg[1] - lnMg[0], 1e-300), 0, lnMg.size - 1 - 1e-9)
+    fj = np.clip((zc - zg[0]) / max(zg[1] - zg[0], 1e-300), 0, zg.size - 1 - 1e-9)
+    i0, j0 = fi.astype(np.int64), fj.astype(np.int64)
+    wi, wj = fi - i0, fj - j0
+    i1, j1 = np.minimum(i0 + 1, lnMg.size - 1), np.minimum(j0 + 1, zg.size - 1)
+    return (1 - wi) * ((1 - wj) * xc[i0, j0] + wj * xc[i0, j1]) + wi * ((1 - wj) * xc[i1, j0] + wj * xc[i1, j1])
 
 
 @functools.lru_cache(maxsize = 8)
