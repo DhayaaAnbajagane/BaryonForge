@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 from scipy import interpolate
 from tqdm import tqdm
-from ..utils.Tabulate import _get_parameter
+from ..utils.Tabulate import _get_parameter, _set_parameter, _record_parameters, _restore_parameters
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius, _batch_method
 from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _bucket_bounds, _scatter_entries, _zeros,
                       _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
@@ -371,6 +371,9 @@ class BaryonifyShell(DefaultRunner):
         thickness and of the baryonic model). Beyond it, the matter is the halo's correlated surroundings, moved by the
         map's transport and the other halos' own terms; pushing it in the cross term would move it twice. Without a
         two-halo excess (a model with no two-halo term), the core extends to the cutout.
+        With extra halo properties (a model tabulated with `other_params`), the correction is an average over the halos of
+        each mass and redshift: its tables use the median of each property over the catalog's halos near each (mass,
+        redshift) node, while the transport uses each halo's own values (a warning says so).
         Pixel masses of halos smaller than 4 pixels (R200c) are exact integrals over rings about the halo: each ring (radii
         log-spaced in the core, then half a pixel apart) carries its exact mass from the tabulated enclosed masses, times the
         fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane. This resolves the transport within the pixel
@@ -942,6 +945,19 @@ class BaryonifyShell(DefaultRunner):
         lnxg          = np.linspace(np.log(1e-3), np.log(1.05 * self.epsilon_max), n_x)
         tabs          = np.zeros([2, lnMg.size, zg.size, lnxg.size])
 
+        #Extra halo properties of the model (eg. concentration): the correction is an average over the halos of each mass and
+        #redshift, so its tables use, per (log M, z) node, the median of each property over the catalog's halos nearest the node
+        keys = list(_check_p_keys(self.model))
+        rep  = self._node_medians(H, keys, lnMg, zg)
+        if keys:
+            warnings.warn(f"model_correction is computed as a function of halo mass and redshift only: for the model's extra halo "
+                          f"properties {keys}, its tables use the median value of the catalog's halos near each (mass, redshift) node "
+                          f"(an average correction), while the transport uses each halo's own values.")
+        orig = _record_parameters(self.model.DMO, keys)
+        par  = lambda i, j: {k : rep[k][i, j] for k in keys}
+        def use(i, j):
+            for k in keys: _set_parameter(self.model.DMO, k, rep[k][i, j])
+
         #The two-halo term's correlation function depends only on z: tabulate it once per z node, not once per (M, z) node
         with _shared_xi([self.model.DMO], _TabulatedXi(cosmo)):
             for j, zz in enumerate(zg):
@@ -949,6 +965,7 @@ class BaryonifyShell(DefaultRunner):
                 Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
 
                 for i in range(lnMg.size):
+                    use(i, j)
                     S             = np.asarray(self.model.DMO.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                     S             = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                     tabs[0, i, j] = np.log(np.where(np.isnan(S), np.nanmin(S), S))
@@ -963,7 +980,7 @@ class BaryonifyShell(DefaultRunner):
             Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
 
             for i in range(lnMg.size):
-                d = np.asarray(self.model.displacement(np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float).reshape(-1) / Rg[i]
+                d = np.asarray(self.model.displacement(np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a, **par(i, j)), dtype = float).reshape(-1) / Rg[i]
                 self._c_disp[i, j] = np.where(np.exp(lnxg) < self.epsilon_max, np.nan_to_num(d), 0.0)
 
         tabs[1] = self._transport_table(lnxg, tabs[0])
@@ -977,15 +994,42 @@ class BaryonifyShell(DefaultRunner):
             Rg = _halo_radius(self.mass_def, cosmo, np.exp(lnMg), np.full(lnMg.shape, a)) / a
 
             for i in range(lnMg.size):
+                use(i, j)
                 S              = np.asarray(self.model.DMO.DarkMatter.projected(cosmo, np.exp(lnxg) * Rg[i], np.exp(lnMg[i]), a), dtype = float)
                 S              = np.where(np.isfinite(S) & (S > 0), S, np.nan)
                 S              = np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1e-30, S)
                 extra[0, i, j] = np.log(S)
 
+        _restore_parameters(orig)
         extra[1] = self._transport_table(lnxg, extra[0])
         extra[0] = self._transport_table(lnxg, extra[0], moved = False)
         tabs     = np.concatenate([tabs, extra])
         return lnMg, zg, lnxg, tabs
+
+
+    def _node_medians(self, H, keys, lnMg, zg):
+        """
+        Per (log M, z) node of the correction tables, the median of each extra halo property in `keys` over the catalog's
+        halos nearest that node (the catalog median where a node has none). Returns {key : array (log M nodes, z nodes)}.
+        """
+
+        out = {}
+        if not keys: return out
+
+        iM   = np.clip(np.rint((np.log(H['M']) - lnMg[0]) / max(lnMg[1] - lnMg[0], 1e-300)), 0, lnMg.size - 1).astype(np.int64)
+        iz   = np.clip(np.rint((1/H['a'] - 1 - zg[0]) / max(zg[1] - zg[0], 1e-300)), 0, zg.size - 1).astype(np.int64)
+        node = iM * zg.size + iz
+        srt  = np.argsort(node, kind = 'stable')
+        cut  = np.searchsorted(node[srt], np.arange(lnMg.size * zg.size + 1))
+
+        for k in keys:
+            v   = np.asarray(H['other'][k], dtype = float)[srt]
+            med = np.full(lnMg.size * zg.size, np.median(v))
+            for n in range(med.size):
+                if cut[n + 1] > cut[n]: med[n] = np.median(v[cut[n]:cut[n + 1]])
+            out[k] = med.reshape(lnMg.size, zg.size)
+
+        return out
 
 
     def _transport_table(self, lnxg, lnS, moved = True):

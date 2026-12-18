@@ -19,6 +19,7 @@ Test index:
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
     test_core_radii_crossover: checks the halos' core radius (one-halo / two-halo-excess crossover) on analytic tables.
+    test_model_correction_extra_properties: checks the correction with extra halo properties (warning, median per table node).
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
 """
 
@@ -590,6 +591,60 @@ def test_core_radii_crossover():
     mid = _core_radii(lnMg, zg, lnxg, tabd, tab1h, b, np.array([0.5 * (lnMg[0] + lnMg[1])]), np.array([0.3]), 4.0)
     np.testing.assert_allclose(mid, 0.5 * (exact[0] + exact[1]), rtol = 2e-3)
     np.testing.assert_array_equal(_core_radii(lnMg, zg, lnxg, np.log(one + b), tab1h, b, lnMg, np.full(3, 0.3), 4.0), 4.0)
+
+
+class DummyFloorGaussian(FloorGaussian):
+    """FloorGaussian with an extra parameter `dummy` that does not change it (an extra halo property for the model's table)."""
+
+    def __init__(self, width, floor, dummy = 1.0, **kwargs):
+        self.dummy = dummy
+        super().__init__(width, floor, **kwargs)
+
+
+def test_model_correction_extra_properties():
+    #A model tabulated with an extra halo property: the model correction warns that it depends on mass and redshift only, builds its
+    #tables at the median property of the halos near each node, restores the profiles' parameters, and (the property here not
+    #changing the profiles) gives the map of the same model without the property. The node medians, and the catalog median where a
+    #node has no halos
+    from BaryonForge.Runners.HealpixRunner import BaryonifyShell as BS
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE, M, z_h = 128, 1e15, 0.3
+    z_lo, z_hi    = 0.28, 0.32
+    chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
+    chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
+    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - 2*M) / (4*np.pi*chi_h**2)
+    def model(cls, **other):
+        DMO, DMB = cls(1.5, floor), cls(2.5, floor)
+        DMO.DarkMatter = cls(1.5, 0.0)
+        for P in (DMO, DMB, DMO.DarkMatter): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+        D = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+        D.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                             R_min=1e-3, R_max=60, N_samples_R=600, verbose=False, **other)
+        return D
+    ras  = [30.0, 30.0 + np.degrees(3.0 / chi_h)]
+    vec  = np.stack(hp.pix2vec(NSIDE, np.arange(hp.nside2npix(NSIDE))), axis = 1)
+    dmo  = np.full(vec.shape[0], floor * (4*np.pi/vec.shape[0]) * chi_h**2)
+    for ra in ras:
+        R    = np.arccos(np.clip(vec @ hp.ang2vec(ra, 10.0, lonlat=True), -1, 1)) * chi_h
+        dmo += M / (2*np.pi*1.5**2) * np.exp(-R**2/2/1.5**2) * (4*np.pi/vec.shape[0]) * chi_h**2
+    def run(D, **cols):
+        cat   = bfg.HaloLightConeCatalog(ras, [10.0, 10.0], [M, M], [z_h, z_h], params.copy(), **cols)
+        shell = bfg.LightconeShell(map=dmo, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+        return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=D, verbose=False, model_correction=True, correction_level=2).process()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        plain = run(model(FloorGaussian))
+    Dd = model(DummyFloorGaussian, other_params = {'dummy': [0.5, 1.0, 1.5]})
+    with pytest.warns(UserWarning, match = 'halo mass and redshift only'):
+        extra = run(Dd, dummy = np.array([0.7, 1.3]))
+    np.testing.assert_allclose(extra, plain, rtol = 0, atol = 1e-9 * dmo.max())
+    assert Dd.DMO.dummy == 1.0 and Dd.DMO.DarkMatter.dummy == 1.0
+    H = {'M': np.array([1e13, 1.1e13, 1e14, 1e14]), 'a': np.full(4, 1/1.3), 'other': {'dummy': np.array([1.0, 3.0, 7.0, 9.0])}}
+    med = BS._node_medians(None, H, ['dummy'], np.log(np.array([1e13, 1e14, 1e15])), np.array([0.3, 0.4]))['dummy']
+    np.testing.assert_allclose(med[:, 0], [2.0, 8.0, 5.0])
+    np.testing.assert_allclose(med[:, 1], 5.0)
 
 
 def test_displacement_pairs_match_batch():
