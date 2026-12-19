@@ -18,6 +18,7 @@ Test index:
     test_second_order_bias_counterterm: checks the b2 term vanishes at low k and the Lazeyras+16 polynomial.
     test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
     test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
+    test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
     test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference.
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
 """
@@ -255,6 +256,31 @@ def test_result_independent_of_other_triangles(cosmo, hmc):
     B_lo = bfg.utils.halomod_bispectrum(cosmo, hmc, k_lo, k_lo, k_lo, 1.0, prof)
     B_hi = bfg.utils.halomod_bispectrum(cosmo, hmc, k_hi, k_hi, k_hi, 1.0, prof)
     np.testing.assert_allclose(B_lo, B_hi[:2], rtol = 1e-4)
+
+
+def test_smooth_transition(cosmo, hmc):
+    prof = _nfw()
+    k    = np.array([0.05, 0.3, 1.0, 20.0])
+    a    = np.array([0.6, 1.0])
+    T    = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, a, prof, return_terms = True)
+    alph = lambda a_ : 0.8 + 0.5 * a_
+    B    = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, a, prof, smooth_transition = alph)
+    for ia, aa in enumerate(a):
+        ref = (T['1h'][ia]**alph(aa) + T['2h'][ia]**alph(aa) + T['3h'][ia]**alph(aa))**(1 / alph(aa))
+        np.testing.assert_allclose(B[ia], ref, rtol = 1e-12)
+
+    #alpha = 1 is the plain sum; alpha > 1 lowers the prediction; single-term regimes are unchanged
+    B1 = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, smooth_transition = lambda a_ : 1.0)
+    B0 = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof)
+    B2 = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, smooth_transition = lambda a_ : 1.5)
+    np.testing.assert_allclose(B1, B0, rtol = 1e-12)
+    assert np.all(B2 <= B0)
+    np.testing.assert_allclose(B2[-1], B0[-1], rtol = 1e-2)     # k = 20: 1-halo dominated
+
+    with pytest.raises(ValueError):
+        bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, smooth_transition = alph, get_3h = False)
+    with pytest.raises(ValueError):
+        bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, smooth_transition = alph, return_terms = True)
 
 
 #Reference output of bihalofit.c at z = 0, in h-units: k1, k2, k3 [h/Mpc], B [(Mpc/h)^6], baryon ratio

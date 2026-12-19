@@ -193,7 +193,8 @@ def bispectrum_tree(cosmo, k1, k2, k3, a, p_of_k_a = 'linear', extrap_pk = False
 def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 = None,
                        p_of_k_a = 'linear', halo_bias_2 = None,
                        get_1h = True, get_2h = True, get_3h = True,
-                       suppress_1h = None, suppress_2h = None, extrap_pk = False, return_terms = False):
+                       smooth_transition = None, suppress_1h = None, suppress_2h = None,
+                       extrap_pk = False, return_terms = False):
 
     """Computes the halo model bispectrum for three (possibly different) quantities,
     each defined by a halo profile. Leg :math:`i` of the triangle, with wavenumber
@@ -254,6 +255,16 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
         of the 3-halo term is not included.
     get_1h, get_2h, get_3h : bool
         whether to include each term.
+    smooth_transition : callable or None
+        modify the transition between the 1-, 2- and 3-halo terms, in the same way as pyccl's
+        ``halomod_power_spectrum`` does for the power spectrum (HMCode-style smoothing). It is a
+        function :math:`\\alpha(a)` of the scale factor, and the bispectrum becomes
+        :math:`(B_{\\rm 1h}^\\alpha + B_{\\rm 2h}^\\alpha + B_{\\rm 3h}^\\alpha)^{1/\\alpha}`.
+        For :math:`\\alpha > 1` this lowers the prediction where the terms are comparable (the
+        transition regime) and leaves the regimes dominated by a single term unchanged.
+        All three terms must be requested and should be positive. The appropriate
+        :math:`\\alpha` for the bispectrum generally differs from the one for the power spectrum,
+        and must be calibrated (e.g. on simulations). If ``None`` (default), the terms are summed.
     suppress_1h : callable or None
         an ad hoc damping of the large-scale 1-halo term, defined as in pyccl's
         ``halomod_power_spectrum`` by a function :math:`k_*(a)`. The factor
@@ -271,7 +282,8 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
         whether to extrapolate ``p_of_k_a`` outside its support in scale factor.
     return_terms : bool
         if ``True``, return a dict with the separate ``'1h'``, ``'2h'`` and ``'3h'`` terms
-        (terms that were not requested are zero) instead of their sum.
+        (terms that were not requested are zero) instead of their sum. Cannot be combined
+        with ``smooth_transition``.
 
     Returns
     -------
@@ -285,6 +297,12 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     K1, K2, K3 = _check_triangles(k1, k2, k3)
     a_use = np.atleast_1d(a).astype(float)
 
+    if smooth_transition is not None:
+        if not (get_1h and get_2h and get_3h):
+            raise ValueError("Transition region can only be modified "
+                             "when the 1-halo, 2-halo and 3-halo terms are all queried.")
+        if return_terms:
+            raise ValueError("The separate terms are not defined when smooth_transition is used.")
     if suppress_1h is not None:
         if not get_1h:
             raise ValueError("Can't suppress the 1-halo term when get_1h is False.")
@@ -367,8 +385,15 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
 
     if return_terms:
         return {t : _squeeze_output(terms[t], a, k1, k2, k3) for t in terms}
+
+    if smooth_transition is None:
+        out = terms['1h'] + terms['2h'] + terms['3h']
     else:
-        return _squeeze_output(terms['1h'] + terms['2h'] + terms['3h'], a, k1, k2, k3)
+        out = np.zeros_like(terms['1h'])
+        for ia, aa in enumerate(a_use):
+            alpha   = smooth_transition(aa)
+            out[ia] = (terms['1h'][ia]**alpha + terms['2h'][ia]**alpha + terms['3h'][ia]**alpha)**(1 / alpha)
+    return _squeeze_output(out, a, k1, k2, k3)
 
 
 def _bihalofit_ingredients(cosmo, a):
