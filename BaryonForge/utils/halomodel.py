@@ -10,7 +10,7 @@ __all__ = ['FlexibleHMCalculator', 'HaloBias2Lazeyras16', 'bispectrum_tree', 'ha
 
 class FlexibleHMCalculator(HMCalculator):
 
-    """This a modified class that implements a set of methods for
+    """A modified version of CCL's ``HMCalculator`` that implements a set of methods for
     computing various halo model quantities. A lot of these quantities
     will involve integrals of the sort:
 
@@ -23,7 +23,10 @@ class FlexibleHMCalculator(HMCalculator):
     We have modified the class to also allow for M_delta, the spherical overdensity
     mass used when computing the mass function or bias, to be different from M_tot,
     the actual total mass of the halo if we integrate the density profile to infinity.
-    This is an important effect when profiles are not truncated at R > R_delta.
+    This is an important effect when profiles are not truncated at R_delta. The low-mass
+    counterterms of the mass integrals then use M_tot, so that the integrals of the matter
+    profiles over the mass function and bias recover the mean matter density on large scales.
+    This applies to both :func:`pyccl.halos.halomod_power_spectrum` and :func:`halomod_bispectrum`.
 
     Parameters
     ----------
@@ -33,26 +36,26 @@ class FlexibleHMCalculator(HMCalculator):
         the halo bias function to use
     halo_m_to_mtot : function
         A function that converts M_delta mass to M_tot (latter integrated to r = infinity).
-        Use an instance of the `~baryonforge.utils.Mdelta_to_Mtot` class.
+        Use an instance of the :class:`~BaryonForge.Profiles.misc.Mdelta_to_Mtot` class.
     mass_def : str or :class:`~pyccl.halos.massdef.MassDef`
         the halo mass definition to use
     log10M_min : float
         lower bound of the mass integration range (base-10 logarithmic).
-    log10M_max : float 
-        lower bound of the mass integration range (base-10 logarithmic).
-    nM : int 
-        number of uniformly-spaced samples in :math:`\\log_{10}(M)`to be used in the mass integrals.
-    integration_method_M : str 
+    log10M_max : float
+        upper bound of the mass integration range (base-10 logarithmic).
+    nM : int
+        number of uniformly-spaced samples in :math:`\\log_{10}(M)` to be used in the mass integrals.
+    integration_method_M : str
         integration method to use in the mass integrals. Options: "simpson" and "spline".
     """ # noqa
-    
+
     def __init__(self, *, mass_function, halo_bias, halo_m_to_mtot, mass_def = None,
                  log10M_min = 8., log10M_max = 16., nM = 128,
                  integration_method_M = 'simpson',):
 
         self.halo_m_to_mtot = halo_m_to_mtot
-        super().__init__(mass_function = mass_function, 
-                         halo_bias = halo_bias, 
+        super().__init__(mass_function = mass_function,
+                         halo_bias = halo_bias,
                          mass_def  = mass_def,
                          log10M_min = log10M_min, log10M_max = log10M_max, nM = nM,
                          integration_method_M = integration_method_M)
@@ -231,7 +234,16 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     profiles are always evaluated with two extra anchor wavenumbers, ``1e-4`` and ``1e2``
     (in 1/Mpc), which makes the result for a given triangle independent of the other triangles
     in the call. Profiles should still use wide FFTLog padding (e.g. ``padding_lo_fftlog = 1e-8``,
-    ``padding_hi_fftlog = 1e8``, as in the power spectrum examples).
+    ``padding_hi_fftlog = 1e8``, as in the power spectrum examples). The bispectrum is cubic in the
+    profiles, so it is three times more sensitive than the power spectrum to the FFTLog accuracy of
+    :math:`u(k|M)`. CCL's FFTLog overestimates the profiles by a constant fraction of roughly
+    :math:`(3 + q)\\ln(10) / n` (``q = plaw_fourier``, ``n = n_per_decade``), e.g. about 0.7% in the
+    bispectrum for ``n_per_decade = 1000`` and ``plaw_fourier = -2``.
+
+    For the matter bispectrum, the 1-halo term and the pair integral of the 2-halo term do not vanish
+    on large scales, while the true bispectrum approaches tree level. Use ``suppress_1h`` and
+    ``suppress_2h`` (e.g. with :math:`k_* \\sim 0.03\\,{\\rm Mpc}^{-1}`) to remove these pieces, as is done
+    with ``suppress_1h`` for the power spectrum.
 
     Parameters
     ----------
@@ -394,14 +406,14 @@ def _bihalofit_ingredients(cosmo, a):
     #Nonlinear scale, effective index, sigma8(z) and Omega_m(z) entering BiHalofit.
     #Everything here is in h-units, as in the reference implementation.
     h   = cosmo['h']
-    kh  = np.geomspace(1e-5, 1e4, 8000)                         # [h/Mpc]
-    pkh = ccl.linear_matter_power(cosmo, kh * h, a) * h**3      # [(Mpc/h)^3]
+    kh  = np.geomspace(1e-5, 1e4, 8000)                         #[h/Mpc]
+    pkh = ccl.linear_matter_power(cosmo, kh * h, a) * h**3      #[(Mpc/h)^3]
     lnk = np.log(kh)
 
     def sigma(R, j):
         x = kh * R
-        if j == 1: W = np.exp(-0.5 * x**2)       # gaussian
-        if j == 2: W = x * np.exp(-0.5 * x**2)   # 1st derivative of gaussian
+        if j == 1: W = np.exp(-0.5 * x**2)       #gaussian
+        if j == 2: W = x * np.exp(-0.5 * x**2)   #1st derivative of gaussian
         return np.sqrt(simpson(kh**3 * pkh * W**2, x = lnk) / (2 * np.pi**2))
 
     #r_sigma = 1/k_sigma, defined by sigma_gauss(r_sigma) = 1 (Eq. B1 of Takahashi+2020)
@@ -424,7 +436,8 @@ def bihalofit_bispectrum(cosmo, k1, k2, k3, a):
     the authors' reference C code (``bihalofit.c``, version with the March 2020 bug fix),
     vectorized over triangles. The linear power spectrum, :math:`\\sigma_8(z)` and
     the nonlinear scale are taken from ``cosmo``. The fit is calibrated for flat
-    (w)CDM cosmologies.
+    (w)CDM cosmologies. As in the reference code, the tree-level bispectrum is
+    returned for :math:`z > 10`.
 
     Parameters
     ----------
@@ -449,17 +462,21 @@ def bihalofit_bispectrum(cosmo, k1, k2, k3, a):
     out = np.zeros([a_use.size, K1.size])
     for ia, aa in enumerate(a_use):
 
+        if aa < 1/11:
+            out[ia] = bispectrum_tree(cosmo, K1, K2, K3, aa)
+            continue
+
         I   = _bihalofit_ingredients(cosmo, aa)
         h   = I['h']
         neff, ls8, r_sigma = I['n_eff'], I['logsigma8z'], I['r_sigma']
 
-        k = np.stack([K1, K2, K3]) / h                  # [h/Mpc]
+        k = np.stack([K1, K2, K3]) / h                  #[h/Mpc]
         q = k * r_sigma
-        ksort  = np.sort(k, axis = 0)[::-1]             # k[0] >= k[1] >= k[2]
-        r1     = ksort[2] / ksort[0]                    # Eq. (B8)
+        ksort  = np.sort(k, axis = 0)[::-1]             #k[0] >= k[1] >= k[2]
+        r1     = ksort[2] / ksort[0]                    #Eq. (B8)
         r2     = (ksort[1] + ksort[2] - ksort[0]) / ksort[0]
 
-        # 1-halo term parameters in Eq. (B7)
+        #1-halo term parameters in Eq. (B7)
         an = 10**(-2.167 - 2.944*ls8 - 1.106*ls8**2 - 2.865*ls8**3 - 0.310*r1**(10**(0.182 + 0.57*neff)))
         bn = 10**(-3.428 - 2.681*ls8 + 1.624*ls8**2 - 0.095*ls8**3)
         cn = 10**(0.159 - 1.107*neff)
@@ -467,10 +484,10 @@ def bihalofit_bispectrum(cosmo, k1, k2, k3, a):
         alphan = np.minimum(alphan, 1 - (2/3)*ns)
         betan  = 10**(-1.731 - 2.845*neff - 1.4995*neff**2 - 0.2811*neff**3 + 0.007*r2)
 
-        # 1-halo term bispectrum in Eq. (B4)
+        #1-halo term bispectrum in Eq. (B4)
         BS1h = np.prod(1 / (an * q**alphan + bn * q**betan) / (1 + 1 / (cn * q)), axis = 0)
 
-        # 3-halo term parameters in Eq. (B9)
+        #3-halo term parameters in Eq. (B9)
         fn  = 10**(-10.533 - 16.838*neff - 9.3048*neff**2 - 1.8263*neff**3)
         gn  = 10**(2.787 + 2.405*neff + 0.4577*neff**2)
         hn  = 10**(-1.118 - 0.394*neff)
@@ -482,16 +499,16 @@ def bihalofit_bispectrum(cosmo, k1, k2, k3, a):
         en  = 10**(-0.632 + 0.646*neff)
         dn  = 10**(-0.483 + 0.892*ls8 - 0.086*I['omz'])
 
-        # enhanced P(k) in Eq. (B6), with the linear P(k) at this redshift
+        #Enhanced P(k) in Eq. (B6), with the linear P(k) at this redshift
         PL  = np.exp(np.interp(np.log(k), np.log(I['kh']), np.log(I['pkh'])))
         PSE = (1 + fn * q**2) / (1 + gn * q + hn * q**2) * PL + 1 / (mn * q**mun + nn * q**nun) / (1 + (pn * q)**(-3))
 
-        # 3-halo term bispectrum in Eq. (B5), with F2 = F2_tree + dn * q_3
+        #3-halo term bispectrum in Eq. (B5), with F2 = F2_tree + dn * q_3
         F2 = lambda i, j, l : _F2(k[i], k[j], k[l]) + dn * q[l]
         BS3h = 2 * (F2(0, 1, 2) * PSE[0] * PSE[1] + F2(1, 2, 0) * PSE[1] * PSE[2] + F2(2, 0, 1) * PSE[2] * PSE[0])
         BS3h = BS3h * np.prod(1 / (1 + en * q), axis = 0)
 
-        out[ia] = (BS1h + BS3h) / h**6                  # (Mpc/h)^6 -> Mpc^6
+        out[ia] = (BS1h + BS3h) / h**6                  #(Mpc/h)^6 -> Mpc^6
 
     return _squeeze_output(out, a, k1, k2, k3)
 
@@ -520,7 +537,7 @@ def bihalofit_baryon_ratio(cosmo, k1, k2, k3, a):
 
     K1, K2, K3 = _check_triangles(k1, k2, k3)
     a_use = np.atleast_1d(a).astype(float)
-    k     = np.stack([K1, K2, K3]) / cosmo['h']   # [h/Mpc]
+    k     = np.stack([K1, K2, K3]) / cosmo['h']   #[h/Mpc]
     x     = np.log10(k)
 
     out = np.ones([a_use.size, K1.size])

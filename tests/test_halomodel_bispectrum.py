@@ -19,7 +19,7 @@ Test index:
     test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
     test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
     test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
-    test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference.
+    test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference (z = 0, 1).
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
 """
 
@@ -302,13 +302,26 @@ BIHALOFIT_REF = np.array([
 ])
 
 
+#Same triangles at z = 1. The reference code's growth factor ignores radiation, which CCL includes (~0.1% in D).
+BIHALOFIT_REF_Z1 = np.array([9.4084976912e+07, 3.9107639703e+05, 6.9974262466e+01, 7.4694159345e+06,
+                             4.3280285035e+04, 5.6030559401e+05, 3.3756432178e+06, 3.3852456524e+01])
+BIHALOFIT_RB_Z1  = np.array([1.0000000208e+00, 9.9981795877e-01, 7.8118852394e-01, 9.9992648152e-01,
+                             8.5983418988e-01, 9.9922833191e-01, 9.9997540315e-01, 7.9093987143e-01])
+
+
 def test_bihalofit_matches_reference_code(cosmo):
     h = cosmo['h']
     k1, k2, k3 = BIHALOFIT_REF[:, :3].T * h
-    B  = bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, 1.0) * h**6
-    Rb = bfg.utils.bihalofit_baryon_ratio(cosmo, k1, k2, k3, 1.0)
-    np.testing.assert_allclose(B,  BIHALOFIT_REF[:, 3], rtol = 1e-3)
-    np.testing.assert_allclose(Rb, BIHALOFIT_REF[:, 4], rtol = 1e-8)
+    B  = bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, [0.5, 1.0]) * h**6
+    Rb = bfg.utils.bihalofit_baryon_ratio(cosmo, k1, k2, k3, [0.5, 1.0])
+    np.testing.assert_allclose(B[1],  BIHALOFIT_REF[:, 3], rtol = 1e-3)
+    np.testing.assert_allclose(Rb[1], BIHALOFIT_REF[:, 4], rtol = 1e-8)
+    np.testing.assert_allclose(B[0],  BIHALOFIT_REF_Z1, rtol = 2e-3)
+    np.testing.assert_allclose(Rb[0], BIHALOFIT_RB_Z1, rtol = 1e-8)
+
+    #Beyond z = 10 the reference code returns the tree-level bispectrum
+    np.testing.assert_allclose(bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, 0.05),
+                               bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, 0.05), rtol = 1e-12)
 
 
 def test_bihalofit_approaches_tree_level(cosmo):
