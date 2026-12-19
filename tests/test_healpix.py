@@ -21,6 +21,9 @@ Test index:
     test_core_radii_crossover: checks the halos' core radius (one-halo / two-halo-excess crossover) on analytic tables.
     test_model_correction_extra_properties: checks the correction with extra halo properties (warning, median per table node).
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
+    test_cubic_deposit_weights: checks the cubic deposit's weights (sum 1, exact at pixel centres, bilinear near the poles).
+    test_cubic_deposit_keeps_small_scale_power: checks the bilinear deposit smooths a rotated field and the cubic one does not.
+    test_deposit_option_validation: checks invalid deposit settings are refused.
 """
 
 import warnings
@@ -533,8 +536,10 @@ def test_model_correction_recovers_exact_model_halo():
         err   = lambda m: np.abs(m[near] - exact[near]).sum()
         plain = err(run())
         corr  = err(run(model_correction=True))
-        print('z', z_h, 'plain', plain, 'corrected', corr)
+        cubic = err(run(model_correction=True, deposit='cubic'))   #the correction uses the map's deposit
+        print('z', z_h, 'plain', plain, 'corrected', corr, 'corrected (cubic deposit)', cubic)
         assert corr < 0.1 * plain
+        assert cubic < 0.1 * plain
 
 
 def test_cross_term_conserves_mass():
@@ -572,8 +577,78 @@ def test_cross_term_conserves_mass():
         assert np.isfinite(out).all()
         return R.correction_net_mass, out
     for zs in ([z_h, z_h], [0.285, 0.315]):                                #near in 3D; ~110 Mpc apart along the line of sight
-        pair = run([0, 1], zs)[0]
-        assert abs(pair - run([0], zs)[0] - run([1], zs)[0]) < 1e-9 * dmo.sum()
+        for dep in ('bilinear', 'cubic'):
+            pair = run([0, 1], zs, deposit=dep)[0]
+            assert abs(pair - run([0], zs, deposit=dep)[0] - run([1], zs, deposit=dep)[0]) < 1e-9 * dmo.sum()
+
+
+def test_cubic_deposit_weights():
+    #The cubic weights sum to 1, reproduce a pixel at its own centre (weight 1), and are the bilinear ones near the poles: where the
+    #stencil would reach the first ring (4 pixels), i.e. above the third ring, |z| > 1 - 3 / NSIDE^2
+    NSIDE = 32
+    rt    = _kernels.hp_ring_tables(NSIDE)
+    rng   = np.random.default_rng(3)
+    cp, cw, bp, bw = np.empty(16, np.int64), np.empty(16), np.empty(4, np.int64), np.empty(4)
+    v     = rng.normal(size=(2000, 3)); v /= np.linalg.norm(v, axis=1)[:, None]
+    for x, y, z in v:
+        _kernels.hp_interp_cubic(NSIDE, x, y, z, *rt, cp, cw)
+        assert abs(cw.sum() - 1) < 1e-12
+    z_cap = 1 - 3 / NSIDE**2
+    for z in rng.choice([-1, 1], 400) * (1 - rng.uniform(0, 3 * (1 - z_cap), 400)):
+        f = rng.uniform(0, 2 * np.pi); s = np.sqrt(1 - z * z)
+        x, y = s * np.cos(f), s * np.sin(f)
+        _kernels.hp_interp_cubic(NSIDE, x, y, z, *rt, cp, cw)
+        assert abs(cw.sum() - 1) < 1e-12
+        if abs(z) > z_cap:
+            _kernels.hp_interp_tab(NSIDE, x, y, z, *rt, bp, bw, True)
+            assert np.array_equal(cp[:4], bp) and np.allclose(cw[:4], bw) and np.all(cw[4:] == 0)
+        else:
+            assert np.count_nonzero(cw) > 4
+    for p in rng.integers(0, hp.nside2npix(NSIDE), 300):
+        x, y, z = hp.pix2vec(NSIDE, p)
+        _kernels.hp_interp_cubic(NSIDE, x, y, z, *rt, cp, cw)
+        assert abs(cw[cp == p].sum() - 1) < 1e-9
+
+
+def test_cubic_deposit_keeps_small_scale_power():
+    #A band-limited field moved by a rotation about the z axis by a third of a pixel (which keeps its power spectrum): the bilinear
+    #deposit smooths it (loses power up to the pixel scale), the cubic deposit keeps the power; both conserve the mass
+    NSIDE = 64
+    np.random.seed(1)
+    cl    = np.zeros(2 * NSIDE + 1); cl[2:] = np.arange(2, 2 * NSIDE + 1)**-1.0
+    m     = hp.synfast(cl, NSIDE, lmax = 2 * NSIDE) + 10.0
+    pix   = np.arange(m.size)
+    v     = np.stack(hp.pix2vec(NSIDE, pix), axis=1)
+    a     = 0.3 * hp.nside2resol(NSIDE)
+    vr    = v @ np.array([[np.cos(a), np.sin(a), 0], [-np.sin(a), np.cos(a), 0], [0, 0, 1]])
+    off   = np.ascontiguousarray(vr - v)
+
+    th, ph   = hp.vec2ang(vr)
+    bp, bw   = hp.get_interp_weights(NSIDE, th, ph)
+    bilinear = np.zeros(m.size); np.add.at(bilinear, bp.T.ravel(), (bw.T * m[:, None]).ravel())
+    cp, cw   = np.empty((m.size, 16), np.int64), np.empty((m.size, 16))
+    _kernels._map_weights_cubic(NSIDE, pix, off, *_kernels.hp_ring_tables(NSIDE), cp, cw)
+    cubic    = np.zeros(m.size); np.add.at(cubic, cp.ravel(), (cw * m[:, None]).ravel())
+
+    for out in (bilinear, cubic): assert abs(out.sum() / m.sum() - 1) < 1e-12
+    c0  = hp.anafast(m - 10.0, lmax = 2 * NSIDE)
+    sel = slice(NSIDE // 2, NSIDE)
+    rb  = (hp.anafast(bilinear - 10.0, lmax = 2 * NSIDE) / c0)[sel].mean() - 1
+    rc  = (hp.anafast(cubic - 10.0, lmax = 2 * NSIDE) / c0)[sel].mean() - 1
+    print('power change, ell NSIDE/2 - NSIDE: bilinear', rb, 'cubic', rc)
+    assert rb < -0.02
+    assert abs(rc) < 0.2 * abs(rb)
+
+
+def test_deposit_option_validation():
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    shell  = bfg.LightconeShell(map=np.ones(hp.nside2npix(8)), cosmo=params.copy())
+    cat    = bfg.HaloLightConeCatalog([30.0], [10.0], [1e14], [0.3], params.copy())
+    with pytest.raises(ValueError):
+        bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, deposit='quartic')
+    with pytest.raises(ValueError):
+        bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, deposit='cubic', subpixel_tracers=True)
 
 
 def test_core_radii_crossover():

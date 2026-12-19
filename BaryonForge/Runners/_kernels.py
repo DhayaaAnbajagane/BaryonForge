@@ -235,7 +235,7 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
     """
 
     for i in range(parent_pix_vals.size):
-        for j in range(4):
+        for j in range(child_pix.shape[1]):
             hmap[child_pix[i, j]] += child_weights[i, j] * parent_pix_vals[i]
     return hmap
 
@@ -264,17 +264,17 @@ def _moved_pixels(offsets):
 
 @njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, tot, Pnp, cum,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, bounds, count):
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, bounds, count, cubic):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
     R_ang, chi / R200c xr, R200c^2 R2, map units per table mass unit = pixel area chi^2 q_unit unit, background bk, polar flag):
     the pixel masses (the polar quadrature `_polar_halo`, or the given Pnp = P0, Pb, P1 of the pair for the other halos) and the
-    9 deposits of each pair: its pixel (Pb - c_bkg), the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the
-    4 weights), and by the total offset (-P1 times the weights). The cores' motion by the other halos (the cross term) is added
-    by BaryonifyShell at sub-pixel level. The non-zero deposits are written, in this order, to idx, val
-    (size 9 per pair), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads'
-    ranges; not counted for a single range); returns their number.
+    1 + 2 nw deposits of each pair (nw = 4 for the bilinear deposit, 16 with `cubic`, as the map's transport): its pixel
+    (Pb - c_bkg), the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the nw weights), and by the total offset
+    (-P1 times the weights). The cores' motion by the other halos (the cross term) is added by BaryonifyShell at sub-pixel level.
+    The non-zero deposits are written, in this order, to idx, val (size 1 + 2 nw per pair), and counted in count[b + 1] for the
+    range b of their pixel (`bounds`, the accumulating threads' ranges; not counted for a single range); returns their number.
     """
 
     n    = pix.size
@@ -290,11 +290,12 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     qx  = np.empty(4)
     qy  = np.empty(4)
     iv  = np.empty((8, 2))
-    cp  = np.empty(4, dtype = np.int64)
+    cp  = np.empty(16, dtype = np.int64)
 
-    cw   = np.empty(4)
-    tp   = np.empty(4, dtype = np.int64)
-    tw   = np.empty(4)
+    cw   = np.empty(16)
+    tp   = np.empty(16, dtype = np.int64)
+    tw   = np.empty(16)
+    nw   = 16 if cubic else 4
     e1   = np.empty(3)
     e2   = np.empty(3)
     nmax = 0
@@ -367,17 +368,36 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
 
         for jj in range(m):
             j  = a + jj
-            _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], own[j], rt0, rt1, rt2, rt3, cp, cw)
-            _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], tot[j], rt0, rt1, rt2, rt3, tp, tw)
+            _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], own[j], rt0, rt1, rt2, rt3, cp, cw, cubic)
+            _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], tot[j], rt0, rt1, rt2, rt3, tp, tw, cubic)
+
+            if cubic:
+                #The own and total offsets usually land in the same 16 pixels (they differ by the other halos' push): then
+                #one deposit per pixel, with the pair's pixel term folded in (fewer entries to accumulate)
+                same = True
+                for k in range(16):
+                    if cp[k] != tp[k]:
+                        same = False
+                        break
+
+                if same:
+                    a_o, a_t, v0 = c_bkg - P[0, jj] + P[2, jj], -P[2, jj], P[1, jj] - c_bkg
+                    for k in range(16):
+                        v = a_o * cw[k] + a_t * tw[k]
+                        if (v0 != 0.0) and (cp[k] == pix[j]):
+                            v += v0; v0 = 0.0
+                        if v != 0.0: idx[nd] = cp[k]; val[nd] = v; nd += 1
+                    if v0 != 0.0: idx[nd] = pix[j]; val[nd] = v0; nd += 1
+                    continue
 
             v = P[1, jj] - c_bkg
             if v != 0.0: idx[nd] = pix[j]; val[nd] = v; nd += 1
 
-            for k in range(4):
+            for k in range(nw):
                 v = (c_bkg - P[0, jj] + P[2, jj]) * cw[k]
                 if v != 0.0: idx[nd] = cp[k]; val[nd] = v; nd += 1
 
-            for k in range(4):
+            for k in range(nw):
                 v = -P[2, jj] * tw[k]
                 if v != 0.0: idx[nd] = tp[k]; val[nd] = v; nd += 1
 
@@ -434,27 +454,69 @@ def _subpixel_masses(nf, cring, hc, tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit,
 
 
 @njit(nogil = True, cache = True)
-def _subpixel_deposits(nside, level, cring, cx, cy, cz, own, u, m, rt0, rt1, rt2, rt3, idx, val):
-    """The sub-pixel cross term's deposits, 8 per child: + its mass m deposited bilinearly at the children's NSIDE (_deposit_weights, ring
-    tables rt* of nside 2^level) with its own offset + u, - with its own offset; each into the parent pixel (RING, nside) of the landing pixel."""
+def _subpixel_deposits(nside, level, cring, cx, cy, cz, own, u, m, rt0, rt1, rt2, rt3, idx, val, cubic):
+    """The sub-pixel cross term's deposits: + each child's mass m deposited at the children's NSIDE (_deposit_weights, ring tables rt*
+    of nside 2^level) with its own offset + u, - with its own offset; each into the parent pixel (RING, nside) of the landing pixel.
+    Bilinear: 8 entries per child. With `cubic`: the two deposits' 2 x 16 entries combined per parent pixel (at most 32, usually a few),
+    zeros dropped. Returns the number of entries written to idx, val."""
 
     n2     = 1 << level
     nf     = nside * n2
-    cp, cw = np.empty(4, dtype = np.int64), np.empty(4)
+    cp, cw = np.empty(16, dtype = np.int64), np.empty(16)
+    tp, tw = np.empty(16, dtype = np.int64), np.empty(16)
+    up, uv = np.empty(32, dtype = np.int64), np.empty(32)
     off    = np.empty(3)
     k      = 0
 
     for n in range(cring.size):
-        for t in range(2):
-            sgn = 1.0 if t == 0 else -1.0
-            for d in range(3): off[d] = own[n, d] + (u[n, d] if t == 0 else 0.0)
+        if not cubic:
+            for t in range(2):
+                sgn = 1.0 if t == 0 else -1.0
+                for d in range(3): off[d] = own[n, d] + (u[n, d] if t == 0 else 0.0)
 
-            _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], off, rt0, rt1, rt2, rt3, cp, cw)
-            for q in range(4):
-                gx, gy, gf = _ring2xyf(nf, cp[q])
-                idx[k]     = _xyf2ring(nside, gx // n2, gy // n2, gf)
-                val[k]     = sgn * m[n] * cw[q]
-                k += 1
+                _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], off, rt0, rt1, rt2, rt3, cp, cw, False)
+                for q in range(4):
+                    gx, gy, gf = _ring2xyf(nf, cp[q])
+                    idx[k]     = _xyf2ring(nside, gx // n2, gy // n2, gf)
+                    val[k]     = sgn * m[n] * cw[q]
+                    k += 1
+            continue
+
+        #cubic: the deposits with (cp, cw) and without (tp, tw) the other halos' push u, then per parent pixel
+        for d in range(3): off[d] = own[n, d] + u[n, d]
+        _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], off, rt0, rt1, rt2, rt3, cp, cw, True)
+        _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], own[n], rt0, rt1, rt2, rt3, tp, tw, True)
+
+        same = True
+        for q in range(16):
+            if cp[q] != tp[q]:
+                same = False
+                break
+
+        nu = 0
+        for t in range(1 if same else 2):
+            for q in range(16):
+                if same:  v = m[n] * (cw[q] - tw[q]); c = cp[q]
+                elif t == 0: v = m[n] * cw[q];        c = cp[q]
+                else:        v = -m[n] * tw[q];       c = tp[q]
+                if v == 0.0: continue
+
+                gx, gy, gf = _ring2xyf(nf, c)
+                par        = _xyf2ring(nside, gx // n2, gy // n2, gf)
+                f          = -1
+                for e in range(nu):
+                    if up[e] == par:
+                        f = e
+                        break
+                if f >= 0: uv[f] += v
+                else:
+                    up[nu] = par; uv[nu] = v; nu += 1
+
+        for e in range(nu):
+            if uv[e] != 0.0:
+                idx[k] = up[e]; val[k] = uv[e]; k += 1
+
+    return k
 
 
 @njit(nogil = True, cache = True)
@@ -502,21 +564,24 @@ def _cell_neighbours(pos, reach, order, cstart, cell, dims, j0, j1, count, out, 
 
 
 @njit(nogil = True, cache = True)
-def _background_deposits(nside, mp, offsets, c_bkg, rt0, rt1, rt2, rt3, idx, val):
-    """The whole-pixel transport of a uniform background c_bkg by the offsets of the moved pixels mp, minus the background:
-    idx/val[5 n .. 5 n + 3] = its 4 deposits (-c_bkg times the weights; the sign of the runner's background term), and
-    idx/val[5 n + 4] = + c_bkg at the pixel."""
+def _background_deposits(nside, mp, offsets, c_bkg, rt0, rt1, rt2, rt3, idx, val, cubic):
+    """The whole-pixel transport of a uniform background c_bkg by the offsets of the moved pixels mp, minus the background, with
+    nw = 4 (bilinear) or 16 (`cubic`) deposits per pixel: idx/val[(nw + 1) n .. (nw + 1) n + nw - 1] = its deposits (-c_bkg times the
+    weights; the sign of the runner's background term), and idx/val[(nw + 1) n + nw] = + c_bkg at the pixel."""
 
-    cp = np.empty(4, dtype = np.int64)
-    cw = np.empty(4)
+    cp = np.empty(16, dtype = np.int64)
+    cw = np.empty(16)
+    nw = 16 if cubic else 4
+    s  = nw + 1
 
     for n in range(mp.size):
         p       = mp[n]
         x, y, z = hp_pix2vec(nside, p)
-        hp_interp_tab(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, cp, cw, True)
+        if cubic: hp_interp_cubic(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, cp, cw)
+        else:     hp_interp_tab(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, cp, cw, True)
 
-        for k in range(4): idx[5*n + k] = cp[k]; val[5*n + k] = -c_bkg * cw[k]
-        idx[5*n + 4] = p; val[5*n + 4] = c_bkg
+        for k in range(nw): idx[s*n + k] = cp[k]; val[s*n + k] = -c_bkg * cw[k]
+        idx[s*n + nw] = p; val[s*n + nw] = c_bkg
 
 
 @njit(nogil = True, cache = True)
@@ -804,16 +869,30 @@ def _seg_find(pix, a, b, q):
 
 
 @njit(nogil = True, cache = True)
-def _deposit_weights(nside, pix, x, y, z, off, rt0, rt1, rt2, rt3, cp, cw):
-    """Bilinear deposit of the pixel pix (centre x, y, z) displaced by the unit-vector offset off: its 4 pixels and weights; a pixel
-    with no offset stays in place (weights 1, 0, 0, 0), as in the map's transport."""
+def _deposit_weights(nside, pix, x, y, z, off, rt0, rt1, rt2, rt3, cp, cw, cubic = False):
+    """Deposit of the pixel pix (centre x, y, z) displaced by the unit-vector offset off: its 4 pixels and bilinear weights, or with
+    `cubic` its 16 pixels and cubic weights (`hp_interp_cubic`; cp, cw of size 16); a pixel with no offset stays in place (weights
+    1, 0, ...), as in the map's transport."""
 
     if off[0] == 0.0 and off[1] == 0.0 and off[2] == 0.0:
-        for k in range(4): cp[k] = pix
-        cw[0], cw[1], cw[2], cw[3] = 1.0, 0.0, 0.0, 0.0
+        for k in range(16 if cubic else 4):
+            cp[k] = pix; cw[k] = 0.0
+        cw[0] = 1.0
         return
 
-    hp_interp_tab(nside, x + off[0], y + off[1], z + off[2], rt0, rt1, rt2, rt3, cp, cw, True)
+    if cubic: hp_interp_cubic(nside, x + off[0], y + off[1], z + off[2], rt0, rt1, rt2, rt3, cp, cw)
+    else:     hp_interp_tab(nside, x + off[0], y + off[1], z + off[2], rt0, rt1, rt2, rt3, cp, cw, True)
+
+
+@njit(nogil = True, cache = True)
+def _map_weights_cubic(nside, pix, offsets, rt0, rt1, rt2, rt3, c_pix, c_w):
+    """The map's transport with the cubic deposit: the 16 pixels and weights (c_pix, c_w of shape (n, 16)) of the moved pixels pix,
+    each at its centre displaced by offsets[pix]."""
+
+    for j in range(pix.size):
+        p       = pix[j]
+        x, y, z = hp_pix2vec(nside, p)
+        hp_interp_cubic(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, c_pix[j], c_w[j])
 
 
 @njit(nogil = True, cache = True)
@@ -1029,6 +1108,61 @@ def hp_interp_tab(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt, fast 
         wtheta  = (theta - theta1) / (theta2 - theta1)
         wgt[0] *= (1 - wtheta); wgt[1] *= (1 - wtheta)
         wgt[2] *= wtheta;       wgt[3] *= wtheta
+
+
+@njit(nogil = True, cache = True)
+def hp_interp_cubic(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt):
+    """
+    The 16 pixels and cubic (Catmull-Rom) weights at the direction (x, y, z) (RING), into pix and wgt: the 4 rings around it (the two
+    bracketing rings of the bilinear weights, `hp_interp_tab`, and one more on each side), with weights in its fractional position
+    between the bracketing rings, and on each ring the 4 pixels around its longitude, with weights in its fractional position along
+    the ring. The weights sum to 1. Near the poles (a ring of the stencil missing, or with fewer than 8 pixels), the bilinear weights,
+    padded with zero weights.
+    """
+
+    r     = np.sqrt(x*x + y*y + z*z)
+    cz    = z / r
+    theta = _atan2_c(np.sqrt(x*x + y*y), z)
+    phi   = _atan2_c(y, x)
+    if phi < 0: phi += 2 * np.pi
+    az    = abs(cz)
+
+    if az <= 2.0 / 3.0:
+        ir1 = np.int64(nside * (2 - 1.5 * cz))
+    else:
+        ir1 = np.int64(nside * np.sqrt(3 * (1 - az)))
+        if cz <= 0: ir1 = 4 * nside - ir1 - 1
+
+    if (ir1 < 2) or (ir1 + 2 > 4 * nside - 1) or (rnpix[ir1 - 1] < 8) or (rnpix[ir1 + 2] < 8):
+        hp_interp_tab(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt, True)
+        for k in range(4, 16):
+            pix[k] = pix[0]; wgt[k] = 0.0
+        return
+
+    #Catmull-Rom weights of the rings ir1 - 1 .. ir1 + 2
+    t  = (theta - rtheta[ir1]) / (rtheta[ir1 + 1] - rtheta[ir1])
+    t2 = t * t; t3 = t2 * t
+    a0, a1 = 0.5 * (-t + 2.0 * t2 - t3), 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3)
+    a2, a3 = 0.5 * (t + 4.0 * t2 - 3.0 * t3), 0.5 * (-t2 + t3)
+
+    for q in range(4):
+        aq   = a0 if q == 0 else (a1 if q == 1 else (a2 if q == 2 else a3))
+        ir   = ir1 - 1 + q
+        sp, nr, sh = rstart[ir], rnpix[ir], rshift[ir]
+        dphi = 2 * np.pi / nr
+        tmp  = phi / dphi - 0.5 * sh
+        i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
+        s    = tmp - i1
+        s2   = s * s; s3 = s2 * s
+
+        for e in range(4):
+            i = i1 - 1 + e
+            if i < 0:     i += nr
+            elif i >= nr: i -= nr
+            b = 0.5 * (-s + 2.0 * s2 - s3) if e == 0 else (0.5 * (2.0 - 5.0 * s2 + 3.0 * s3) if e == 1 else
+                (0.5 * (s + 4.0 * s2 - 3.0 * s3) if e == 2 else 0.5 * (-s2 + s3)))
+            pix[4*q + e] = sp + i
+            wgt[4*q + e] = aq * b
 
 
 def hp_ring_tables(nside):
@@ -1437,12 +1571,14 @@ def _precompile():
             (_discs,             (i8, f2, f1, i1, i8, i1, i1, f1, i1)),
             (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
             (_pix_vectors,       (i8, i1, f1, f1, f1)),
-            (_background_deposits, (i8, i1, f2, f, i1, i1, f1, i1, i1, f1)),
+            (_background_deposits, (i8, i1, f2, f, i1, i1, f1, i1, i1, f1, b)),
+            (_subpixel_deposits, (i8, i8, i1, f1, f1, f1, f2, f2, f1, i1, i1, f1, i1, i1, f1, b)),
+            (_map_weights_cubic, (i8, i1, f2, i1, i1, f1, i1, i2, f2)),
             (_moved_pixels,      (f2,)),
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f2, f4, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, i1, i1))]
+                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, i1, i1, b))]
 
     for fn, s in sigs:
         try: fn.compile(s)

@@ -16,7 +16,8 @@ from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries
                       _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _pix_vectors, _background_deposits,
-                       _cell_neighbours, _moved_pixels, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits)
+                       _cell_neighbours, _moved_pixels, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits,
+                       _map_weights_cubic)
 
 
 __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfilesAnisShell',
@@ -346,7 +347,7 @@ class BaryonifyShell(DefaultRunner):
         If True, the discretization error of the whole-pixel transport is removed halo by halo, using the halo's model
         profiles, whose exact transport is known: the projected DMO profile moved by the 2D displacement is the
         projected DMB profile. With P the model's pixel masses (map units), b the map's mean per pixel (the uniform
-        background), W_v[F] the whole-pixel transport of a pixel field F by offsets v (the map's bilinear deposit), o_h
+        background), W_v[F] the whole-pixel transport of a pixel field F by offsets v (the map's deposit, see `deposit`), o_h
         a halo's displacement and o the total offset of each pixel, the corrected map is
 
             W_o[map] + sum_h C_h - (W_o[b] - b),
@@ -387,9 +388,20 @@ class BaryonifyShell(DefaultRunner):
     correction_cross_level : int, optional
         The cross term's sub-pixel level L >= 1: the pixels within each halo's core radius are split into their 4^L
         children (masses from 16 sub-samples each), each moved by the halo's own offset at the child with and without u (u of
-        its pixel), deposited bilinearly at the children's level and summed into the pixels; the cross term is the difference,
+        its pixel), deposited at the children's level (with `deposit`) and summed into the pixels; the cross term is the difference,
         minus the map's [W_o - W_{o_h}] of the one-halo pixel masses. Both are whole-pixel transports of the same mass by the
         same offsets, at two resolutions, so the cross term vanishes as the resolution increases. Default 2.
+    deposit : {'bilinear', 'cubic'}, optional
+        How the whole-pixel transport deposits a moved pixel's mass onto the map: 'bilinear' onto the 4 pixels around its
+        displaced centre (HEALPix bilinear interpolation weights), or 'cubic' onto 16 pixels (Catmull-Rom weights on the 4 rings
+        around it, and on each ring the 4 pixels around its longitude; bilinear near the poles). Both conserve mass. The bilinear
+        deposit smooths the map where pixels move: a pixel moved by a fraction f of a pixel loses power ~ 2 f (1 - cos k) at
+        wavenumber k (per pixel spacing), about 1 % at ell ~ 2.7 NSIDE in the outskirts of halos for typical models, for any
+        content. The cubic deposit moves the mass by central differences, without this first-order smoothing (its error is of
+        order f^2 k^4), so that the transported map keeps its small-scale power; it sharpens the unresolved halo cores, which the
+        model correction removes. The model correction always uses the same deposit as the map. 'cubic' costs about 15-40 % more
+        time without the model correction, and about 20 % more with it (16 deposits per moved pixel, rather than 4). Not
+        combined with `subpixel_tracers`. Default 'bilinear'.
     tracer_profile : object, optional
         The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
         `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
@@ -406,9 +418,14 @@ class BaryonifyShell(DefaultRunner):
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
                  *, subpixel_tracers = False, tracer_profile = None,
                  tracer_levels = (2, 1), model_correction = False, correction_level = 3,
-                 correction_cross_level = 2):
+                 correction_cross_level = 2, deposit = 'bilinear'):
+        if deposit not in ('bilinear', 'cubic'):
+            raise ValueError(f"deposit must be 'bilinear' or 'cubic', but got {deposit!r}.")
+        if (deposit == 'cubic') and subpixel_tracers:
+            raise ValueError("deposit = 'cubic' is for the whole-pixel transport; subpixel_tracers deposit their tracers bilinearly.")
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
+        self.deposit          = deposit
         self.subpixel_tracers = subpixel_tracers
         self.tracer_profile   = tracer_profile
         self.tracer_levels    = tuple(int(L) for L in tracer_levels)
@@ -470,6 +487,9 @@ class BaryonifyShell(DefaultRunner):
         orig_map  = self.LightconeShell.map
         NSIDE     = self.LightconeShell.NSIDE
         n_threads = self._n_threads()
+        cubic     = self.deposit == 'cubic'                                         #the deposit of the whole-pixel transport
+        c_nw      = 16 if cubic else 4                                              #its pixels per deposit
+        m_rings   = _ring_tables(NSIDE) if cubic else None
 
 
         #If somehow the map is just zeros, then we don't need to
@@ -581,7 +601,7 @@ class BaryonifyShell(DefaultRunner):
 
         #Model correction (second pass). For each (halo, pixel) pair: add the exactly transported model halo (its
         #pixel-averaged DMO -> DMB profile) and remove the whole-pixel transport of its pixel-averaged DMO profile by
-        #this halo's displacement (the same bilinear deposit as used for the map). The halo's own displacement is used
+        #this halo's displacement (the same deposit as used for the map). The halo's own displacement is used
         #(not the pixel's total one) since the model profiles include the background and 2-halo term, whose exact
         #transport is only known under the halo's own displacement.
         correction = None
@@ -681,18 +701,18 @@ class BaryonifyShell(DefaultRunner):
                         for k in range(3): Pnp[k, nps[sel]] = pixel_average(ps, hs, int(L), k)
 
                 hseg = np.searchsorted(hid, np.arange(halos.size + 1))
-                idx  = np.empty(9 * pix.size, dtype = np.int64)
-                val  = np.empty(9 * pix.size)
+                idx  = np.empty((1 + 2 * c_nw) * pix.size, dtype = np.int64)
+                val  = np.empty((1 + 2 * c_nw) * pix.size)
 
                 count = np.zeros(c_bounds.size, dtype = np.int64)
                 nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos],
                                           c_R[halos] / c_chi[halos], c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos],
                                           c_polar[halos], own, tot, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
                                           _RING_DLN, c_bkg, q_unit, *c_rings, ang, x, y, z,
-                                          idx, val, c_bounds, count)
+                                          idx, val, c_bounds, count, cubic)
 
                 #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_cross_level): each child's
-                #one-halo mass moved by its own offset with and without u, deposited bilinearly at the children's level and
+                #one-halo mass moved by its own offset with and without u, deposited (as the map) at the children's level and
                 #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
                 sel = np.flatnonzero(incut & (ang * c_chi[hidx] < c_core[hidx] * c_R[hidx]))
                 if sel.size > 0:
@@ -709,9 +729,10 @@ class BaryonifyShell(DefaultRunner):
                                      c_unit / n_ch, m)
                     o_c = offsets(halos, hid[rep], cx, cy, cz)
 
-                    e_idx, e_val = np.empty(8 * n_c, dtype = np.int64), np.empty(8 * n_c)
-                    _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), np.ascontiguousarray((tot - own)[rep]),
-                                       m, *c_rings_f, e_idx, e_val)
+                    e_idx, e_val = np.empty(2 * c_nw * n_c, dtype = np.int64), np.empty(2 * c_nw * n_c)
+                    ne = _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), np.ascontiguousarray((tot - own)[rep]),
+                                            m, *c_rings_f, e_idx, e_val, cubic)
+                    e_idx, e_val = e_idx[:ne], e_val[:ne]
                     idx, val = np.concatenate([idx[:nd], e_idx]), np.concatenate([val[:nd], e_val]); nd = idx.size
                     if n_threads > 1: np.add.at(count, np.searchsorted(c_bounds, e_idx, side = 'right'), 1)
 
@@ -722,8 +743,8 @@ class BaryonifyShell(DefaultRunner):
 
             #The background's whole-pixel transport, once, with the total offsets: - (W_tot[b] - b)
             def chunk_background(mp):
-                idx, val = np.empty(5 * mp.size, dtype = np.int64), np.empty(5 * mp.size)
-                _background_deposits(NSIDE, mp, pix_offsets, float(c_bkg), *c_rings, idx, val)
+                idx, val = np.empty((c_nw + 1) * mp.size, dtype = np.int64), np.empty((c_nw + 1) * mp.size)
+                _background_deposits(NSIDE, mp, pix_offsets, float(c_bkg), *c_rings, idx, val, cubic)
                 return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
 
             moved_all = _moved_pixels(pix_offsets)
@@ -751,6 +772,12 @@ class BaryonifyShell(DefaultRunner):
         #poles, where angles from unit vectors lose precision) used to leak to the neighbouring pixels.
         def chunk_weights(pix):
             moved, offset, moved_values, fixed, fixed_values = _split_moved(pix, pix_offsets, orig_map)
+
+            if cubic:
+                c_pix, c_weight = np.empty((moved.size, 16), dtype = np.int64), np.empty((moved.size, 16))
+                _map_weights_cubic(NSIDE, moved, pix_offsets, *m_rings, c_pix, c_weight)
+                return moved_values, c_pix, c_weight, fixed, fixed_values
+
             new_vec         = np.stack( hp.pix2vec(NSIDE, moved), axis = 1) + offset
             new_ang         = np.stack( _vec2lonlat(new_vec), axis = 1) #As hp.vec2ang(new_vec, lonlat = True)
             c_pix, c_weight = hp.get_interp_weights(NSIDE, new_ang[:, 0], new_ang[:, 1], lonlat = True)
