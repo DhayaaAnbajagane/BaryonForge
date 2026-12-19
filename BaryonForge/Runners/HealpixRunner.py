@@ -336,7 +336,7 @@ class BaryonifyShell(DefaultRunner):
         its longitude on each; bilinear near the poles), which moves the mass by central differences, without the bilinear
         smoothing (an error of order f^2 k^4); the correction uses the same deposit. Validated against 3D baryonification of
         a simulation, the result converges with NSIDE at fixed ell. The cubic deposit is not used without the corrections:
-        it sharpens the unresolved halo cores, which only the correction removes. It costs about 5.5x (NSIDE 1024) to 8.5x
+        it sharpens the unresolved halo cores, which only the correction removes. It costs about 5.5x (NSIDE 1024) to 9x
         (NSIDE 2048) the time of the whole-pixel transport, growing with the number of pixels in each halo's cutout.
 
         The correction uses the halo's model profiles, whose exact transport is known: the projected DMO profile moved by
