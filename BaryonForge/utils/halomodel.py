@@ -109,6 +109,10 @@ class HaloBias2Lazeyras16(object):
         return 0.412 - 2.143*b1 + 0.929*b1**2 + 0.008*b1**3
 
 
+#Wavenumbers [1/Mpc] always included when evaluating Fourier profiles (see halomod_bispectrum)
+_K_ANCHORS = np.array([1e-4, 1e2])
+
+
 def _check_triangles(k1, k2, k3):
     #Broadcast the three sides to 1D arrays and verify they close into a triangle.
     #Folded/collinear triangles (k3 = k1 + k2) are allowed.
@@ -221,9 +225,12 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     set of wavenumbers in ``(k1, k2, k3)``, and each profile is divided by its
     ``get_normalization`` (which is 1 for BaryonForge profiles, so matter profiles should be
     divided by the mean matter density beforehand, as is done for the power spectrum).
-    Note that CCL's FFTLog builds its radial grid from the (padded) range of requested
-    wavenumbers, so profiles should use wide FFTLog padding (e.g. ``padding_lo_fftlog = 1e-8``,
-    ``padding_hi_fftlog = 1e8``), especially when only a narrow range of k is requested.
+    CCL's FFTLog builds its radial grid from the (padded) range of requested wavenumbers, and
+    is inaccurate if only a narrow range of (low) wavenumbers is requested. So the Fourier
+    profiles are always evaluated with two extra anchor wavenumbers, ``1e-4`` and ``1e2``
+    (in 1/Mpc), which makes the result for a given triangle independent of the other triangles
+    in the call. Profiles should still use wide FFTLog padding (e.g. ``padding_lo_fftlog = 1e-8``,
+    ``padding_hi_fftlog = 1e8``, as in the power spectrum examples).
 
     Parameters
     ----------
@@ -255,7 +262,7 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     suppress_2h : callable or None
         an ad hoc damping of the large-scale 2-halo term, defined in the same way as
         ``suppress_1h``. The pair integral :math:`I^{jl}_1(k_j, k_l)` does not vanish as
-        :math:`k_j, k_l \rightarrow 0`, so the 2-halo term has a spurious large-scale piece
+        :math:`k_j, k_l \\rightarrow 0`, so the 2-halo term has a spurious large-scale piece
         (the analog of the 1-halo term of the power spectrum). Each of the three permutations
         is multiplied by :math:`(k/k_*)^4/[1 + (k/k_*)^4]` evaluated at :math:`k = (k_jk_l)^{1/2}`,
         the scale of the pair that sits in the same halo. Permutations where the pair is on small
@@ -293,9 +300,10 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     pk2d   = cosmo.parse_pk(p_of_k_a)
     extrap = cosmo if extrap_pk else None
 
-    #Evaluate every profile once on the unique wavenumbers, then index into the triangles
-    k_unique, inv = np.unique(np.concatenate([K1, K2, K3]), return_inverse = True)
-    inv = inv.reshape(3, K1.size)
+    #Evaluate every profile once on the unique wavenumbers, then index into the triangles.
+    #The anchors keep the FFTLog grid wide even if only a narrow range of k is requested.
+    k_unique, inv = np.unique(np.concatenate([K1, K2, K3, _K_ANCHORS]), return_inverse = True)
+    inv = inv[:3 * K1.size].reshape(3, K1.size)
 
     terms = {t : np.zeros([a_use.size, K1.size]) for t in ['1h', '2h', '3h']}
     for ia, aa in enumerate(a_use):

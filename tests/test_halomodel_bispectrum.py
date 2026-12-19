@@ -11,10 +11,13 @@ Test index:
     test_output_shapes_follow_pyccl_conventions: checks (N_a, N_tri) outputs and squeezing of scalar inputs.
     test_one_halo_matches_direct_integral: checks B_1h against a direct mass integral of u(k1) u(k2) u(k3).
     test_two_halo_matches_pyccl_integrals: checks B_2h against pyccl's I_1_1 and I_1_2(diag=False).
+    test_generic_triangles_match_pyccl_integrals: checks B_2h and B_3h for non-equilateral triangles against pyccl integrals.
     test_bispectrum_is_symmetric_under_leg_permutations: checks auto and cross bispectra under (profile, k) permutations.
     test_three_halo_reaches_tree_level_on_large_scales: checks B_3h / B_tree -> 1 at low k with CCL and BaryonForge profiles.
+    test_squeezed_limit_matches_ssc_response: checks <B(k, k', q -> 0)>_mu / P(q) against pyccl's SSC response dP/d delta_b.
     test_second_order_bias_counterterm: checks the b2 term vanishes at low k and the Lazeyras+16 polynomial.
     test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
+    test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
     test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference.
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
 """
@@ -112,6 +115,27 @@ def test_two_halo_matches_pyccl_integrals(cosmo, hmc):
     np.testing.assert_allclose(B2h, ref, rtol = 1e-8)
 
 
+def test_generic_triangles_match_pyccl_integrals(cosmo, hmc):
+    prof = _nfw()
+    a    = 0.7
+    kv   = np.array([0.05, 0.3, 1.2, 2.0])
+    #All closed triangles that can be made from these sides
+    idx  = [(i, j, l) for i in range(4) for j in range(4) for l in range(4)
+            if 2 * max(kv[i], kv[j], kv[l]) <= kv[i] + kv[j] + kv[l]]
+    i1, i2, i3 = np.array(idx).T
+
+    rho  = prof.get_normalization(cosmo, a, hmc = hmc)
+    P    = ccl.linear_matter_power(cosmo, kv, a)
+    i11  = hmc.I_1_1(cosmo, kv, a, prof) / rho
+    i12  = hmc.I_1_2(cosmo, kv, a, prof, prof_2pt = ccl.halos.Profile2pt(), diag = False) / rho**2
+
+    T    = bfg.utils.halomod_bispectrum(cosmo, hmc, kv[i1], kv[i2], kv[i3], a, prof, return_terms = True)
+    B2h  = P[i1] * i11[i1] * i12[i2, i3] + P[i2] * i11[i2] * i12[i1, i3] + P[i3] * i11[i3] * i12[i1, i2]
+    B3h  = i11[i1] * i11[i2] * i11[i3] * bfg.utils.bispectrum_tree(cosmo, kv[i1], kv[i2], kv[i3], a)
+    np.testing.assert_allclose(T['2h'], B2h, rtol = 1e-8)
+    np.testing.assert_allclose(T['3h'], B3h, rtol = 1e-8)
+
+
 def test_bispectrum_is_symmetric_under_leg_permutations(cosmo, hmc):
     pa, pb, pc = _nfw('Duffy08'), _nfw('Bhattacharya13'), _nfw('Diemer15')
     k1, k2, k3 = np.array([0.1, 0.6, 2.0]), np.array([0.15, 1.0, 3.0]), np.array([0.2, 0.9, 4.0])
@@ -145,6 +169,33 @@ def test_three_halo_reaches_tree_level_on_large_scales(cosmo, hmc):
                                           log10M_min = 9, log10M_max = 16, nM = 32)
     B3h = bfg.utils.halomod_bispectrum(cosmo, flex, k, k, k, 1.0, DMO / rho, get_1h = False, get_2h = False)
     np.testing.assert_allclose(B3h / Bt, 1, rtol = 1e-2)
+
+
+def test_squeezed_limit_matches_ssc_response(cosmo, hmc):
+    #The coefficient of P_L(q) in the squeezed bispectrum, averaged over the direction of q, must equal the
+    #halo-model response dP/d delta_b = (47/21 - 1/3 dlnP/dlnk) I_1^2 P_L + I_1^2(k) (as in halomod_Tk3D_SSC).
+    #We isolate that coefficient by perturbing P_L only at k < 0.005/Mpc (B is linear in P_L(q)).
+    prof   = _nfw()
+    a, q   = 1.0, 1e-3
+    lk_arr = np.log(np.geomspace(1e-5, 1e3, 3000))
+    a_arr  = np.linspace(0.5, 1.0, 6)
+    W      = lambda k : np.exp(-(k / 0.005)**8)
+    pk     = lambda eps : ccl.Pk2D(a_arr = a_arr, lk_arr = lk_arr, is_logp = True,
+                                   pk_arr = np.log([ccl.linear_matter_power(cosmo, np.exp(lk_arr), ai) * (1 + eps * W(np.exp(lk_arr)))
+                                                    for ai in a_arr]))
+    pk0, pk1 = pk(0.0), pk(0.5)
+
+    k      = np.geomspace(0.05, 5, 8)
+    mu, w  = np.polynomial.legendre.leggauss(16)
+    K1, MU = np.repeat(k, mu.size), np.tile(mu, k.size)
+    K2     = np.sqrt(K1**2 + q**2 + 2 * K1 * q * MU)
+    dB     = (bfg.utils.halomod_bispectrum(cosmo, hmc, K1, K2, q, a, prof, p_of_k_a = pk1) -
+              bfg.utils.halomod_bispectrum(cosmo, hmc, K1, K2, q, a, prof, p_of_k_a = pk0))
+    dB     = 0.5 * np.sum(w * dB.reshape(k.size, mu.size), axis = 1) / (0.5 * W(q) * pk0(q, a))
+
+    tk     = ccl.halos.halomod_Tk3D_SSC(cosmo, hmc, prof, lk_arr = np.log(k), a_arr = a_arr, p_of_k_a = pk0)
+    resp   = np.sqrt(np.diag(tk(k, a)))
+    np.testing.assert_allclose(dB, resp, rtol = 2e-3)
 
 
 def test_second_order_bias_counterterm(cosmo, hmc):
@@ -189,6 +240,21 @@ def test_large_scale_damping(cosmo, hmc):
 
     with pytest.raises(ValueError):
         bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, get_2h = False, suppress_2h = ks)
+
+
+def test_result_independent_of_other_triangles(cosmo, hmc):
+    #CCL's FFTLog fails if only low wavenumbers are requested; halomod_bispectrum guards against this
+    par  = {**bpar_S19, 'r_steps' : 64}
+    DMO  = bfg.Profiles.Schneider19.DarkMatter(**par)
+    DMO.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 1000)
+    rho  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    prof = DMO / rho
+
+    k_lo = np.array([1e-3, 2e-3])
+    k_hi = np.array([1e-3, 2e-3, 0.5, 5.0])
+    B_lo = bfg.utils.halomod_bispectrum(cosmo, hmc, k_lo, k_lo, k_lo, 1.0, prof)
+    B_hi = bfg.utils.halomod_bispectrum(cosmo, hmc, k_hi, k_hi, k_hi, 1.0, prof)
+    np.testing.assert_allclose(B_lo, B_hi[:2], rtol = 1e-4)
 
 
 #Reference output of bihalofit.c at z = 0, in h-units: k1, k2, k3 [h/Mpc], B [(Mpc/h)^6], baryon ratio
