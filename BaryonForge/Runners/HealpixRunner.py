@@ -16,7 +16,7 @@ from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries
                       _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _pix_vectors,
-                       _cell_neighbours, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits,
+                       _cell_neighbours, _table_at_x, _subpixel_children, _subpixel_deposits,
                        _map_weights_cubic)
 
 
@@ -354,7 +354,8 @@ class BaryonifyShell(DefaultRunner):
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
         The cross term X_h is the error of moving the halo's compact one-halo profile by the OTHER halos' displacement,
         u = o - o_h: the pixels within the halo's core radius are split into sub-pixel children
-        (`correction_subpixels`), each moved by the halo's own offset with and without u, and the difference is
+        (`correction_subpixels`), each carrying its one-halo mass (computed as the pixel masses, below, so the children of a
+        pixel sum to its one-halo mass), moved by the halo's own offset with and without u, and the difference is
         deposited at the children's resolution and summed into the pixels, minus [W_o - W_{o_h}] of the one-halo pixel
         masses (what the map's transport did to them). u is the sum of the 2D displacements of all the other halos whose
         cutouts cover the pixel. Each is the average push over the whole column, so u is right for
@@ -375,7 +376,7 @@ class BaryonifyShell(DefaultRunner):
         log-spaced in the core, then half a pixel apart) carries its exact mass from the tabulated enclosed masses, times the
         fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane. This resolves the transport within the pixel
         holding such a halo at any resolution. Larger halos use `correction_subpixels` sub-pixel samples per pixel within
-        their core radius, and the pixel-centre value beyond.
+        their core radius, and the pixel-centre value beyond (a child: its centre value).
         The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
         the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
         density).
@@ -642,6 +643,14 @@ class BaryonifyShell(DefaultRunner):
                         sel, ps, hs = np.where(lv == L)[0], pix[nps[lv == L]], hidx[nps[lv == L]]
                         for k in range(3): Pnp[k, nps[sel]] = pixel_average(ps, hs, int(L), k)
 
+                #the core pairs' children (correction_subpixels per pair, contiguous), and their one-halo masses
+                lvl, n_ch  = self._subpixel_level, 4**self._subpixel_level
+                rep        = np.repeat(core, n_ch)
+                cring      = np.empty(n_c, dtype = np.int64)
+                cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
+                m          = np.empty(n_c)
+                _subpixel_children(NSIDE, lvl, pix, core, cx, cy, cz, cring)
+
                 hseg = np.searchsorted(hid, np.arange(halos.size + 1))
                 idx  = np.empty((1 + c_nw) * pix.size + 2 * c_nw * n_c, dtype = np.int64)   #the pairs' deposits, then the cross term's
                 val  = np.empty(idx.size)
@@ -652,23 +661,20 @@ class BaryonifyShell(DefaultRunner):
                                           c_R[halos] / c_chi[halos], c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos],
                                           c_polar[halos], own, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
                                           _RING_DLN, c_bkg, q_unit, *c_rings, ang, x, y, z,
-                                          idx, val, p1h, c_bounds, count, cubic)
+                                          idx, val, p1h, core, lvl, cring, m, c_bounds, count, cubic)
 
                 #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_subpixels): each child's
                 #one-halo mass moved by its own offset with and without u, deposited (as the map) at the children's level and
-                #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
+                #summed into the pixels (+ / -). The child masses: from the kernel's polar quadrature for the polar halos, else
+                #the table at the child centres (as those halos' core pixel masses, their mean)
                 if core.size > 0:
-                    lvl, n_ch  = self._subpixel_level, 4**self._subpixel_level
-                    cring      = np.empty(n_c, dtype = np.int64)
-                    cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
-                    _subpixel_children(NSIDE, lvl, pix, core, cx, cy, cz, cring)
-
-                    #each child's mass from its 16 sub-pixels, and its own offset (the halo's displacement at the child)
-                    rep = np.repeat(core, n_ch)
-                    m   = np.empty(n_c)
-                    _subpixel_masses(NSIDE << lvl, cring, hidx[rep], tabs[2], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R,
-                                     c_unit / n_ch, m)
-                    o_c = offsets(halos, hid[rep], cx, cy, cz)
+                    cnp = np.flatnonzero(~c_polar[hidx[rep]])
+                    if cnp.size:
+                        m_np = np.empty(cnp.size)
+                        _table_at_centres(tabs[2], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R, c_unit / n_ch, hidx[rep[cnp]],
+                                          cx[cnp], cy[cnp], cz[cnp], m_np)
+                        m[cnp] = m_np
+                    o_c = offsets(halos, hid[rep], cx, cy, cz)   #the children's own offsets (the halo's displacement at the child)
 
                     ne = _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), pix_offsets[pix[rep]] - own[rep],
                                             m, *c_rings_f, idx[nd:], val[nd:], cubic)

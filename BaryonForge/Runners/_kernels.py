@@ -264,7 +264,8 @@ def _moved_pixels(offsets):
 
 @njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, Pnp, cum,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, p1h, bounds, count, cubic):
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, p1h, core, level, cring, mch,
+                      bounds, count, cubic):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
@@ -274,7 +275,9 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     weights, nw = 4 for the bilinear deposit, 16 with `cubic`, as the map's transport), with the pixel term folded into the entry
     of its own pixel. The pair's one-halo pixel mass P1 is written to p1h: its transport by the total offset (-W_tot[P1]) is done
     once for all halos, with the map's (BaryonifyShell). The cores' motion by the other halos (the cross term) is added by
-    BaryonifyShell at sub-pixel level. The non-zero deposits are written to idx, val (size 1 + nw per pair), and counted in
+    BaryonifyShell at sub-pixel level, from the one-halo masses of the 4^level children (RING cring at nside 2^level, contiguous
+    per pair) of the core pairs (sorted indices `core`): written to mch for the polar halos (more polygons of the same polar
+    quadrature). The non-zero deposits are written to idx, val (size 1 + nw per pair), and counted in
     count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads' ranges; not counted for a single range);
     returns their number.
     """
@@ -300,8 +303,12 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     e2   = np.empty(3)
     nmax = 0
     nd   = 0
+    n_ch = 1 << (2 * level)                                                #children per core pair
+    nf   = nside << level
+    ccrn = np.empty((4, 3))
 
-    for h in range(nh): nmax = max(nmax, hseg[h + 1] - hseg[h])
+    cseg = np.searchsorted(core, hseg)                                     #halo h's core pairs: core[cseg[h]:cseg[h + 1]]
+    for h in range(nh): nmax = max(nmax, hseg[h + 1] - hseg[h] + n_ch * (cseg[h + 1] - cseg[h]))
     psn = np.empty((nmax, 4))
     ddn = np.empty((nmax, 4))
     dsn = np.empty((nmax, 4))
@@ -336,23 +343,19 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             e2[0], e2[1], e2[2] = hv[1]*e1[2] - hv[2]*e1[1], hv[2]*e1[0] - hv[0]*e1[2], hv[0]*e1[1] - hv[1]*e1[0]
             rmax = 0.0
 
-            for jj in range(m):
-                j    = a + jj
-                crn  = ucrn[uid[j]]
-                cmax = 0.0
+            for jj in range(m): rmax = max(rmax, _gnomonic_corners(ucrn[uid[a + jj]], hv, e1, e2, PX[jj], PY[jj]))
 
-                for k in range(4):
-                    cv        = crn[k, 0]*hv[0] + crn[k, 1]*hv[1] + crn[k, 2]*hv[2]
-                    PX[jj, k] = (crn[k, 0]*e1[0] + crn[k, 1]*e1[1] + crn[k, 2]*e1[2]) / cv
-                    PY[jj, k] = (crn[k, 0]*e2[0] + crn[k, 1]*e2[1] + crn[k, 2]*e2[2]) / cv
-                    cmax      = max(cmax, np.hypot(PX[jj, k], PY[jj, k]))
+            #the children of the halo's core pairs: more polygons, after the pixels (inside them, so within rmax)
+            c0, mc = cseg[h] * n_ch, (cseg[h + 1] - cseg[h]) * n_ch
+            for t in range(mc):
+                hp_corners(nf, cring[c0 + t], ccrn, True)
+                _gnomonic_corners(ccrn, hv, e1, e2, PX[m + t], PY[m + t])
 
-                DX[jj], DY[jj] = 0.0, 0.0                                  #no translation (the polar quadrature's pixel masses only)
-                rmax   = max(rmax, np.arctan(cmax))
-
-            raw[:, :m] = 0.0
+            DX[:m + mc], DY[:m + mc] = 0.0, 0.0                             #no translation (the polar quadrature's masses only)
+            raw[:, :m + mc] = 0.0
             _polar_halo(du, dln, R_ang[h], rmax + du, cum, _axis_weight(lnMg, lnM[h]), _axis_weight(zg, zc[h]), x0, lnx0, dlx, xr[h], R2[h],
-                        PX[:m], PY[:m], DX[:m], DY[:m], raw[:, :m], psn, ddn, dsn, rg, iv, res, qx, qy, 0.0)
+                        PX[:m + mc], PY[:m + mc], DX[:m + mc], DY[:m + mc], raw[:, :m + mc], psn, ddn, dsn, rg, iv, res, qx, qy, 0.0)
+            for t in range(mc): mch[c0 + t] = raw[2, m + t] * q_unit
 
             for jj in range(m):
                 P[0, jj] = (raw[0, jj] + bk[h]) * q_unit
@@ -404,32 +407,6 @@ def _subpixel_children(nside, level, pix, sel, cx, cy, cz, cring):
                 cring[k] = c
                 cx[k], cy[k], cz[k] = hp_pix2vec(nf, c)
                 k += 1
-
-
-@njit(nogil = True, cache = True)
-def _subpixel_masses(nf, cring, hc, tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit, out):
-    """The one-halo mass of each child (RING cring at nf, of halo hc): the log-profile table (as _table_at_centres) at the centres of its
-    4 x 4 sub-pixels (nside 4 nf), averaged, times unit[h]."""
-
-    d4 = 1.0 / (4 * nf)                                                   #a sub-pixel's width in face coordinates
-
-    for n in range(cring.size):
-        h          = hc[n]
-        ix, iy, f  = _ring2xyf(nf, cring[n])
-        i0, i1, f0 = _axis_weight(lnMg, lnM[h])
-        j0, j1, f1 = _axis_weight(zg, zc[h])
-        s          = 0.0
-
-        for a in range(4):
-            for b in range(4):
-                x, y, z    = _xyf2vec((4 * ix + a + 0.5) * d4, (4 * iy + b + 0.5) * d4, f, True)
-                cg         = min(max(x * vec[h, 0] + y * vec[h, 1] + z * vec[h, 2], -1.0), 1.0)
-                k0, k1, f2 = _axis_weight(lnxg, np.log(max(np.arccos(cg) * xr[h], 1e-3)))
-                v  = ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +
-                      f0 * ((1 - f1) * ((1 - f2) * tab[i1, j0, k0] + f2 * tab[i1, j0, k1]) + f1 * ((1 - f2) * tab[i1, j1, k0] + f2 * tab[i1, j1, k1])))
-                s += np.exp(v)
-
-        out[n] = s / 16 * unit[h]
 
 
 @njit(nogil = True, cache = True)
@@ -760,6 +737,22 @@ def _arc_fraction(rho, psi, d, iv):
             tot += ce - cs; cs, ce = iv[i, 0], iv[i, 1]
 
     return max(1.0 - (tot + ce - cs) / TP, 0.0)
+
+
+@njit(nogil = True, cache = True)
+def _gnomonic_corners(crn, hv, e1, e2, px, py):
+    """The corners crn (4, 3) in the gnomonic plane about hv (axes e1, e2) into px, py; returns the largest angle of a corner
+    from hv."""
+
+    cmax = 0.0
+
+    for k in range(4):
+        cv    = crn[k, 0]*hv[0] + crn[k, 1]*hv[1] + crn[k, 2]*hv[2]
+        px[k] = (crn[k, 0]*e1[0] + crn[k, 1]*e1[1] + crn[k, 2]*e1[2]) / cv
+        py[k] = (crn[k, 0]*e2[0] + crn[k, 1]*e2[1] + crn[k, 2]*e2[2]) / cv
+        cmax  = max(cmax, np.hypot(px[k], py[k]))
+
+    return np.arctan(cmax)
 
 
 @njit(nogil = True, cache = True)
@@ -1535,7 +1528,7 @@ def _precompile():
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f4, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, f1, i1, i1, b))]
+                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, f1, i1, i8, i1, f1, i1, i1, b))]
 
     for fn, s in sigs:
         try: fn.compile(s)
