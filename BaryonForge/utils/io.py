@@ -370,7 +370,7 @@ class LightconeShell(object):
     z_min, z_max : float, optional
         The redshift edges of the shell, i.e. the map contains matter with comoving distances
         :math:`\chi(z_{\rm min}) \leq \chi < \chi(z_{\rm max})`. They are needed by runners that
-        account for the finite thickness of the shell (eg. `BaryonifyShell` with `model_correction = True`).
+        account for the finite thickness of the shell (eg. `BaryonifyShell` with `use_corrections = True`).
 
     Attributes
     ----------

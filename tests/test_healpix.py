@@ -11,14 +11,14 @@ Test index:
     test_runners_do_not_depend_on_batching_or_n_jobs: checks batched/per-halo evaluation and threads agree exactly.
     test_map_scans_match_numpy: checks the compiled zero-map check, non-zero pixel search and moved-pixel split.
     test_shell_projection_depth_warning: checks the warning when proj_cutoff is not half the shell thickness.
-    test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
+    test_corrections_recover_exact_model_halo: checks the corrections remove whole-pixel transport errors.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
     test_core_radii_crossover: checks the halos' core radius (one-halo / two-halo-excess crossover) on analytic tables.
-    test_model_correction_extra_properties: checks the correction with extra halo properties (warning, median per table node).
+    test_corrections_extra_properties: checks the corrections with extra halo properties (warning, median per table node).
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
     test_cubic_deposit_weights: checks the cubic deposit's weights (sum 1, exact at pixel centres, bilinear near the poles).
     test_cubic_deposit_keeps_small_scale_power: checks the bilinear deposit smooths a rotated field and the cubic one does not.
-    test_deposit_option_validation: checks invalid deposit settings and the removed tracer mode are refused.
+    test_option_validation: checks correction_subpixels (powers of 4), the deposit tied to use_corrections, and removed options.
 """
 
 import warnings
@@ -356,7 +356,7 @@ class FloorGaussian(BaseBFGProfiles):
         return out
 
 
-def test_model_correction_recovers_exact_model_halo():
+def test_corrections_recover_exact_model_halo():
     #A halo smaller than 4 pixels (polar quadrature) and a larger one (sub-pixel samples): the own term removes most of
     #the whole-pixel transport error of the exact model halo
     cosmo  = _cosmology()
@@ -388,20 +388,22 @@ def test_model_correction_recovers_exact_model_halo():
                                 R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
         catalog = bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z_h], params.copy())
 
-        def run(**kw):
+        def run(deposit=None, **kw):
             shell = bfg.LightconeShell(map=original, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                return bfg.BaryonifyShell(catalog, shell, epsilon_max=4, model=Disp, verbose=False, **kw).process()
+                R = bfg.BaryonifyShell(catalog, shell, epsilon_max=4, model=Disp, verbose=False, **kw)
+                if deposit: R._deposit = deposit                           #(internal) the bilinear deposit with the corrections
+                return R.process()
 
         near  = hp.query_disc(NSIDE, hp.ang2vec(30.0, 10.0, lonlat=True), 8.0 / chi_h)
         err   = lambda m: np.abs(m[near] - exact[near]).sum()
         plain = err(run())
-        corr  = err(run(model_correction=True))
-        cubic = err(run(model_correction=True, deposit='cubic'))   #the correction uses the map's deposit
-        print('z', z_h, 'plain', plain, 'corrected', corr, 'corrected (cubic deposit)', cubic)
+        corr  = err(run(use_corrections=True))                             #cubic deposit
+        bil   = err(run(use_corrections=True, deposit='bilinear'))         #the correction uses the map's deposit
+        print('z', z_h, 'plain', plain, 'corrected', corr, 'corrected (bilinear deposit)', bil)
         assert corr < 0.1 * plain
-        assert cubic < 0.1 * plain
+        assert bil < 0.1 * plain
 
 
 def test_cross_term_conserves_mass():
@@ -429,19 +431,20 @@ def test_cross_term_conserves_mass():
     for ra in ras:
         R    = np.arccos(np.clip(vec @ hp.ang2vec(ra, 10.0, lonlat=True), -1, 1)) * chi_h
         dmo += M / (2*np.pi*1.5**2) * np.exp(-R**2/2/1.5**2) * (4*np.pi/base.size) * chi_h**2
-    def run(idx, zs, **kw):
+    def run(idx, zs, deposit):
         cat   = bfg.HaloLightConeCatalog([ras[i] for i in idx], [10.0] * len(idx), [M] * len(idx), [zs[i] for i in idx], params.copy())
         shell = bfg.LightconeShell(map=dmo, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
-            R = bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, model_correction=True, correction_level=2, **kw)
+            R = bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, use_corrections=True)
+            R._deposit = deposit                                            #(internal) both deposits' kernels
             out = R.process()
         assert np.isfinite(out).all()
         return R.correction_net_mass, out
     for zs in ([z_h, z_h], [0.285, 0.315]):                                #near in 3D; ~110 Mpc apart along the line of sight
         for dep in ('bilinear', 'cubic'):
-            pair = run([0, 1], zs, deposit=dep)[0]
-            assert abs(pair - run([0], zs, deposit=dep)[0] - run([1], zs, deposit=dep)[0]) < 1e-9 * dmo.sum()
+            pair = run([0, 1], zs, dep)[0]
+            assert abs(pair - run([0], zs, dep)[0] - run([1], zs, dep)[0]) < 1e-9 * dmo.sum()
 
 
 def test_cubic_deposit_weights():
@@ -502,15 +505,25 @@ def test_cubic_deposit_keeps_small_scale_power():
     assert abs(rc) < 0.2 * abs(rb)
 
 
-def test_deposit_option_validation():
+def test_option_validation():
     cosmo  = _cosmology()
     params = bfg.utils.build_cosmodict(cosmo)
     shell  = bfg.LightconeShell(map=np.ones(hp.nside2npix(8)), cosmo=params.copy())
     cat    = bfg.HaloLightConeCatalog([30.0], [10.0], [1e14], [0.3], params.copy())
-    with pytest.raises(ValueError):
-        bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, deposit='quartic')
-    with pytest.raises(TypeError):   #the Kovac+26 sub-pixel tracer mode was removed
-        bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, subpixel_tracers=True)
+    make   = lambda **kw: bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, **kw)
+    for n, L in ((4, 1), (16, 2), (64, 3), (256, 4)):
+        R = make(correction_subpixels=n)
+        assert R.correction_subpixels == n and R._subpixel_level == L
+    for bad in (0, 1, 2, 8, 12, 32, -16):
+        with pytest.raises(ValueError):
+            make(correction_subpixels=bad)
+    assert make()._deposit == 'bilinear'                                   #the whole-pixel transport
+    shell_e = bfg.LightconeShell(map=np.ones(hp.nside2npix(8)), cosmo=params.copy(), z_min=0.28, z_max=0.32)
+    with pytest.raises(ValueError):                                         #the corrections need a Baryonification2D model
+        bfg.BaryonifyShell(cat, shell_e, epsilon_max=4, model=None, verbose=False, use_corrections=True)
+    for removed in ('subpixel_tracers', 'model_correction', 'correction_level', 'correction_cross_level', 'deposit'):
+        with pytest.raises(TypeError):
+            make(**{removed: True})
 
 
 def test_core_radii_crossover():
@@ -538,7 +551,7 @@ class DummyFloorGaussian(FloorGaussian):
         super().__init__(width, floor, **kwargs)
 
 
-def test_model_correction_extra_properties():
+def test_corrections_extra_properties():
     #A model tabulated with an extra halo property: the model correction warns that it depends on mass and redshift only, builds its
     #tables at the median property of the halos near each node, restores the profiles' parameters, and (the property here not
     #changing the profiles) gives the map of the same model without the property. The node medians, and the catalog median where a
@@ -569,7 +582,7 @@ def test_model_correction_extra_properties():
     def run(D, **cols):
         cat   = bfg.HaloLightConeCatalog(ras, [10.0, 10.0], [M, M], [z_h, z_h], params.copy(), **cols)
         shell = bfg.LightconeShell(map=dmo, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
-        return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=D, verbose=False, model_correction=True, correction_level=2).process()
+        return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=D, verbose=False, use_corrections=True).process()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         plain = run(model(FloorGaussian))

@@ -324,12 +324,25 @@ class BaryonifyShell(DefaultRunner):
     HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity, mass_def, include_pixel_size,
     verbose, n_jobs
         See `DefaultRunner`.
-    model_correction : bool, optional
-        If True, the discretization error of the whole-pixel transport is removed halo by halo, using the halo's model
-        profiles, whose exact transport is known: the projected DMO profile moved by the 2D displacement is the
-        projected DMB profile. With P the model's pixel masses (map units), b the map's mean per pixel (the uniform
-        background), W_v[F] the whole-pixel transport of a pixel field F by offsets v (the map's deposit, see `deposit`), o_h
-        a halo's displacement and o the total offset of each pixel, the corrected map is
+    use_corrections : bool, optional
+        If False (default), the whole-pixel transport: each pixel is moved by the summed displacement of the halos whose
+        cutouts cover it, and its mass is deposited onto the 4 pixels around its new centre (HEALPix bilinear interpolation
+        weights). It is fast, but loses power towards the pixel scale: it misses the transport within the pixels of the halo
+        cores, and the bilinear deposit smooths the map where pixels move (a pixel moved by a fraction f of a pixel loses
+        power ~ 2 f (1 - cos k) at wavenumber k per pixel spacing, for any content).
+
+        If True, the transport's discretization error is removed halo by halo (own and cross terms, below), and the map is
+        deposited with cubic (Catmull-Rom) weights onto 16 pixels (the 4 rings around the new centre and the 4 pixels around
+        its longitude on each; bilinear near the poles), which moves the mass by central differences, without the bilinear
+        smoothing (an error of order f^2 k^4); the correction uses the same deposit. Validated against 3D baryonification of
+        a simulation, the result converges with NSIDE at fixed ell. The cubic deposit is not used without the corrections:
+        it sharpens the unresolved halo cores, which only the correction removes. It costs about 7x (NSIDE 1024) to 12x
+        (NSIDE 2048) the time of the whole-pixel transport, growing with the number of pixels inside each halo's core.
+
+        The correction uses the halo's model profiles, whose exact transport is known: the projected DMO profile moved by
+        the 2D displacement is the projected DMB profile. With P the model's pixel masses (map units), b the map's mean per
+        pixel (the uniform background), W_v[F] the whole-pixel transport of a pixel field F by offsets v, o_h a halo's
+        displacement and o the total offset of each pixel, the corrected map is
 
             W_o[map] + sum_h C_h - (W_o[b] - b),
             C_h = P_DMB - b - W_{o_h}[P_DMO - b] + X_h,
@@ -340,9 +353,10 @@ class BaryonifyShell(DefaultRunner):
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
         The cross term X_h is the error of moving the halo's compact one-halo profile by the OTHER halos' displacement,
         u = o - o_h: the pixels within the halo's core radius are split into sub-pixel children
-        (`correction_cross_level`), each moved by the halo's own offset with and without u, and the difference is
-        deposited, minus [W_o - W_{o_h}] of the one-halo pixel masses (what the map's transport did to them). u is the sum of the 2D displacements of all the
-        other halos whose cutouts cover the pixel. Each is the average push over the whole column, so u is right for
+        (`correction_subpixels`), each moved by the halo's own offset with and without u, and the difference is
+        deposited at the children's resolution and summed into the pixels, minus [W_o - W_{o_h}] of the one-halo pixel
+        masses (what the map's transport did to them). u is the sum of the 2D displacements of all the other halos whose
+        cutouts cover the pixel. Each is the average push over the whole column, so u is right for
         projected statistics on average, though not pair by pair (a shell carries no line-of-sight positions within it):
         a core far from a halo along the line of sight is pushed when it should not be, and a close 3D neighbour less than
         its true push. Validated against 3D baryonification of a simulation, this additive cross term converges with
@@ -359,30 +373,16 @@ class BaryonifyShell(DefaultRunner):
         Pixel masses of halos smaller than 4 pixels (R200c) are exact integrals over rings about the halo: each ring (radii
         log-spaced in the core, then half a pixel apart) carries its exact mass from the tabulated enclosed masses, times the
         fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane. This resolves the transport within the pixel
-        holding such a halo at any resolution. Larger halos use 4^`correction_level` sub-pixel samples within their
-        core radius, and the pixel-centre value beyond.
+        holding such a halo at any resolution. Larger halos use `correction_subpixels` sub-pixel samples per pixel within
+        their core radius, and the pixel-centre value beyond.
         The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
         the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
-        density). Default False.
-    correction_level : int, optional
-        The sub-pixel samples are the 4^level children of each pixel. Default 3 (64 samples).
-    correction_cross_level : int, optional
-        The cross term's sub-pixel level L >= 1: the pixels within each halo's core radius are split into their 4^L
-        children (masses from 16 sub-samples each), each moved by the halo's own offset at the child with and without u (u of
-        its pixel), deposited at the children's level (with `deposit`) and summed into the pixels; the cross term is the difference,
-        minus the map's [W_o - W_{o_h}] of the one-halo pixel masses. Both are whole-pixel transports of the same mass by the
-        same offsets, at two resolutions, so the cross term vanishes as the resolution increases. Default 2.
-    deposit : {'bilinear', 'cubic'}, optional
-        How the whole-pixel transport deposits a moved pixel's mass onto the map: 'bilinear' onto the 4 pixels around its
-        displaced centre (HEALPix bilinear interpolation weights), or 'cubic' onto 16 pixels (Catmull-Rom weights on the 4 rings
-        around it, and on each ring the 4 pixels around its longitude; bilinear near the poles). Both conserve mass. The bilinear
-        deposit smooths the map where pixels move: a pixel moved by a fraction f of a pixel loses power ~ 2 f (1 - cos k) at
-        wavenumber k (per pixel spacing), about 1 % at ell ~ 2.7 NSIDE in the outskirts of halos for typical models, for any
-        content. The cubic deposit moves the mass by central differences, without this first-order smoothing (its error is of
-        order f^2 k^4), so that the transported map keeps its small-scale power; it sharpens the unresolved halo cores, which the
-        model correction removes. The model correction always uses the same deposit as the map. 'cubic' costs about 15-40 % more
-        time without the model correction, and about 20 % more with it (16 deposits per moved pixel, rather than 4).
-        Default 'bilinear'.
+        density).
+    correction_subpixels : int, optional
+        The number of sub-pixels each pixel is split into by the corrections (the own term's samples within the cores of
+        halos larger than 4 pixels, and the cross term's children): a power of 4 (4, 16, 64, ...; HEALPix splits a pixel
+        into 4^L children). Both terms vanish as the resolution increases. Default 16 (64 changes the baryonic suppression
+        of the power spectrum by less than 0.01 percentage points on simulated shells at NSIDE 4096).
 
     Methods
     -------
@@ -393,28 +393,28 @@ class BaryonifyShell(DefaultRunner):
 
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
-                 *, model_correction = False, correction_level = 3, correction_cross_level = 2, deposit = 'bilinear'):
-        if deposit not in ('bilinear', 'cubic'):
-            raise ValueError(f"deposit must be 'bilinear' or 'cubic', but got {deposit!r}.")
+                 *, use_corrections = False, correction_subpixels = 16):
+        n, L = int(correction_subpixels), 0
+        while (n > 1) and (n % 4 == 0): n, L = n // 4, L + 1
+        if (n != 1) or (L < 1) or (correction_subpixels != 4**L):
+            raise ValueError(f"correction_subpixels must be a power of 4 (4, 16, 64, 256, ...), but got {correction_subpixels!r}.")
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
-        self.deposit            = deposit
 
-        self.model_correction   = model_correction
-        self.correction_level   = int(correction_level)
-        self.correction_cross_level = int(correction_cross_level)
-        if self.correction_cross_level < 1:
-            raise ValueError("correction_cross_level must be at least 1 (the sub-pixel level of the cross term).")
+        self.use_corrections      = use_corrections
+        self.correction_subpixels = 4**L
+        self._subpixel_level      = L                                         #correction_subpixels = 4^L children per pixel
+        self._deposit             = 'cubic' if use_corrections else 'bilinear'  #the map's deposit (the correction uses the same)
 
-        if model_correction:
+        if use_corrections:
             if getattr(LightconeShell, 'z_min', None) is None:
-                raise ValueError("model_correction needs the shell edges (to convert model masses to map units). Pass z_min and z_max to the LightconeShell.")
+                raise ValueError("use_corrections needs the shell edges (to convert model masses to map units). Pass z_min and z_max to the LightconeShell.")
 
             if not (hasattr(model, 'DMO') and hasattr(model, 'DMB')):
-                raise ValueError("model_correction needs a Baryonification2D model (with DMO and DMB profiles).")
+                raise ValueError("use_corrections needs a Baryonification2D model (with DMO and DMB profiles).")
 
             if not hasattr(model.DMO, 'DarkMatter'):
-                raise ValueError("model_correction needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), for its cross term.")
+                raise ValueError("use_corrections needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), for its cross term.")
 
 
     def process(self):
@@ -449,7 +449,7 @@ class BaryonifyShell(DefaultRunner):
         orig_map  = self.LightconeShell.map
         NSIDE     = self.LightconeShell.NSIDE
         n_threads = self._n_threads()
-        cubic     = self.deposit == 'cubic'                                         #the deposit of the whole-pixel transport
+        cubic     = self._deposit == 'cubic'                                         #the deposit of the whole-pixel transport
         c_nw      = 16 if cubic else 4                                              #its pixels per deposit
         m_rings   = _ring_tables(NSIDE) if cubic else None
 
@@ -482,7 +482,7 @@ class BaryonifyShell(DefaultRunner):
 
 
         #Model correction of the whole-pixel discretization error: profile tables, map units per Msun, halo radii
-        if self.model_correction:
+        if self.use_corrections:
             c_grids        = self._correction_tables(cosmo, H)
             c_zc           = 1/H['a'] - 1                                                           #second table coordinate
             chi_lo, chi_hi = self._shell_edges(cosmo)
@@ -492,7 +492,7 @@ class BaryonifyShell(DefaultRunner):
             c_R    = H['R'] / H['a']                                                           #Comoving R200c
             c_chi  = H['D'] / H['a']                                                           #Comoving distance
             c_area = 4*np.pi / orig_map.size                                                   #Pixel solid angle
-            c_lvl  = self.correction_level
+            c_lvl  = self._subpixel_level
             c_bkg  = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
 
 
@@ -546,7 +546,7 @@ class BaryonifyShell(DefaultRunner):
         #transport is only known under the halo's own displacement.
         correction = None
 
-        if self.model_correction:
+        if self.use_corrections:
             lnMg, zg, lnxg, tabs = c_grids
 
             #Each halo's core radius (R200c): the one-halo / two-halo-excess crossover of the DMO model (mean column: the shell's)
@@ -596,7 +596,7 @@ class BaryonifyShell(DefaultRunner):
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
             c_rings = _ring_tables(NSIDE)
-            c_rings_f = _ring_tables(NSIDE << self.correction_cross_level)   #the children's (sub-pixel cross term)
+            c_rings_f = _ring_tables(NSIDE << self._subpixel_level)   #the children's (sub-pixel cross term)
             c_lnM   = np.log(H['M'])
 
             c_hvec   = np.ascontiguousarray(H['vec'])
@@ -629,7 +629,7 @@ class BaryonifyShell(DefaultRunner):
                 tot = pix_offsets[pix]
 
                 #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1) from sub-pixel samples,
-                #correction_level of them within the halo's core radius, else the centre
+                #correction_subpixels of them within the halo's core radius, else the centre
                 Pnp = np.zeros((3, pix.size))
                 nps = np.where(~c_polar[hidx])[0]
 
@@ -651,12 +651,12 @@ class BaryonifyShell(DefaultRunner):
                                           _RING_DLN, c_bkg, q_unit, *c_rings, ang, x, y, z,
                                           idx, val, c_bounds, count, cubic)
 
-                #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_cross_level): each child's
+                #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_subpixels): each child's
                 #one-halo mass moved by its own offset with and without u, deposited (as the map) at the children's level and
                 #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
                 sel = np.flatnonzero(incut & (ang * c_chi[hidx] < c_core[hidx] * c_R[hidx]))
                 if sel.size > 0:
-                    lvl, n_ch  = self.correction_cross_level, 4**self.correction_cross_level
+                    lvl, n_ch  = self._subpixel_level, 4**self._subpixel_level
                     n_c        = sel.size * n_ch
                     cring      = np.empty(n_c, dtype = np.int64)
                     cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
@@ -736,7 +736,7 @@ class BaryonifyShell(DefaultRunner):
 
 
         #Model correction (its net mass is the model's DMB - DMO mass within the correction radii, ~0 for large radii)
-        if self.model_correction:
+        if self.use_corrections:
             self.correction_net_mass = float(np.sum(correction))
             new_map += correction
         return new_map
@@ -784,7 +784,7 @@ class BaryonifyShell(DefaultRunner):
         keys = list(_check_p_keys(self.model))
         rep  = self._node_medians(H, keys, lnMg, zg)
         if keys:
-            warnings.warn(f"model_correction is computed as a function of halo mass and redshift only: for the model's extra halo "
+            warnings.warn(f"The corrections (use_corrections) are computed as a function of halo mass and redshift only: for the model's extra halo "
                           f"properties {keys}, its tables use the median value of the catalog's halos near each (mass, redshift) node "
                           f"(an average correction), while the transport uses each halo's own values.")
         orig = _record_parameters(self.model.DMO, keys)
