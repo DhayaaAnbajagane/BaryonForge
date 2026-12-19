@@ -408,10 +408,10 @@ def _subpixel_children(nside, level, pix, sel, cx, cy, cz, cring):
 
 @njit(nogil = True, cache = True)
 def _subpixel_masses(nf, cring, hc, tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit, out):
-    """The one-halo mass of each child (RING cring at nf, of halo hc): the log-profile table (as _table_at_centres) at its 4 x 4 sub-pixels
-    (nside 4 nf), averaged, times unit[h]."""
+    """The one-halo mass of each child (RING cring at nf, of halo hc): the log-profile table (as _table_at_centres) at the centres of its
+    4 x 4 sub-pixels (nside 4 nf), averaged, times unit[h]."""
 
-    n4 = 4 * nf
+    d4 = 1.0 / (4 * nf)                                                   #a sub-pixel's width in face coordinates
 
     for n in range(cring.size):
         h          = hc[n]
@@ -422,7 +422,7 @@ def _subpixel_masses(nf, cring, hc, tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit,
 
         for a in range(4):
             for b in range(4):
-                x, y, z    = hp_pix2vec(n4, _xyf2ring(n4, 4 * ix + a, 4 * iy + b, f))
+                x, y, z    = _xyf2vec((4 * ix + a + 0.5) * d4, (4 * iy + b + 0.5) * d4, f, True)
                 cg         = min(max(x * vec[h, 0] + y * vec[h, 1] + z * vec[h, 2], -1.0), 1.0)
                 k0, k1, f2 = _axis_weight(lnxg, np.log(max(np.arccos(cg) * xr[h], 1e-3)))
                 v  = ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +

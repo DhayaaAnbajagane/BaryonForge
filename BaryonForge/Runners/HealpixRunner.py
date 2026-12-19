@@ -601,6 +601,7 @@ class BaryonifyShell(DefaultRunner):
             c_lnM   = np.log(H['M'])
 
             c_hvec   = np.ascontiguousarray(H['vec'])
+            c_core_a = c_core * c_R / c_chi                                     #angular core radius
             npix           = 12 * NSIDE**2
             c_bounds       = _bucket_bounds(n_threads, npix)                   #the accumulating threads' pixel ranges
 
@@ -626,6 +627,8 @@ class BaryonifyShell(DefaultRunner):
                 own   = np.zeros((pix.size, 3)) #the own offset, for the pairs of the transport
                 ic    = np.flatnonzero(incut)
                 if ic.size: own[ic] = offsets(halos, hid[ic], x[ic], y[ic], z[ic])
+                core  = np.flatnonzero(incut & (ang < c_core_a[hidx])) #the cross term's pairs: in the transport, within the core
+                n_c   = core.size * 4**self._subpixel_level                 #its sub-pixel children
 
                 #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1) from sub-pixel samples,
                 #correction_subpixels of them within the halo's core radius, else the centre
@@ -640,8 +643,8 @@ class BaryonifyShell(DefaultRunner):
                         for k in range(3): Pnp[k, nps[sel]] = pixel_average(ps, hs, int(L), k)
 
                 hseg = np.searchsorted(hid, np.arange(halos.size + 1))
-                idx  = np.empty((1 + c_nw) * pix.size, dtype = np.int64)
-                val  = np.empty((1 + c_nw) * pix.size)
+                idx  = np.empty((1 + c_nw) * pix.size + 2 * c_nw * n_c, dtype = np.int64)   #the pairs' deposits, then the cross term's
+                val  = np.empty(idx.size)
                 p1h  = np.empty(pix.size)                                   #the pairs' one-halo pixel masses
 
                 count = np.zeros(c_bounds.size, dtype = np.int64)
@@ -654,27 +657,23 @@ class BaryonifyShell(DefaultRunner):
                 #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_subpixels): each child's
                 #one-halo mass moved by its own offset with and without u, deposited (as the map) at the children's level and
                 #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
-                sel = np.flatnonzero(incut & (ang * c_chi[hidx] < c_core[hidx] * c_R[hidx]))
-                if sel.size > 0:
+                if core.size > 0:
                     lvl, n_ch  = self._subpixel_level, 4**self._subpixel_level
-                    n_c        = sel.size * n_ch
                     cring      = np.empty(n_c, dtype = np.int64)
                     cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
-                    _subpixel_children(NSIDE, lvl, pix, sel, cx, cy, cz, cring)
+                    _subpixel_children(NSIDE, lvl, pix, core, cx, cy, cz, cring)
 
                     #each child's mass from its 16 sub-pixels, and its own offset (the halo's displacement at the child)
-                    rep = np.repeat(sel, n_ch)
+                    rep = np.repeat(core, n_ch)
                     m   = np.empty(n_c)
                     _subpixel_masses(NSIDE << lvl, cring, hidx[rep], tabs[2], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R,
                                      c_unit / n_ch, m)
                     o_c = offsets(halos, hid[rep], cx, cy, cz)
 
-                    e_idx, e_val = np.empty(2 * c_nw * n_c, dtype = np.int64), np.empty(2 * c_nw * n_c)
                     ne = _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), pix_offsets[pix[rep]] - own[rep],
-                                            m, *c_rings_f, e_idx, e_val, cubic)
-                    e_idx, e_val = e_idx[:ne], e_val[:ne]
-                    idx, val = np.concatenate([idx[:nd], e_idx]), np.concatenate([val[:nd], e_val]); nd = idx.size
-                    if n_threads > 1: np.add.at(count, np.searchsorted(c_bounds, e_idx, side = 'right'), 1)
+                                            m, *c_rings_f, idx[nd:], val[nd:], cubic)
+                    if n_threads > 1: count += np.bincount(np.searchsorted(c_bounds, idx[nd:nd + ne], side = 'right'), minlength = count.size)
+                    nd += ne
 
                 #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own);
                 #the one-halo pixel masses, summed per pixel for the map's transport
