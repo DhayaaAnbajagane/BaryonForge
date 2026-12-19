@@ -1,7 +1,12 @@
+import numpy as np
+import pyccl as ccl
+from scipy.optimize import brentq
+from scipy.integrate import simpson
 from pyccl.halos.halo_model import HMCalculator
 from pyccl import unlock_instance
 
-__all__ = ['FlexibleHMCalculator']
+__all__ = ['FlexibleHMCalculator', 'HaloBias2Lazeyras16', 'bispectrum_tree', 'halomod_bispectrum',
+           'bihalofit_bispectrum', 'bihalofit_baryon_ratio']
 
 class FlexibleHMCalculator(HMCalculator):
 
@@ -75,3 +80,443 @@ class FlexibleHMCalculator(HMCalculator):
             self._mbf0 = (rho0 - integ) / self._mtot0
             self._cosmo_bf, self._a_bf = cosmo, a  # cache
             self._rho0_bf = rho0
+
+
+class HaloBias2Lazeyras16(object):
+
+    """Second-order halo bias, :math:`b_2(M)`, from the :math:`b_2(b_1)` fit
+    of Lazeyras et al. (2016, arXiv:1511.01096),
+
+    .. math::
+       b_2 = 0.412 - 2.143\\,b_1 + 0.929\\,b_1^2 + 0.008\\,b_1^3,
+
+    where :math:`b_1(M)` is any first-order halo bias. The convention is
+    :math:`\\delta_h = b_1\\delta + (b_2/2)\\,\\delta^2`. Instances are callables
+    with signature ``(cosmo, M, a)``, so they can be passed as the ``halo_bias_2``
+    argument of :func:`halomod_bispectrum`.
+
+    Parameters
+    ----------
+    halo_bias : :class:`~pyccl.halos.halo_model_base.HaloBias`
+        the first-order halo bias, e.g. ``hmc.halo_bias`` of the halo model calculator.
+    """
+
+    def __init__(self, halo_bias):
+        self.halo_bias = halo_bias
+
+    def __call__(self, cosmo, M, a):
+        b1 = self.halo_bias(cosmo, M, a)
+        return 0.412 - 2.143*b1 + 0.929*b1**2 + 0.008*b1**3
+
+
+def _check_triangles(k1, k2, k3):
+    #Broadcast the three sides to 1D arrays and verify they close into a triangle.
+    #Folded/collinear triangles (k3 = k1 + k2) are allowed.
+    k1, k2, k3 = np.broadcast_arrays(*[np.atleast_1d(k).astype(float) for k in (k1, k2, k3)])
+    if (k1.ndim > 1):
+        raise ValueError("k1, k2, k3 must be scalars or 1D arrays.")
+    if np.any(k1 <= 0) or np.any(k2 <= 0) or np.any(k3 <= 0):
+        raise ValueError("All wavenumbers must be positive.")
+    ksum = k1 + k2 + k3
+    kmax = np.maximum(np.maximum(k1, k2), k3)
+    if np.any(2*kmax > ksum * (1 + 1e-10)):
+        raise ValueError("(k1, k2, k3) do not form a closed triangle for some configurations.")
+    return k1, k2, k3
+
+
+def _squeeze_output(out, a, k1, k2, k3):
+    #Mimic the pyccl convention: squeeze the scale factor and/or k axis for scalar inputs.
+    if np.ndim(a) == 0:
+        out = np.squeeze(out, axis = 0)
+    if (np.ndim(k1) == 0) and (np.ndim(k2) == 0) and (np.ndim(k3) == 0):
+        out = np.squeeze(out, axis = -1)
+    return out
+
+
+def _F2(k1, k2, k3):
+    #Tree-level SPT kernel F2(q1, q2) written in terms of the triangle sides, with |q1 + q2| = k3.
+    mu = np.clip(0.5 * (k3**2 - k1**2 - k2**2) / (k1 * k2), -1, 1)
+    return 5/7 + 0.5 * mu * (k1/k2 + k2/k1) + 2/7 * mu**2
+
+
+def _Btree(k1, k2, k3, P1, P2, P3):
+    return 2 * (_F2(k1, k2, k3) * P1 * P2 + _F2(k2, k3, k1) * P2 * P3 + _F2(k3, k1, k2) * P3 * P1)
+
+
+def bispectrum_tree(cosmo, k1, k2, k3, a, p_of_k_a = 'linear', extrap_pk = False):
+
+    """Tree-level perturbation-theory matter bispectrum,
+
+    .. math::
+       B(k_1, k_2, k_3) = 2F_2(\\mathbf{k}_1, \\mathbf{k}_2)P(k_1)P(k_2) + {\\rm 2\\ perm.},
+
+    for a general triangle configuration.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    k1, k2, k3 : float or array_like
+        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`. Arrays must
+        have the same size (or be broadcastable), one entry per triangle.
+    a : float or array_like
+        scale factor(s).
+    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
+        power spectrum used in the tree-level expression. Default is ``'linear'``.
+    extrap_pk : bool
+        whether to extrapolate ``p_of_k_a`` outside its support in scale factor.
+
+    Returns
+    -------
+    B : float or ndarray
+        bispectrum in :math:`{\\rm Mpc}^6`, with shape ``(N_a, N_triangles)``.
+        Scalar inputs squeeze the corresponding dimension.
+    """
+
+    K1, K2, K3 = _check_triangles(k1, k2, k3)
+    a_use  = np.atleast_1d(a).astype(float)
+    pk2d   = cosmo.parse_pk(p_of_k_a)
+    extrap = cosmo if extrap_pk else None
+
+    out = np.zeros([a_use.size, K1.size])
+    for ia, aa in enumerate(a_use):
+        P = [pk2d(k, aa, cosmo = extrap) for k in (K1, K2, K3)]
+        out[ia] = _Btree(K1, K2, K3, *P)
+
+    return _squeeze_output(out, a, k1, k2, k3)
+
+
+def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 = None,
+                       p_of_k_a = 'linear', halo_bias_2 = None,
+                       get_1h = True, get_2h = True, get_3h = True,
+                       suppress_1h = None, suppress_2h = None, extrap_pk = False, return_terms = False):
+
+    """Computes the halo model bispectrum for three (possibly different) quantities,
+    each defined by a halo profile. Leg :math:`i` of the triangle, with wavenumber
+    :math:`k_i`, carries profile :math:`u_i`. Writing
+    :math:`I^{\\beta}_{\\alpha}` for the mass integrals
+    :math:`\\int dM\\,n(M)\\,b_\\alpha(M)\\,\\prod u(k|M)`, the terms are
+
+    .. math::
+       B_{\\rm 1h} = \\int dM\\,n(M)\\,u_1(k_1|M)\\,u_2(k_2|M)\\,u_3(k_3|M)
+
+    .. math::
+       B_{\\rm 2h} = P(k_1)\\,I^{1}_{1}(k_1)\\,I^{23}_{1}(k_2, k_3) + {\\rm 2\\ perm.}
+
+    .. math::
+       B_{\\rm 3h} = I^{1}_{1}(k_1)\\,I^{2}_{1}(k_2)\\,I^{3}_{1}(k_3)\\,B_{\\rm tree}(k_1, k_2, k_3)
+                    + \\left[I^{1}_{2}(k_1)\\,I^{2}_{1}(k_2)\\,I^{3}_{1}(k_3)\\,P(k_2)P(k_3) + {\\rm 2\\ perm.}\\right]
+
+    where :math:`I_1` integrals carry the first-order bias :math:`b_1(M)` of ``hmc``,
+    :math:`I_2` the (optional) second-order bias :math:`b_2(M)`, and :math:`B_{\\rm tree}`
+    is the tree-level bispectrum of ``p_of_k_a`` (see :func:`bispectrum_tree`).
+
+    All mass integrals use the low-mass counterterms of ``hmc`` (``mf0`` and ``mbf0``),
+    so a :class:`FlexibleHMCalculator` works exactly as it does for the power spectrum.
+    For the :math:`b_2` integral, an analogous counterterm enforces
+    :math:`\\int dM\\,n\\,b_2\\,M_{\\rm tot} = 0`, which is the large-scale consistency
+    relation for matter.
+
+    Every profile's Fourier transform is computed once per scale factor, on the unique
+    set of wavenumbers in ``(k1, k2, k3)``, and each profile is divided by its
+    ``get_normalization`` (which is 1 for BaryonForge profiles, so matter profiles should be
+    divided by the mean matter density beforehand, as is done for the power spectrum).
+    Note that CCL's FFTLog builds its radial grid from the (padded) range of requested
+    wavenumbers, so profiles should use wide FFTLog padding (e.g. ``padding_lo_fftlog = 1e-8``,
+    ``padding_hi_fftlog = 1e8``), especially when only a narrow range of k is requested.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
+        a halo model calculator (e.g. :class:`FlexibleHMCalculator`).
+    k1, k2, k3 : float or array_like
+        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`, one entry per triangle.
+    a : float or array_like
+        scale factor(s).
+    prof : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
+        profile for the leg with wavenumber ``k1``.
+    prof2, prof3 : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
+        profiles for the legs with wavenumbers ``k2`` and ``k3``. Default to ``prof``.
+    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
+        power spectrum used in the 2-halo and 3-halo terms. Default is ``'linear'``.
+    halo_bias_2 : callable or None
+        second-order halo bias :math:`b_2(M)`, with signature ``(cosmo, M, a)``,
+        e.g. :class:`HaloBias2Lazeyras16`. If ``None`` (default), the :math:`b_2` part
+        of the 3-halo term is not included.
+    get_1h, get_2h, get_3h : bool
+        whether to include each term.
+    suppress_1h : callable or None
+        an ad hoc damping of the large-scale 1-halo term, defined as in pyccl's
+        ``halomod_power_spectrum`` by a function :math:`k_*(a)`. The factor
+        :math:`(k/k_*)^4/[1 + (k/k_*)^4]` is evaluated at the geometric mean
+        :math:`k = (k_1k_2k_3)^{1/3}` of the triangle. Default is ``None`` (no damping).
+    suppress_2h : callable or None
+        an ad hoc damping of the large-scale 2-halo term, defined in the same way as
+        ``suppress_1h``. The pair integral :math:`I^{jl}_1(k_j, k_l)` does not vanish as
+        :math:`k_j, k_l \rightarrow 0`, so the 2-halo term has a spurious large-scale piece
+        (the analog of the 1-halo term of the power spectrum). Each of the three permutations
+        is multiplied by :math:`(k/k_*)^4/[1 + (k/k_*)^4]` evaluated at :math:`k = (k_jk_l)^{1/2}`,
+        the scale of the pair that sits in the same halo. Permutations where the pair is on small
+        scales (e.g. the squeezed limit) are unaffected. Default is ``None`` (no damping).
+    extrap_pk : bool
+        whether to extrapolate ``p_of_k_a`` outside its support in scale factor.
+    return_terms : bool
+        if ``True``, return a dict with the separate ``'1h'``, ``'2h'`` and ``'3h'`` terms
+        (terms that were not requested are zero) instead of their sum.
+
+    Returns
+    -------
+    B : float, ndarray or dict
+        bispectrum with shape ``(N_a, N_triangles)``. Scalar inputs squeeze the
+        corresponding dimension. Units are the product of the three profiles'
+        Fourier-space units, times :math:`{\\rm Mpc}^{-3}` from the mass function, so
+        normalized matter profiles give :math:`{\\rm Mpc}^6`.
+    """
+
+    K1, K2, K3 = _check_triangles(k1, k2, k3)
+    a_use = np.atleast_1d(a).astype(float)
+
+    if suppress_1h is not None:
+        if not get_1h:
+            raise ValueError("Can't suppress the 1-halo term when get_1h is False.")
+    if suppress_2h is not None:
+        if not get_2h:
+            raise ValueError("Can't suppress the 2-halo term when get_2h is False.")
+
+    if prof2 is None: prof2 = prof
+    if prof3 is None: prof3 = prof
+    profs = [prof, prof2, prof3]
+    hmc._check_mass_def(*profs)
+
+    pk2d   = cosmo.parse_pk(p_of_k_a)
+    extrap = cosmo if extrap_pk else None
+
+    #Evaluate every profile once on the unique wavenumbers, then index into the triangles
+    k_unique, inv = np.unique(np.concatenate([K1, K2, K3]), return_inverse = True)
+    inv = inv.reshape(3, K1.size)
+
+    terms = {t : np.zeros([a_use.size, K1.size]) for t in ['1h', '2h', '3h']}
+    for ia, aa in enumerate(a_use):
+
+        hmc._get_ingredients(cosmo, aa, get_bf = True)
+
+        #Fourier profiles (normalized) for each leg, shape (N_triangles, N_M).
+        #Identical profile objects are only evaluated once.
+        cache = {}
+        u     = []
+        for i, p in enumerate(profs):
+            if id(p) not in cache:
+                norm = p.get_normalization(cosmo, aa, hmc = hmc)
+                uk   = p.fourier(cosmo, k_unique, hmc._mass, aa) / norm
+                cache[id(p)] = np.reshape(uk, (hmc._mass.size, k_unique.size))
+            u.append(cache[id(p)][:, inv[i]].T)
+
+        if get_1h:
+            B1h = hmc._integrate_over_mf(u[0] * u[1] * u[2])
+            if suppress_1h is not None:
+                ks   = suppress_1h(aa)
+                keff = (K1 * K2 * K3)**(1/3)
+                B1h *= (keff / ks)**4 / (1 + (keff / ks)**4)
+            terms['1h'][ia] = B1h
+
+        if not (get_2h or get_3h):
+            continue
+
+        P  = [pk2d(k, aa, cosmo = extrap) for k in (K1, K2, K3)]
+        I1 = [hmc._integrate_over_mbf(ui) for ui in u]
+
+        if get_2h:
+            #Leg i is in one halo, legs (j, l) are in the other
+            K = (K1, K2, K3)
+            B2h = 0
+            for i, j, l in [(0, 1, 2), (1, 0, 2), (2, 0, 1)]:
+                term = P[i] * I1[i] * hmc._integrate_over_mbf(u[j] * u[l])
+                if suppress_2h is not None:
+                    ks    = suppress_2h(aa)
+                    keff  = np.sqrt(K[j] * K[l])
+                    term *= (keff / ks)**4 / (1 + (keff / ks)**4)
+                B2h = B2h + term
+            terms['2h'][ia] = B2h
+
+        if get_3h:
+            B3h = I1[0] * I1[1] * I1[2] * _Btree(K1, K2, K3, *P)
+
+            if halo_bias_2 is not None:
+                #Counterterm so that int dM n b2 M_tot = 0, using the same low-mass
+                #lumping as the mf0/mbf0 terms of the calculator.
+                b2    = halo_bias_2(cosmo, hmc._mass, aa)
+                mtot  = getattr(hmc, '_mtot', hmc._mass)
+                mb2f0 = -hmc._integrator(hmc._mf * b2 * mtot, hmc._lmass) / mtot[0]
+                I2    = [hmc._integrator(hmc._mf * b2 * ui, hmc._lmass) + mb2f0 * ui[..., 0] for ui in u]
+
+                B3h  += (I2[0] * I1[1] * I1[2] * P[1] * P[2] +
+                         I1[0] * I2[1] * I1[2] * P[0] * P[2] +
+                         I1[0] * I1[1] * I2[2] * P[0] * P[1])
+
+            terms['3h'][ia] = B3h
+
+    if return_terms:
+        return {t : _squeeze_output(terms[t], a, k1, k2, k3) for t in terms}
+    else:
+        return _squeeze_output(terms['1h'] + terms['2h'] + terms['3h'], a, k1, k2, k3)
+
+
+def _bihalofit_ingredients(cosmo, a):
+    #Nonlinear scale, effective index, sigma8(z) and Omega_m(z) entering BiHalofit.
+    #Everything here is in h-units, as in the reference implementation.
+    h   = cosmo['h']
+    kh  = np.geomspace(1e-5, 1e4, 8000)                         # [h/Mpc]
+    pkh = ccl.linear_matter_power(cosmo, kh * h, a) * h**3      # [(Mpc/h)^3]
+    lnk = np.log(kh)
+
+    def sigma(R, j):
+        x = kh * R
+        if j == 1: W = np.exp(-0.5 * x**2)       # gaussian
+        if j == 2: W = x * np.exp(-0.5 * x**2)   # 1st derivative of gaussian
+        return np.sqrt(simpson(kh**3 * pkh * W**2, x = lnk) / (2 * np.pi**2))
+
+    #r_sigma = 1/k_sigma, defined by sigma_gauss(r_sigma) = 1 (Eq. B1 of Takahashi+2020)
+    r_sigma = np.exp(brentq(lambda lnR : np.log(sigma(np.exp(lnR), 1)), np.log(1e-4), np.log(1e3), xtol = 1e-10))
+    n_eff   = -3 + 2 * sigma(r_sigma, 2)**2
+    sig8z   = ccl.sigmaR(cosmo, 8 / h, a)
+
+    om  = cosmo['Omega_m']
+    w   = cosmo['w0']
+    omz = om / (om + (1 - om) * a**(-3 * w))
+
+    return dict(h = h, r_sigma = r_sigma, n_eff = n_eff, logsigma8z = np.log10(sig8z), omz = omz,
+                kh = kh, pkh = pkh)
+
+
+def bihalofit_bispectrum(cosmo, k1, k2, k3, a):
+
+    """Nonlinear matter bispectrum (without baryons) from the BiHalofit fitting
+    formula of Takahashi et al. (2020, arXiv:1911.07886). This is a transcription of
+    the authors' reference C code (``bihalofit.c``, version with the March 2020 bug fix),
+    vectorized over triangles. The linear power spectrum, :math:`\\sigma_8(z)` and
+    the nonlinear scale are taken from ``cosmo``. The fit is calibrated for flat
+    (w)CDM cosmologies.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    k1, k2, k3 : float or array_like
+        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`, one entry per triangle.
+    a : float or array_like
+        scale factor(s).
+
+    Returns
+    -------
+    B : float or ndarray
+        bispectrum in :math:`{\\rm Mpc}^6`, with shape ``(N_a, N_triangles)``.
+        Scalar inputs squeeze the corresponding dimension.
+    """
+
+    K1, K2, K3 = _check_triangles(k1, k2, k3)
+    a_use = np.atleast_1d(a).astype(float)
+    ns    = cosmo['n_s']
+
+    out = np.zeros([a_use.size, K1.size])
+    for ia, aa in enumerate(a_use):
+
+        I   = _bihalofit_ingredients(cosmo, aa)
+        h   = I['h']
+        neff, ls8, r_sigma = I['n_eff'], I['logsigma8z'], I['r_sigma']
+
+        k = np.stack([K1, K2, K3]) / h                  # [h/Mpc]
+        q = k * r_sigma
+        ksort  = np.sort(k, axis = 0)[::-1]             # k[0] >= k[1] >= k[2]
+        r1     = ksort[2] / ksort[0]                    # Eq. (B8)
+        r2     = (ksort[1] + ksort[2] - ksort[0]) / ksort[0]
+
+        # 1-halo term parameters in Eq. (B7)
+        an = 10**(-2.167 - 2.944*ls8 - 1.106*ls8**2 - 2.865*ls8**3 - 0.310*r1**(10**(0.182 + 0.57*neff)))
+        bn = 10**(-3.428 - 2.681*ls8 + 1.624*ls8**2 - 0.095*ls8**3)
+        cn = 10**(0.159 - 1.107*neff)
+        alphan = 10**(-4.348 - 3.006*neff - 0.5745*neff**2 + 10**(-0.9 + 0.2*neff) * r2**2)
+        alphan = np.minimum(alphan, 1 - (2/3)*ns)
+        betan  = 10**(-1.731 - 2.845*neff - 1.4995*neff**2 - 0.2811*neff**3 + 0.007*r2)
+
+        # 1-halo term bispectrum in Eq. (B4)
+        BS1h = np.prod(1 / (an * q**alphan + bn * q**betan) / (1 + 1 / (cn * q)), axis = 0)
+
+        # 3-halo term parameters in Eq. (B9)
+        fn  = 10**(-10.533 - 16.838*neff - 9.3048*neff**2 - 1.8263*neff**3)
+        gn  = 10**(2.787 + 2.405*neff + 0.4577*neff**2)
+        hn  = 10**(-1.118 - 0.394*neff)
+        mn  = 10**(-2.605 - 2.434*ls8 + 5.71*ls8**2)
+        nn  = 10**(-4.468 - 3.08*ls8 + 1.035*ls8**2)
+        mun = 10**(15.312 + 22.977*neff + 10.9579*neff**2 + 1.6586*neff**3)
+        nun = 10**(1.347 + 1.246*neff + 0.4525*neff**2)
+        pn  = 10**(0.071 - 0.433*neff)
+        en  = 10**(-0.632 + 0.646*neff)
+        dn  = 10**(-0.483 + 0.892*ls8 - 0.086*I['omz'])
+
+        # enhanced P(k) in Eq. (B6), with the linear P(k) at this redshift
+        PL  = np.exp(np.interp(np.log(k), np.log(I['kh']), np.log(I['pkh'])))
+        PSE = (1 + fn * q**2) / (1 + gn * q + hn * q**2) * PL + 1 / (mn * q**mun + nn * q**nun) / (1 + (pn * q)**(-3))
+
+        # 3-halo term bispectrum in Eq. (B5), with F2 = F2_tree + dn * q_3
+        F2 = lambda i, j, l : _F2(k[i], k[j], k[l]) + dn * q[l]
+        BS3h = 2 * (F2(0, 1, 2) * PSE[0] * PSE[1] + F2(1, 2, 0) * PSE[1] * PSE[2] + F2(2, 0, 1) * PSE[2] * PSE[0])
+        BS3h = BS3h * np.prod(1 / (1 + en * q), axis = 0)
+
+        out[ia] = (BS1h + BS3h) / h**6                  # (Mpc/h)^6 -> Mpc^6
+
+    return _squeeze_output(out, a, k1, k2, k3)
+
+
+def bihalofit_baryon_ratio(cosmo, k1, k2, k3, a):
+
+    """Ratio of the matter bispectrum with baryons to that without, from the
+    fitting formula (Eq. C1) of Takahashi et al. (2020, arXiv:1911.07886),
+    calibrated on IllustrisTNG for :math:`z = 0-5`. It returns 1 for :math:`z > 5`.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object (only :math:`h` is used, to convert wavenumbers).
+    k1, k2, k3 : float or array_like
+        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`, one entry per triangle.
+    a : float or array_like
+        scale factor(s).
+
+    Returns
+    -------
+    R : float or ndarray
+        the bispectrum ratio, with shape ``(N_a, N_triangles)``.
+        Scalar inputs squeeze the corresponding dimension.
+    """
+
+    K1, K2, K3 = _check_triangles(k1, k2, k3)
+    a_use = np.atleast_1d(a).astype(float)
+    k     = np.stack([K1, K2, K3]) / cosmo['h']   # [h/Mpc]
+    x     = np.log10(k)
+
+    out = np.ones([a_use.size, K1.size])
+    for ia, aa in enumerate(a_use):
+
+        if aa < 1/6: continue
+
+        A0     = 0.068 * (aa - 0.5)**0.47 if aa > 0.5 else 0
+        mu0    = 0.018 * aa + 0.837 * aa**2
+        sigma0 = 0.881 * mu0
+        alpha0 = 2.346
+
+        A1     = 1.052 * (aa - 0.2)**1.41 if aa > 0.2 else 0
+        mu1    = np.abs(0.172 + 3.048 * aa - 0.675 * aa**2)
+        sigma1 = (0.494 - 0.039 * aa) * mu1
+
+        ks     = 29.90 - 38.73 * aa + 24.30 * aa**2
+        alpha2 = 2.25
+        beta2  = 0.563 / ((aa / 0.060)**0.02 + 1) / alpha2
+
+        Rb = (A0 * np.exp(-(np.abs(x - mu0) / sigma0)**alpha0)
+              - A1 * np.exp(-(np.abs(x - mu1) / sigma1)**2)
+              + (1 + (k / ks)**alpha2)**beta2)
+        out[ia] = np.prod(Rb, axis = 0)
+
+    return _squeeze_output(out, a, k1, k2, k3)

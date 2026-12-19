@@ -1,0 +1,220 @@
+"""Tests for the halo-model bispectrum utilities in ``BaryonForge.utils.halomodel``.
+
+The halo-model checks use CCL's NFW profile (a ``HaloProfileMatter``, so it is normalized
+by the mean matter density) and small mass grids. The BiHalofit port is compared against
+numbers from the authors' reference C code (bihalofit.c, Mar 2020 version), run for the
+``defaults.ccl_dict`` cosmology with a CCL linear P(k) table.
+
+Test index:
+    test_tree_bispectrum_equilateral_and_symmetric: checks B_tree = (12/7) P^2 for equilateral triangles and k-permutation symmetry.
+    test_triangle_validation: checks unclosed triangles and non-positive k are rejected.
+    test_output_shapes_follow_pyccl_conventions: checks (N_a, N_tri) outputs and squeezing of scalar inputs.
+    test_one_halo_matches_direct_integral: checks B_1h against a direct mass integral of u(k1) u(k2) u(k3).
+    test_two_halo_matches_pyccl_integrals: checks B_2h against pyccl's I_1_1 and I_1_2(diag=False).
+    test_bispectrum_is_symmetric_under_leg_permutations: checks auto and cross bispectra under (profile, k) permutations.
+    test_three_halo_reaches_tree_level_on_large_scales: checks B_3h / B_tree -> 1 at low k with CCL and BaryonForge profiles.
+    test_second_order_bias_counterterm: checks the b2 term vanishes at low k and the Lazeyras+16 polynomial.
+    test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
+    test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference.
+    test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
+"""
+
+import numpy as np
+import pyccl as ccl
+import pytest
+
+import BaryonForge as bfg
+from defaults import ccl_dict, bpar_S19
+
+
+@pytest.fixture(scope="module")
+def cosmo():
+    return ccl.Cosmology(**ccl_dict)
+
+
+@pytest.fixture(scope="module")
+def hmc():
+    return ccl.halos.HMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10',
+                                  mass_def = ccl.halos.massdef.MassDef200c,
+                                  log10M_min = 9, log10M_max = 16, nM = 64)
+
+
+def _nfw(concentration = 'Duffy08'):
+    mdef = ccl.halos.massdef.MassDef200c
+    cM   = ccl.halos.Concentration.from_name(concentration)(mass_def = mdef)
+    return ccl.halos.HaloProfileNFW(mass_def = mdef, concentration = cM, fourier_analytic = True)
+
+
+def test_tree_bispectrum_equilateral_and_symmetric(cosmo):
+    k  = np.geomspace(1e-3, 1, 10)
+    P  = ccl.linear_matter_power(cosmo, k, 1.0)
+    np.testing.assert_allclose(bfg.utils.bispectrum_tree(cosmo, k, k, k, 1.0), 12/7 * P**2, rtol = 1e-12)
+
+    k1, k2, k3 = np.array([0.1, 0.3]), np.array([0.15, 0.25]), np.array([0.2, 0.1])
+    B = bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, 1.0)
+    np.testing.assert_allclose(bfg.utils.bispectrum_tree(cosmo, k3, k1, k2, 1.0), B, rtol = 1e-12)
+    np.testing.assert_allclose(bfg.utils.bispectrum_tree(cosmo, k2, k1, k3, 1.0), B, rtol = 1e-12)
+
+
+def test_triangle_validation(cosmo, hmc):
+    with pytest.raises(ValueError):
+        bfg.utils.bispectrum_tree(cosmo, 0.1, 0.1, 0.3, 1.0)
+    with pytest.raises(ValueError):
+        bfg.utils.halomod_bispectrum(cosmo, hmc, 0.0, 0.1, 0.1, 1.0, _nfw())
+    #Folded (collinear) triangles are allowed
+    assert np.isfinite(bfg.utils.bispectrum_tree(cosmo, 0.1, 0.1, 0.2, 1.0))
+
+
+def test_output_shapes_follow_pyccl_conventions(cosmo, hmc):
+    prof = _nfw()
+    k    = np.array([0.1, 0.5, 1.0])
+    assert bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof).shape == (3,)
+    assert bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, [0.5, 1.0], prof).shape == (2, 3)
+    assert np.ndim(bfg.utils.halomod_bispectrum(cosmo, hmc, 0.1, 0.1, 0.1, 1.0, prof)) == 0
+    #A scalar side broadcasts against array sides
+    assert bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, 0.05, 1.0, prof).shape == (3,)
+
+    terms = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, return_terms = True)
+    total = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof)
+    np.testing.assert_allclose(terms['1h'] + terms['2h'] + terms['3h'], total, rtol = 1e-12)
+
+    for name, ki in zip(['bispectrum_tree', 'bihalofit_bispectrum', 'bihalofit_baryon_ratio'], [k, k, k]):
+        f = getattr(bfg.utils, name)
+        assert f(cosmo, ki, ki, ki, [0.5, 1.0]).shape == (2, 3)
+        assert np.ndim(f(cosmo, 0.1, 0.1, 0.1, 1.0)) == 0
+
+
+def test_one_halo_matches_direct_integral(cosmo, hmc):
+    prof = _nfw()
+    a    = 0.8
+    k1, k2, k3 = np.array([0.1, 1.0, 3.0]), np.array([0.2, 1.0, 2.0]), np.array([0.25, 1.5, 4.0])
+
+    B1h  = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, get_2h = False, get_3h = False)
+
+    hmc._get_ingredients(cosmo, a, get_bf = False)
+    rho  = prof.get_normalization(cosmo, a, hmc = hmc)
+    u    = [prof.fourier(cosmo, k, hmc._mass, a).T / rho for k in (k1, k2, k3)]
+    ref  = hmc._integrator(hmc._mf * u[0] * u[1] * u[2], hmc._lmass) + hmc._mf0 * (u[0] * u[1] * u[2])[:, 0]
+    np.testing.assert_allclose(B1h, ref, rtol = 1e-10)
+
+
+def test_two_halo_matches_pyccl_integrals(cosmo, hmc):
+    prof = _nfw()
+    a    = 1.0
+    k    = np.array([0.05, 0.2, 1.0])
+
+    #Equilateral triangles: B_2h = 3 P(k) I_1_1(k) I_1_2(k, k)
+    B2h  = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, a, prof, get_1h = False, get_3h = False)
+    rho  = prof.get_normalization(cosmo, a, hmc = hmc)
+    i11  = hmc.I_1_1(cosmo, k, a, prof) / rho
+    i12  = hmc.I_1_2(cosmo, k, a, prof, prof_2pt = ccl.halos.Profile2pt(), diag = False) / rho**2
+    ref  = 3 * ccl.linear_matter_power(cosmo, k, a) * i11 * np.diag(i12)
+    np.testing.assert_allclose(B2h, ref, rtol = 1e-8)
+
+
+def test_bispectrum_is_symmetric_under_leg_permutations(cosmo, hmc):
+    pa, pb, pc = _nfw('Duffy08'), _nfw('Bhattacharya13'), _nfw('Diemer15')
+    k1, k2, k3 = np.array([0.1, 0.6, 2.0]), np.array([0.15, 1.0, 3.0]), np.array([0.2, 0.9, 4.0])
+    kw = dict(halo_bias_2 = bfg.utils.HaloBias2Lazeyras16(hmc.halo_bias))
+
+    B  = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, 1.0, pa, **kw)
+    np.testing.assert_allclose(bfg.utils.halomod_bispectrum(cosmo, hmc, k2, k3, k1, 1.0, pa, **kw), B, rtol = 1e-8)
+
+    B  = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, 1.0, pa, prof2 = pb, prof3 = pc, **kw)
+    Bp = bfg.utils.halomod_bispectrum(cosmo, hmc, k2, k3, k1, 1.0, pb, prof2 = pc, prof3 = pa, **kw)
+    np.testing.assert_allclose(Bp, B, rtol = 1e-8)
+
+
+def test_three_halo_reaches_tree_level_on_large_scales(cosmo, hmc):
+    k  = np.array([1e-3, 2e-3])
+    Bt = bfg.utils.bispectrum_tree(cosmo, k, k, k, 1.0)
+
+    B3h = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, _nfw(), get_1h = False, get_2h = False)
+    np.testing.assert_allclose(B3h / Bt, 1, rtol = 2e-3)
+
+    #A BaryonForge profile that is not truncated at R200c needs the FlexibleHMCalculator
+    par  = {**bpar_S19, 'r_steps' : 64}
+    DMO  = bfg.Profiles.Schneider19.DarkMatter(**par)
+    #CCL's FFTLog builds its radial grid from the padded k range, so pad widely for low-k only queries.
+    #The default n_per_decade = 100 overestimates u(k -> 0) of this profile by ~2%, so sample more finely.
+    DMO.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 1000)
+    Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(DMO, r_min = 1e-6, r_max = 1e2, N_int = 200)
+    rho  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    flex = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', halo_m_to_mtot = Mtot,
+                                          mass_def = ccl.halos.massdef.MassDef200c,
+                                          log10M_min = 9, log10M_max = 16, nM = 32)
+    B3h = bfg.utils.halomod_bispectrum(cosmo, flex, k, k, k, 1.0, DMO / rho, get_1h = False, get_2h = False)
+    np.testing.assert_allclose(B3h / Bt, 1, rtol = 1e-2)
+
+
+def test_second_order_bias_counterterm(cosmo, hmc):
+    b2 = bfg.utils.HaloBias2Lazeyras16(hmc.halo_bias)
+    M  = np.geomspace(1e10, 1e15, 5)
+    b1 = hmc.halo_bias(cosmo, M, 1.0)
+    np.testing.assert_allclose(b2(cosmo, M, 1.0), 0.412 - 2.143*b1 + 0.929*b1**2 + 0.008*b1**3)
+
+    #For a normalized matter profile, int dn b2 u -> 0 as k -> 0, so the b2 piece vanishes on large scales
+    k   = np.array([1e-3])
+    kw  = dict(get_1h = False, get_2h = False)
+    B0  = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, _nfw(), **kw)
+    B2  = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, _nfw(), halo_bias_2 = b2, **kw)
+    np.testing.assert_allclose(B2, B0, rtol = 1e-4)
+
+    #...but it does contribute on quasi-linear scales
+    k   = np.array([0.3])
+    B0  = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, _nfw(), **kw)
+    B2  = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, _nfw(), halo_bias_2 = b2, **kw)
+    assert np.all(np.abs(B2 / B0 - 1) > 1e-3)
+
+
+def test_large_scale_damping(cosmo, hmc):
+    prof = _nfw()
+    ks   = lambda a : 0.05
+    damp = lambda k : (k / 0.05)**4 / (1 + (k / 0.05)**4)
+
+    #Equilateral: every 2-halo permutation and the 1-halo term get the same factor
+    k  = np.array([0.01, 0.1, 1.0])
+    T  = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, return_terms = True)
+    Ts = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, return_terms = True,
+                                      suppress_1h = ks, suppress_2h = ks)
+    np.testing.assert_allclose(Ts['1h'], T['1h'] * damp(k), rtol = 1e-10)
+    np.testing.assert_allclose(Ts['2h'], T['2h'] * damp(k), rtol = 1e-10)
+    np.testing.assert_allclose(Ts['3h'], T['3h'], rtol = 1e-12)
+
+    #Squeezed: the permutation with the long mode alone (pair on small scales) is barely affected
+    k1, k3 = np.array([5.0]), np.array([0.005])
+    full = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k1, k3, 1.0, prof, get_1h = False, get_3h = False)
+    damp = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k1, k3, 1.0, prof, get_1h = False, get_3h = False, suppress_2h = ks)
+    np.testing.assert_allclose(damp / full, 1, rtol = 1e-2)
+
+    with pytest.raises(ValueError):
+        bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, get_2h = False, suppress_2h = ks)
+
+
+#Reference output of bihalofit.c at z = 0, in h-units: k1, k2, k3 [h/Mpc], B [(Mpc/h)^6], baryon ratio
+BIHALOFIT_REF = np.array([
+    [1.0000000000e-02, 1.0000000000e-02, 1.0000000000e-02, 6.6393583919e+08, 9.9999955435e-01],
+    [3.1656885093e-01, 3.1656885093e-01, 3.1656885093e-01, 6.3654929824e+06, 1.0005681163e+00],
+    [1.0021583738e+01, 1.0021583738e+01, 1.0021583738e+01, 1.0242623604e+03, 8.7894661695e-01],
+    [2.7695914903e-01, 2.7695914903e-01, 2.0000000000e-02, 6.7806870521e+07, 1.0000963710e+00],
+    [8.4978124098e+00, 8.4978124098e+00, 2.0000000000e-02, 4.3053928578e+05, 9.3651219906e-01],
+    [6.5183634487e-01, 3.2591817243e-01, 3.2591820503e-01, 6.6852656372e+06, 1.0034095813e+00],
+    [1.1767734468e-01, 1.7651601702e-01, 2.3535468937e-01, 2.8165556132e+07, 9.9979297529e-01],
+    [8.4978124098e+00, 1.2746718615e+01, 1.6995624820e+01, 5.2815329263e+02, 8.5127719996e-01],
+])
+
+
+def test_bihalofit_matches_reference_code(cosmo):
+    h = cosmo['h']
+    k1, k2, k3 = BIHALOFIT_REF[:, :3].T * h
+    B  = bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, 1.0) * h**6
+    Rb = bfg.utils.bihalofit_baryon_ratio(cosmo, k1, k2, k3, 1.0)
+    np.testing.assert_allclose(B,  BIHALOFIT_REF[:, 3], rtol = 1e-3)
+    np.testing.assert_allclose(Rb, BIHALOFIT_REF[:, 4], rtol = 1e-8)
+
+
+def test_bihalofit_approaches_tree_level(cosmo):
+    k  = np.array([5e-3, 1e-2])
+    for a in [0.5, 1.0]:
+        ratio = bfg.utils.bihalofit_bispectrum(cosmo, k, k, k, a) / bfg.utils.bispectrum_tree(cosmo, k, k, k, a)
+        np.testing.assert_allclose(ratio, 1, rtol = 3e-2)
