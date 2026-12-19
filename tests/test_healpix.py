@@ -11,11 +11,6 @@ Test index:
     test_runners_do_not_depend_on_batching_or_n_jobs: checks batched/per-halo evaluation and threads agree exactly.
     test_map_scans_match_numpy: checks the compiled zero-map check, non-zero pixel search and moved-pixel split.
     test_shell_projection_depth_warning: checks the warning when proj_cutoff is not half the shell thickness.
-    test_subpixel_tracers_structure: checks tracer counts (16 / 4 / 1), mass split, and profile weighting.
-    test_subpixel_tracers_null_and_conservation: checks zero displacement is exact, and mass is conserved.
-    test_subpixel_tracers_match_high_resolution: checks tracers are closer than whole pixels to a 4x NSIDE reference.
-    test_subpixel_tracer_levels_structure: checks configurable rings/levels (eg. 64 / 16 / 4 tracers) and validation.
-    test_deeper_and_wider_tracers_converge: checks deeper / wider subdivisions get closer to finer references.
     test_model_correction_recovers_exact_model_halo: checks the model correction removes whole-pixel transport errors.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
     test_core_radii_crossover: checks the halos' core radius (one-halo / two-halo-excess crossover) on analytic tables.
@@ -23,7 +18,7 @@ Test index:
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
     test_cubic_deposit_weights: checks the cubic deposit's weights (sum 1, exact at pixel centres, bilinear near the poles).
     test_cubic_deposit_keeps_small_scale_power: checks the bilinear deposit smooths a rotated field and the cubic one does not.
-    test_deposit_option_validation: checks invalid deposit settings are refused.
+    test_deposit_option_validation: checks invalid deposit settings and the removed tracer mode are refused.
 """
 
 import warnings
@@ -339,139 +334,6 @@ def test_shell_projection_depth_warning():
         runner._check_projection_depth(cosmo)
 
 
-class SmallOutwardDisplacement:
-    """Sub-pixel radial displacement, 0.2 r exp(-r / 1 Mpc), varying strongly within a pixel near the halo center."""
-
-    def displacement(self, r, M, a):
-        r = np.atleast_1d(r)
-        return 0.2 * r * np.exp(-r / 1.0)
-
-
-class ZeroDisplacement:
-    def displacement(self, r, M, a):
-        return np.zeros_like(np.atleast_1d(r), dtype = float)
-
-
-def _tracer_runner(NSIDE, original, model, **kwargs):
-    cosmology_parameters = bfg.utils.build_cosmodict(_cosmology())
-    catalog = bfg.HaloLightConeCatalog([30.0], [10.0], [1e15], [0.3], cosmology_parameters.copy())
-    shell   = bfg.LightconeShell(map=original, cosmo=cosmology_parameters.copy(), redshift=0.3)
-    return bfg.BaryonifyShell(catalog, shell, epsilon_max=5, model=model, verbose=False, **kwargs)
-
-
-def test_subpixel_tracers_structure():
-    NSIDE    = 256
-    original = np.random.default_rng(3).uniform(1, 2, hp.nside2npix(NSIDE))
-    center   = hp.ang2pix(NSIDE, 30.0, 10.0, lonlat=True)
-    nbrs     = hp.get_all_neighbours(NSIDE, center)
-
-    for profile in [None, GaussianProfile()]:
-        runner = _tracer_runner(NSIDE, original, ZeroDisplacement(), subpixel_tracers=True, tracer_profile=profile)
-        cosmo  = _cosmology()
-        D_a    = lambda z: ccl.angular_diameter_distance(cosmo, 1/(1 + np.asarray(z)))
-        H      = runner._halo_table(cosmo, D_a, [])
-        start, count, parent, vec, mass = runner._tracers(cosmo, H, NSIDE, original)
-
-        assert count[center] == 16 and np.all(count[nbrs] == 4) and np.sum(count > 0) == 9
-        np.testing.assert_allclose(np.bincount(parent, weights = mass, minlength = original.size)[count > 0], original[count > 0])
-        #Tracers lie inside their parent pixel
-        np.testing.assert_array_equal(hp.vec2pix(NSIDE, *vec.T), parent)
-
-        w = mass[start[center]:start[center] + 16] / original[center]
-        if profile is None:
-            np.testing.assert_allclose(w, 1/16)
-        else: #The Gaussian (width 0.3 Mpc, below the ~0.9 Mpc pixel) puts more mass in tracers nearer the halo center
-            sep = np.arccos(np.clip(vec[start[center]:start[center] + 16] @ hp.ang2vec(30.0, 10.0, lonlat=True), -1, 1))
-            near = sep <= np.median(sep)
-            assert w[near].sum() > 1.5 * w[~near].sum()
-
-
-def test_subpixel_tracers_null_and_conservation():
-    NSIDE    = 512
-    original = np.random.default_rng(4).uniform(1, 2, hp.nside2npix(NSIDE))
-    still = _tracer_runner(NSIDE, original, ZeroDisplacement(), subpixel_tracers=True, tracer_profile=GaussianProfile()).process()
-    #Not bit-exact: inside a cutout, a zero displacement still gives ~1e-17 unit-vector offsets (normalization), and
-    #healpy's bilinear weights at a pixel center leak ~1e-10, as for the whole-pixel method
-    np.testing.assert_allclose(still, original, rtol = 1e-8, atol = 0)
-
-    moved = _tracer_runner(NSIDE, original, SmallOutwardDisplacement(), subpixel_tracers=True, tracer_profile=GaussianProfile()).process()
-    assert moved.sum() == pytest.approx(original.sum(), rel = 1e-12)
-    assert np.any(moved != original)
-
-
-def test_subpixel_tracers_match_high_resolution():
-    #A uniform map, so equal tracer weights match the mass distribution within each pixel exactly
-    NSIDE    = 512
-    original = np.ones(hp.nside2npix(NSIDE))
-    plain    = _tracer_runner(NSIDE, original, SmallOutwardDisplacement()).process()
-    tracers  = _tracer_runner(NSIDE, original, SmallOutwardDisplacement(), subpixel_tracers=True).process()
-
-    #Reference: the same displacement applied at 4x the resolution, with the mass summed back to NSIDE
-    fine      = _tracer_runner(4*NSIDE, hp.ud_grade(original, 4*NSIDE, power=-2), SmallOutwardDisplacement()).process()
-    reference = hp.ud_grade(fine, NSIDE, power=-2)
-
-    center = hp.ang2pix(NSIDE, 30.0, 10.0, lonlat=True)
-    near   = np.concatenate([[center], hp.get_all_neighbours(NSIDE, center)])
-    err_tracers = np.abs(tracers[near] - reference[near]).sum()
-    err_plain   = np.abs(plain[near]   - reference[near]).sum()
-    assert err_tracers < 0.5 * err_plain
-
-
-def test_subpixel_tracer_levels_structure():
-    NSIDE    = 256
-    original = np.random.default_rng(5).uniform(1, 2, hp.nside2npix(NSIDE))
-    center   = hp.ang2pix(NSIDE, 30.0, 10.0, lonlat=True)
-    ring1    = hp.get_all_neighbours(NSIDE, center)
-    region2  = np.unique(np.concatenate([[center], ring1, hp.get_all_neighbours(NSIDE, ring1).ravel()]))
-    ring2    = np.setdiff1d(region2, np.concatenate([[center], ring1]))
-
-    runner = _tracer_runner(NSIDE, original, ZeroDisplacement(), subpixel_tracers=True, tracer_levels=(3, 2, 1))
-    cosmo  = _cosmology()
-    D_a    = lambda z: ccl.angular_diameter_distance(cosmo, 1/(1 + np.asarray(z)))
-    H      = runner._halo_table(cosmo, D_a, [])
-    start, count, parent, vec, mass = runner._tracers(cosmo, H, NSIDE, original)
-    assert count[center] == 64 and np.all(count[ring1] == 16) and np.all(count[ring2] == 4)
-    assert np.sum(count > 0) == region2.size
-    np.testing.assert_allclose(np.bincount(parent, weights = mass, minlength = original.size)[count > 0], original[count > 0])
-    np.testing.assert_array_equal(hp.vec2pix(NSIDE, *vec.T), parent)
-
-    for bad in [(1, 2), (0,), (), (2, -1)]:
-        with pytest.raises(ValueError):
-            _tracer_runner(NSIDE, original, ZeroDisplacement(), subpixel_tracers=True, tracer_levels=bad)
-
-
-class BroadOutwardDisplacement:
-    """Radial displacement 0.2 r exp(-r / 3 Mpc), still varying within the pixels two rings from the halo center."""
-
-    def displacement(self, r, M, a):
-        r = np.atleast_1d(r)
-        return 0.2 * r * np.exp(-r / 3.0)
-
-
-def test_deeper_and_wider_tracers_converge():
-    def error(NSIDE, factor, levels, model):
-        original  = np.ones(hp.nside2npix(NSIDE))
-        fine      = _tracer_runner(factor*NSIDE, hp.ud_grade(original, factor*NSIDE, power=-2), model).process()
-        reference = hp.ud_grade(fine, NSIDE, power=-2)
-        center    = hp.ang2pix(NSIDE, 30.0, 10.0, lonlat=True)
-        ring1     = hp.get_all_neighbours(NSIDE, center)
-        near      = np.unique(np.concatenate([[center], ring1, hp.get_all_neighbours(NSIDE, ring1).ravel()]))
-        out = {}
-        for L in levels:
-            m = _tracer_runner(NSIDE, original, model, subpixel_tracers=True, tracer_levels=L).process() if L else \
-                _tracer_runner(NSIDE, original, model).process()
-            out[L] = np.abs(m[near] - reference[near]).sum()
-        print(NSIDE, factor, type(model).__name__, out)
-        return out
-
-    #Wider: with a displacement that varies within the second ring, subdividing it brings the map closer to the 4x reference
-    wide = error(512, 4, [None, (2, 1), (2, 1, 1)], BroadOutwardDisplacement())
-    assert wide[(2, 1, 1)] < wide[(2, 1)] < wide[None]
-    #Deeper: 8x / 4x subdivision is closer to the 8x reference than 4x / 2x
-    deep = error(256, 8, [None, (2, 1), (3, 2)], SmallOutwardDisplacement())
-    assert deep[(3, 2)] < deep[(2, 1)] < deep[None]
-
-
 class FloorGaussian(BaseBFGProfiles):
     """Projected profile: a Gaussian of mass M and width `width` (comoving Mpc) on a uniform floor (Msun / Mpc^2)."""
 
@@ -647,8 +509,8 @@ def test_deposit_option_validation():
     cat    = bfg.HaloLightConeCatalog([30.0], [10.0], [1e14], [0.3], params.copy())
     with pytest.raises(ValueError):
         bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, deposit='quartic')
-    with pytest.raises(ValueError):
-        bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, deposit='cubic', subpixel_tracers=True)
+    with pytest.raises(TypeError):   #the Kovac+26 sub-pixel tracer mode was removed
+        bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, subpixel_tracers=True)
 
 
 def test_core_radii_crossover():

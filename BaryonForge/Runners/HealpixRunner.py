@@ -324,25 +324,6 @@ class BaryonifyShell(DefaultRunner):
     HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity, mass_def, include_pixel_size,
     verbose, n_jobs
         See `DefaultRunner`.
-    subpixel_tracers : bool, optional
-        If True, pixels near halo centers are represented by sub-pixel tracers, following Sec. 4.4 of Kovac et al.
-        2026: the pixel containing a halo center is split into 16 tracers (its HEALPix children at 4 NSIDE), its 8
-        neighbours into 4 tracers (children at 2 NSIDE), and all other pixels stay single tracers at their centers.
-        Each pixel's mass is split among its tracers following the projected profile of its halo (the most massive
-        halo whose center is in, or next to, the pixel; see `tracer_levels` for other subdivisions), every tracer is
-        displaced by the displacement at its own
-        position, and the tracers are deposited bilinearly. Unlike the paper, which deposits onto the map's pixels,
-        each tracer is deposited bilinearly onto its own (finer) HEALPix grid and these fine pixels are summed into
-        their parent pixels of the map. This approximates the overlap of each displaced sub-pixel cell with the map's
-        pixels, so that the deposit keeps the sub-pixel information, and undisplaced tracers stay exactly in their
-        pixel (a bilinear deposit onto the map's pixels from the off-center tracer positions would smooth the map
-        even without any displacement). Default is False.
-    tracer_levels : tuple of int, optional
-        Subdivision level of each ring of pixels around a halo center, from the center outwards: ring 0 is the pixel
-        with the halo center, and ring k the pixels k HEALPix neighbour steps away. A pixel at level L is split into
-        4^L tracers (its children at 2^L NSIDE). The levels must be non-increasing. Default (2, 1) is the Kovac+26
-        scheme (16 tracers in the center pixel, 4 in its neighbours); eg. (3, 2) is deeper, (2, 1, 1) wider.
-        Where rings of different halos overlap, the pixel takes the highest level, and the most massive of its halos.
     model_correction : bool, optional
         If True, the discretization error of the whole-pixel transport is removed halo by halo, using the halo's model
         profiles, whose exact transport is known: the projected DMO profile moved by the 2D displacement is the
@@ -382,7 +363,7 @@ class BaryonifyShell(DefaultRunner):
         core radius, and the pixel-centre value beyond.
         The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
         the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
-        density). Not combined with `subpixel_tracers`. Default False.
+        density). Default False.
     correction_level : int, optional
         The sub-pixel samples are the 4^level children of each pixel. Default 3 (64 samples).
     correction_cross_level : int, optional
@@ -400,12 +381,8 @@ class BaryonifyShell(DefaultRunner):
         content. The cubic deposit moves the mass by central differences, without this first-order smoothing (its error is of
         order f^2 k^4), so that the transported map keeps its small-scale power; it sharpens the unresolved halo cores, which the
         model correction removes. The model correction always uses the same deposit as the map. 'cubic' costs about 15-40 % more
-        time without the model correction, and about 20 % more with it (16 deposits per moved pixel, rather than 4). Not
-        combined with `subpixel_tracers`. Default 'bilinear'.
-    tracer_profile : object, optional
-        The profile whose `projected(cosmo, r, M, a)` splits each pixel's mass among its tracers (eg. the
-        `Schneider25.DarkMatter` truncated NFW, with `proj_cutoff` set to half the shell thickness). It is
-        tabulated at the shell's redshift on a grid of halo masses. If None, the mass is split equally.
+        time without the model correction, and about 20 % more with it (16 deposits per moved pixel, rather than 4).
+        Default 'bilinear'.
 
     Methods
     -------
@@ -416,19 +393,12 @@ class BaryonifyShell(DefaultRunner):
 
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
-                 *, subpixel_tracers = False, tracer_profile = None,
-                 tracer_levels = (2, 1), model_correction = False, correction_level = 3,
-                 correction_cross_level = 2, deposit = 'bilinear'):
+                 *, model_correction = False, correction_level = 3, correction_cross_level = 2, deposit = 'bilinear'):
         if deposit not in ('bilinear', 'cubic'):
             raise ValueError(f"deposit must be 'bilinear' or 'cubic', but got {deposit!r}.")
-        if (deposit == 'cubic') and subpixel_tracers:
-            raise ValueError("deposit = 'cubic' is for the whole-pixel transport; subpixel_tracers deposit their tracers bilinearly.")
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
-        self.deposit          = deposit
-        self.subpixel_tracers = subpixel_tracers
-        self.tracer_profile   = tracer_profile
-        self.tracer_levels    = tuple(int(L) for L in tracer_levels)
+        self.deposit            = deposit
 
         self.model_correction   = model_correction
         self.correction_level   = int(correction_level)
@@ -437,9 +407,6 @@ class BaryonifyShell(DefaultRunner):
             raise ValueError("correction_cross_level must be at least 1 (the sub-pixel level of the cross term).")
 
         if model_correction:
-            if subpixel_tracers:
-                raise ValueError("model_correction corrects the whole-pixel transport; it cannot be combined with subpixel_tracers.")
-
             if getattr(LightconeShell, 'z_min', None) is None:
                 raise ValueError("model_correction needs the shell edges (to convert model masses to map units). Pass z_min and z_max to the LightconeShell.")
 
@@ -448,11 +415,6 @@ class BaryonifyShell(DefaultRunner):
 
             if not hasattr(model.DMO, 'DarkMatter'):
                 raise ValueError("model_correction needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), for its cross term.")
-
-        L = self.tracer_levels
-
-        if (len(L) == 0) or (L[0] < 1) or any(l < 0 for l in L) or any(a < b for a, b in zip(L[:-1], L[1:])):
-            raise ValueError(f"tracer_levels must be non-increasing, non-negative integers starting at >= 1, but got {tracer_levels}.")
 
 
     def process(self):
@@ -535,13 +497,6 @@ class BaryonifyShell(DefaultRunner):
 
 
 
-        #Sub-pixel tracers near halo centers (pixels with count > 0 are represented by their tracers)
-        if self.subpixel_tracers:
-            t_start, t_count, t_parent, t_vec, t_mass = self._tracers(cosmo, H, NSIDE, orig_map)
-        else:
-            t_count = None
-
-
         #The model's reader of pair displacements for the catalog's halos (table coordinates and checks computed once), if it
         #has one; otherwise its batched readout per chunk
         read_disp = self._displacement_reader(H, keys)
@@ -563,40 +518,25 @@ class BaryonifyShell(DefaultRunner):
 
         def chunk_offsets(halos):
             #If there are less than 4 pixels in a cutout, use the 4 nearest pixels
-            pix, hid   = self._chunk_pixels(halos, H, NSIDE, min_pixels = 4)
-            tid, t_off = np.zeros(0, dtype = np.int64), np.zeros((0, 3))
-
-            if t_count is not None:
-                #Pairs with a split pixel are replaced by one pair per tracer of that pixel
-                split    = t_count[pix] > 0
-                n        = t_count[pix[split]]
-                first    = np.repeat(t_start[pix[split]], n)
-                tid      = first + (np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n))
-                t_hid    = np.repeat(hid[split], n)
-                pix, hid = pix[~split], hid[~split]
-
-                if tid.size > 0:
-                    t_off = offsets(halos, t_hid, *[np.ascontiguousarray(t_vec[tid, i]) for i in range(3)])
+            pix, hid = self._chunk_pixels(halos, H, NSIDE, min_pixels = 4)
 
             x, y, z = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
             _pix_vectors(NSIDE, pix, x, y, z)
             off = offsets(halos, hid, x, y, z)
 
             #sorted into the accumulating threads' pixel ranges (each thread then adds only its own)
-            if n_threads > 1: return _bucket_rows(pix, off, n_threads, orig_map.size) + (tid, t_off)
-            return pix, off, None, tid, t_off
+            if n_threads > 1: return _bucket_rows(pix, off, n_threads, orig_map.size)
+            return pix, off, None
 
 
         #Accumulate the offsets in the UNIT VECTORS of the hpixels, halo by halo in catalog order. With threads,
         #the map-sized arrays are zeroed by all threads (rather than paged in one pixel at a time by the
         #accumulation), and each thread adds the offsets of one range of pixels, in the same order as a serial loop.
         pix_offsets = _zeros([orig_map.size, 3], n_threads)
-        t_offsets   = _zeros([t_count.sum() if t_count is not None else 0, 3], n_threads)
 
         with _row_adder(n_threads) as add:
-            for pix, offset, starts, tid, t_off in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
+            for pix, offset, starts in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
                 add(pix_offsets, pix, offset, starts)
-                if tid.size > 0: add(t_offsets, tid, t_off)
 
 
         #Model correction (second pass). For each (halo, pixel) pair: add the exactly transported model halo (its
@@ -760,9 +700,7 @@ class BaryonifyShell(DefaultRunner):
 
 
         #Only select regions with non-zero map-values. Zero value pixels don't matter.
-        #Pixels split into tracers are handled separately below.
         p_pix = _nonzero(orig_map, n_threads) #np.where(orig_map != 0)[0], in threaded blocks
-        if t_count is not None: p_pix = p_pix[t_count[p_pix] == 0]
 
 
         #Reassign each displaced pixel to the four pixels around its new position. Done in chunks of pixels
@@ -789,34 +727,6 @@ class BaryonifyShell(DefaultRunner):
         for moved_values, c_pix, c_weight, fixed, fixed_values in self._run_chunks(chunk_weights, chunks):
             regrid_pixels_hpix(new_map, moved_values, c_pix, c_weight) #GIL-free kernels, so the threads keep working
             _add_at(new_map, fixed, fixed_values)
-
-
-        #Split pixels: undisplaced tracers keep their mass in their pixel. Displaced tracers are deposited bilinearly
-        #onto their own HEALPix grid (NSIDE * 2^L, L = 1 or 2), and each fine pixel is mapped to its parent pixel.
-        if (t_count is not None) and (t_parent.size > 0):
-            t_moved = np.any(t_offsets != 0, axis = 1)
-            _add_at(new_map, t_parent[~t_moved], t_mass[~t_moved])
-            t_level = np.rint(np.log2(t_count[t_parent]) / 2).astype(int) #count = 4^L
-
-            def chunk_tracers(idx):
-                #The bilinear deposits of a chunk of displaced tracers on their level's grid (NSIDE * 2^L), mapped to the parent pixels
-                out = []
-
-                for L in sorted(set(self.tracer_levels) - {0}):
-                    sel = idx[t_level[idx] == L]
-                    if sel.size == 0: continue
-                    ang             = np.stack(_vec2lonlat(t_vec[sel] + t_offsets[sel]), axis = 1)
-                    c_pix, c_weight = hp.get_interp_weights(NSIDE * 2**L, ang[:, 0], ang[:, 1], lonlat = True)
-                    coarse          = hp.nest2ring(NSIDE, hp.ring2nest(NSIDE * 2**L, c_pix) >> (2*L)) #Parent pixels of the map
-                    out.append((t_mass[sel], coarse.T, c_weight.T))
-
-                return out
-
-            moved  = np.where(t_moved)[0]
-            chunks = np.array_split(moved, max(1, int(np.ceil(moved.size / 250_000))))
-
-            for out in self._run_chunks(chunk_tracers, chunks):
-                for m, c_pix, c_weight in out: regrid_pixels_hpix(new_map, m, np.ascontiguousarray(c_pix), np.ascontiguousarray(c_weight))
 
 
         #Do a quick check that the sum is the same
@@ -852,109 +762,6 @@ class BaryonifyShell(DefaultRunner):
             warnings.warn(f"The model projects halos over proj_cutoff = {proj} Mpc (half-length), but the shell "
                           f"is {2*half:0.3f} Mpc thick. Set proj_cutoff = {half:0.3f} so halos are projected as if at "
                           f"the center of the shell, without double counting between adjacent shells.")
-
-
-    def _tracer_weights(self, cosmo, H, owner, vec, n_x = 256, n_M = 32):
-        """
-        Unnormalized mass weights of tracers at unit vectors `vec`, owned by the halos `owner`: the `tracer_profile`
-        projected at the tracers' comoving separation from the halo center, tabulated in (log M, log r/R) at the
-        shell redshift and interpolated bilinearly in log.
-        """
-
-        M   = H['M'][owner]
-        a_s = 1/(1 + self.LightconeShell.redshift)
-        R_h = _halo_radius(self.mass_def, cosmo, M, np.full(M.shape, a_s)) / a_s
-        cos = np.clip(np.einsum('ij,ij->i', vec, H['vec'][owner]), -1, 1)
-        x   = np.arccos(cos) * (H['D'][owner] / H['a'][owner]) / R_h #Comoving separation over comoving radius
-        lnx = np.linspace(np.log(1e-3), np.log(max(self.epsilon_max, 1e-3*1.01)), n_x)
-        lnM = np.log(M)
-
-        lnMg  = np.linspace(lnM.min(), lnM.max(), n_M) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
-        Mg    = np.exp(lnMg)
-        Rg    = _halo_radius(self.mass_def, cosmo, Mg, np.full(Mg.shape, a_s)) / a_s
-        table = np.zeros([Mg.size, lnx.size])
-
-        for i in range(Mg.size):
-            S        = np.asarray(self.tracer_profile.projected(cosmo, np.exp(lnx) * Rg[i], Mg[i], a_s), dtype = float)
-            S        = np.where(np.isfinite(S) & (S > 0), S, np.nan)
-            table[i] = np.log(np.where(np.isnan(S), np.nanmin(S) if np.any(np.isfinite(S)) else 1, S))
-
-        def index(v, grid):
-            #Lower and upper node of v on the uniform grid, and the weight of the upper one (clamped)
-            step = grid[1] - grid[0]
-            t    = np.zeros(v.size) if step == 0 else np.clip((v - grid[0]) / step, 0, grid.size - 1 - 1e-9)
-            i0   = t.astype(int)
-            return i0, np.minimum(i0 + 1, grid.size - 1), t - i0
-
-        m0, m1, fm = index(lnM, lnMg)
-        x0, x1, fx = index(np.log(np.clip(x, 1e-3, None)), lnx)
-        lnS = ((table[m0, x0] * (1 - fx) + table[m0, x1] * fx) * (1 - fm) +
-               (table[m1, x0] * (1 - fx) + table[m1, x1] * fx) * fm)
-        return np.exp(lnS)
-
-
-    def _tracers(self, cosmo, H, NSIDE, orig_map):
-        """
-        The sub-pixel tracers (see `subpixel_tracers`). Returns `start` and `count`, the first tracer and the
-        number of tracers of every pixel (count = 0 for pixels that are not split), and the tracers' parent
-        pixels, unit vectors and masses. The tracers of a pixel are contiguous.
-        """
-
-        npix  = orig_map.size
-        level = np.zeros(npix, dtype = np.int8)
-        owner = np.full(npix, -1, dtype = np.int64)
-        order = np.argsort(H['M'], kind = 'stable') #Ascending mass, so the most massive halo is written last
-        cpix  = hp.ang2pix(NSIDE, H['ra'][order], H['dec'][order], lonlat = True)
-
-        #Region k: the pixels within k neighbour steps of each halo's center pixel (one row per halo, padded with -1).
-        #Assigned from the outermost region inwards, so that inner rings (higher levels) and, within a ring, more
-        #massive halos (later rows) take precedence.
-        regions = [cpix[:, None]]
-
-        for k in range(1, len(self.tracer_levels)):
-            prev = regions[-1]
-            nbrs = hp.get_all_neighbours(NSIDE, np.where(prev >= 0, prev, 0).ravel()).T.reshape(prev.shape[0], -1)
-            nbrs = np.where(np.repeat(prev >= 0, 8, axis = 1), nbrs, -1)
-            cand = np.sort(np.concatenate([prev, nbrs], axis = 1), axis = 1)
-            cand[:, 1:][cand[:, 1:] == cand[:, :-1]] = -1 #Remove duplicates within each row
-
-            cand = -np.sort(-cand, axis = 1) #Valid pixels first
-            regions.append(np.ascontiguousarray(cand[:, :int(np.max(np.sum(cand >= 0, axis = 1)))]))
-
-        for k in reversed(range(len(self.tracer_levels))):
-            flat = regions[k].ravel()
-            rows = np.repeat(order, regions[k].shape[1])
-            ok   = flat >= 0
-            level[flat[ok]], owner[flat[ok]] = self.tracer_levels[k], rows[ok]
-
-        del regions
-        level[orig_map == 0]      = 0 #Empty pixels have nothing to split
-        start, count              = np.full(npix, -1, dtype = np.int64), np.zeros(npix, dtype = np.int64)
-        parent, vec, mass, n_done = [], [], [], 0
-
-        for L in sorted(set(self.tracer_levels) - {0}):
-            P = np.where(level == L)[0]
-            if P.size == 0: continue
-            n_child = 4**L
-            child   = (hp.ring2nest(NSIDE, P)[:, None] * n_child + np.arange(n_child)[None, :]).ravel()
-            v       = np.stack(hp.pix2vec(NSIDE * 2**L, child, nest = True), axis = 1)
-            par     = np.repeat(P, n_child)
-
-            if self.tracer_profile is None:
-                w = np.full((P.size, n_child), 1 / n_child)
-            else:
-                w   = self._tracer_weights(cosmo, H, owner[par], v).reshape(P.size, n_child)
-                w   = np.where(np.isfinite(w) & (w > 0), w, 0)
-                tot = w.sum(axis = 1, keepdims = True)
-                w   = np.where(tot > 0, w / np.where(tot > 0, tot, 1), 1 / n_child)
-
-            start[P], count[P] = n_done + np.arange(P.size) * n_child, n_child
-            parent.append(par); vec.append(v); mass.append((orig_map[P][:, None] * w).ravel())
-            n_done += par.size
-
-        if n_done == 0:
-            return start, count, np.zeros(0, dtype = np.int64), np.zeros((0, 3)), np.zeros(0)
-        return start, count, np.concatenate(parent), np.concatenate(vec), np.concatenate(mass)
 
 
     def _correction_tables(self, cosmo, H, n_x = None, n_M = None, n_z = None):
