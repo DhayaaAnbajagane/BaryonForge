@@ -43,6 +43,14 @@ def hmc():
                                   log10M_min = 9, log10M_max = 16, nM = 64)
 
 
+def _terms(cosmo, hmc, k1, k2, k3, a, prof, suppress_1h = None, suppress_2h = None, **kwargs):
+    #The separate 1h/2h/3h terms, obtained with the get_* flags as in pyccl
+    hb = bfg.utils.halomod_bispectrum
+    return {'1h' : hb(cosmo, hmc, k1, k2, k3, a, prof, get_2h = False, get_3h = False, suppress_1h = suppress_1h, **kwargs),
+            '2h' : hb(cosmo, hmc, k1, k2, k3, a, prof, get_1h = False, get_3h = False, suppress_2h = suppress_2h, **kwargs),
+            '3h' : hb(cosmo, hmc, k1, k2, k3, a, prof, get_1h = False, get_2h = False, **kwargs)}
+
+
 def _nfw(concentration = 'Duffy08'):
     mdef = ccl.halos.massdef.MassDef200c
     cM   = ccl.halos.Concentration.from_name(concentration)(mass_def = mdef)
@@ -78,7 +86,7 @@ def test_output_shapes_follow_pyccl_conventions(cosmo, hmc):
     #A scalar side broadcasts against array sides
     assert bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, 0.05, 1.0, prof).shape == (3,)
 
-    terms = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, return_terms = True)
+    terms = _terms(cosmo, hmc, k, k, k, 1.0, prof)
     total = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof)
     np.testing.assert_allclose(terms['1h'] + terms['2h'] + terms['3h'], total, rtol = 1e-12)
 
@@ -130,7 +138,7 @@ def test_generic_triangles_match_pyccl_integrals(cosmo, hmc):
     i11  = hmc.I_1_1(cosmo, kv, a, prof) / rho
     i12  = hmc.I_1_2(cosmo, kv, a, prof, prof_2pt = ccl.halos.Profile2pt(), diag = False) / rho**2
 
-    T    = bfg.utils.halomod_bispectrum(cosmo, hmc, kv[i1], kv[i2], kv[i3], a, prof, return_terms = True)
+    T    = _terms(cosmo, hmc, kv[i1], kv[i2], kv[i3], a, prof)
     B2h  = P[i1] * i11[i1] * i12[i2, i3] + P[i2] * i11[i2] * i12[i1, i3] + P[i3] * i11[i3] * i12[i1, i2]
     B3h  = i11[i1] * i11[i2] * i11[i3] * bfg.utils.bispectrum_tree(cosmo, kv[i1], kv[i2], kv[i3], a)
     np.testing.assert_allclose(T['2h'], B2h, rtol = 1e-8)
@@ -226,8 +234,8 @@ def test_large_scale_damping(cosmo, hmc):
 
     #Equilateral: every 2-halo permutation and the 1-halo term get the same factor
     k  = np.array([0.01, 0.1, 1.0])
-    T  = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, return_terms = True)
-    Ts = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, return_terms = True,
+    T  = _terms(cosmo, hmc, k, k, k, 1.0, prof)
+    Ts = _terms(cosmo, hmc, k, k, k, 1.0, prof,
                                       suppress_1h = ks, suppress_2h = ks)
     np.testing.assert_allclose(Ts['1h'], T['1h'] * damp(k), rtol = 1e-10)
     np.testing.assert_allclose(Ts['2h'], T['2h'] * damp(k), rtol = 1e-10)
@@ -262,7 +270,7 @@ def test_smooth_transition(cosmo, hmc):
     prof = _nfw()
     k    = np.array([0.05, 0.3, 1.0, 20.0])
     a    = np.array([0.6, 1.0])
-    T    = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, a, prof, return_terms = True)
+    T    = _terms(cosmo, hmc, k, k, k, a, prof)
     alph = lambda a_ : 0.8 + 0.5 * a_
     B    = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, a, prof, smooth_transition = alph)
     for ia, aa in enumerate(a):
@@ -279,8 +287,6 @@ def test_smooth_transition(cosmo, hmc):
 
     with pytest.raises(ValueError):
         bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, smooth_transition = alph, get_3h = False)
-    with pytest.raises(ValueError):
-        bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, smooth_transition = alph, return_terms = True)
 
 
 #Reference output of bihalofit.c at z = 0, in h-units: k1, k2, k3 [h/Mpc], B [(Mpc/h)^6], baryon ratio

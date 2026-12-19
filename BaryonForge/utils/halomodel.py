@@ -194,7 +194,7 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
                        p_of_k_a = 'linear', halo_bias_2 = None,
                        get_1h = True, get_2h = True, get_3h = True,
                        smooth_transition = None, suppress_1h = None, suppress_2h = None,
-                       extrap_pk = False, return_terms = False):
+                       extrap_pk = False):
 
     """Computes the halo model bispectrum for three (possibly different) quantities,
     each defined by a halo profile. Leg :math:`i` of the triangle, with wavenumber
@@ -280,16 +280,15 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
         scales (e.g. the squeezed limit) are unaffected. Default is ``None`` (no damping).
     extrap_pk : bool
         whether to extrapolate ``p_of_k_a`` outside its support in scale factor.
-    return_terms : bool
-        if ``True``, return a dict with the separate ``'1h'``, ``'2h'`` and ``'3h'`` terms
-        (terms that were not requested are zero) instead of their sum. Cannot be combined
-        with ``smooth_transition``.
 
     Returns
     -------
-    B : float, ndarray or dict
+    B : float or ndarray
         bispectrum with shape ``(N_a, N_triangles)``. Scalar inputs squeeze the
-        corresponding dimension. Units are the product of the three profiles'
+        corresponding dimension. Individual terms are obtained with the ``get_1h``, ``get_2h``
+        and ``get_3h`` flags, as in pyccl; wrap the profiles in
+        :class:`~BaryonForge.utils.Cache.CachedProfile` so their Fourier transforms are only
+        computed once across those calls. Units are the product of the three profiles'
         Fourier-space units, times :math:`{\\rm Mpc}^{-3}` from the mass function, so
         normalized matter profiles give :math:`{\\rm Mpc}^6`.
     """
@@ -301,8 +300,6 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
         if not (get_1h and get_2h and get_3h):
             raise ValueError("Transition region can only be modified "
                              "when the 1-halo, 2-halo and 3-halo terms are all queried.")
-        if return_terms:
-            raise ValueError("The separate terms are not defined when smooth_transition is used.")
     if suppress_1h is not None:
         if not get_1h:
             raise ValueError("Can't suppress the 1-halo term when get_1h is False.")
@@ -382,9 +379,6 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
                          I1[0] * I1[1] * I2[2] * P[0] * P[1])
 
             terms['3h'][ia] = B3h
-
-    if return_terms:
-        return {t : _squeeze_output(terms[t], a, k1, k2, k3) for t in terms}
 
     if smooth_transition is None:
         out = terms['1h'] + terms['2h'] + terms['3h']
