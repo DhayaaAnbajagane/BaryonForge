@@ -18,6 +18,7 @@ Test index:
     test_second_order_bias_counterterm: checks the b2 term vanishes at low k and the Lazeyras+16 polynomial.
     test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
     test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
+    test_low_mem_batches_match: checks low_mem = True (batches of triangles) gives the same result and shapes.
     test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
     test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference (z = 0, 1).
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
@@ -264,6 +265,23 @@ def test_result_independent_of_other_triangles(cosmo, hmc):
     B_lo = bfg.utils.halomod_bispectrum(cosmo, hmc, k_lo, k_lo, k_lo, 1.0, prof)
     B_hi = bfg.utils.halomod_bispectrum(cosmo, hmc, k_hi, k_hi, k_hi, 1.0, prof)
     np.testing.assert_allclose(B_lo, B_hi[:2], rtol = 1e-4)
+
+
+def test_low_mem_batches_match(cosmo, hmc, monkeypatch):
+    rng  = np.random.default_rng(0)
+    k1   = np.geomspace(1e-3, 10, 250)
+    k2   = k1 * rng.uniform(1, 2, k1.size)
+    k3   = (k2 - k1) + 2 * k1 * rng.uniform(0.05, 0.95, k1.size)
+    kw   = dict(halo_bias_2 = bfg.utils.HaloBias2Lazeyras16(hmc.halo_bias),
+                suppress_1h = lambda a : 0.03, suppress_2h = lambda a : 0.03)
+    prof = _nfw()
+    B    = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, **kw)
+
+    #Batches of 40 triangles, so the last batch is incomplete
+    monkeypatch.setattr(bfg.utils.halomodel, '_LOW_MEM_SIZE', 40 * hmc._mass.size)
+    Blm  = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, low_mem = True, **kw)
+    np.testing.assert_allclose(Blm, B, rtol = 1e-12)
+    assert np.shape(bfg.utils.halomod_bispectrum(cosmo, hmc, 0.1, 0.1, 0.1, 1.0, prof, low_mem = True)) == ()
 
 
 def test_smooth_transition(cosmo, hmc):

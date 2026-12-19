@@ -115,6 +115,9 @@ class HaloBias2Lazeyras16(object):
 #Wavenumbers [1/Mpc] always included when evaluating Fourier profiles (see halomod_bispectrum)
 _K_ANCHORS = np.array([1e-4, 1e2])
 
+#Approximate number of (triangle, mass) elements per array when low_mem = True
+_LOW_MEM_SIZE = 10_000_000
+
 
 def _check_triangles(k1, k2, k3):
     #Broadcast the three sides to 1D arrays and verify they close into a triangle.
@@ -197,7 +200,7 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
                        p_of_k_a = 'linear', halo_bias_2 = None,
                        get_1h = True, get_2h = True, get_3h = True,
                        smooth_transition = None, suppress_1h = None, suppress_2h = None,
-                       extrap_pk = False):
+                       extrap_pk = False, low_mem = False):
 
     """Computes the halo model bispectrum for three (possibly different) quantities,
     each defined by a halo profile. Leg :math:`i` of the triangle, with wavenumber
@@ -292,6 +295,14 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
         scales (e.g. the squeezed limit) are unaffected. Default is ``None`` (no damping).
     extrap_pk : bool
         whether to extrapolate ``p_of_k_a`` outside its support in scale factor.
+    low_mem : bool
+        if ``True``, the triangles are processed in batches so that the internal arrays,
+        of shape ``(N_triangles, N_M)`` per profile, hold about :math:`10^7` elements each.
+        This is useful for many triangles (e.g. when bin-averaging, see
+        :func:`~BaryonForge.utils.bispectrum.bin_averaged_bispectrum`). The result is identical,
+        but the Fourier profiles are recomputed for each batch. A
+        :class:`~BaryonForge.utils.Cache.CachedProfile` keeps up to ``maxsize`` batches, so
+        reduce ``maxsize`` if memory is a concern. Default is ``False``.
 
     Returns
     -------
@@ -307,6 +318,18 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
 
     K1, K2, K3 = _check_triangles(k1, k2, k3)
     a_use = np.atleast_1d(a).astype(float)
+
+    if low_mem:
+        #Every batch includes the anchor wavenumbers, so the batches are
+        #independent and the result does not depend on the batch size.
+        kwargs = dict(prof2 = prof2, prof3 = prof3, p_of_k_a = p_of_k_a, halo_bias_2 = halo_bias_2,
+                      get_1h = get_1h, get_2h = get_2h, get_3h = get_3h,
+                      smooth_transition = smooth_transition, suppress_1h = suppress_1h,
+                      suppress_2h = suppress_2h, extrap_pk = extrap_pk)
+        Nbatch = max(1, _LOW_MEM_SIZE // hmc._mass.size)
+        out    = [halomod_bispectrum(cosmo, hmc, K1[i:i + Nbatch], K2[i:i + Nbatch], K3[i:i + Nbatch], a_use, prof, **kwargs)
+                  for i in range(0, K1.size, Nbatch)]
+        return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
 
     if smooth_transition is not None:
         if not (get_1h and get_2h and get_3h):
