@@ -15,8 +15,8 @@ from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _h
 from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _bucket_bounds, _scatter_entries, _zeros,
                       _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
-                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _pix_vectors, _background_deposits,
-                       _cell_neighbours, _moved_pixels, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits,
+                       _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _pix_vectors,
+                       _cell_neighbours, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits,
                        _map_weights_cubic)
 
 
@@ -347,7 +347,8 @@ class BaryonifyShell(DefaultRunner):
             W_o[map] + sum_h C_h - (W_o[b] - b),
             C_h = P_DMB - b - W_{o_h}[P_DMO - b] + X_h,
 
-        over the pixels of each halo's cutout. The own term C_h replaces
+        over the pixels of each halo's cutout (computed as W_o[map - b - S] + b + the rest of the sum, with S the halos' summed
+        one-halo pixel masses: the transports by the total offsets are one, for all halos). The own term C_h replaces
         the whole-pixel transport of the halo's model by its exact one. The uniform background's whole-pixel transport is
         removed once, with the total offsets, rather than once per halo: it is not linear in the offset (its numerical
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
@@ -609,7 +610,7 @@ class BaryonifyShell(DefaultRunner):
                 #the cross term at sub-pixel level
                 halos    = np.asarray(halos)
                 pix, hid = self._chunk_pixels(halos, H_corr, NSIDE, min_pixels = 4)
-                if pix.size == 0: return np.zeros(0, dtype = np.int64), np.zeros(0), None
+                if pix.size == 0: return (np.zeros(0, dtype = np.int64), np.zeros(0), None) * 2
                 key = hid * npix + pix
 
                 if np.any(key[1:] <= key[:-1]):
@@ -626,8 +627,6 @@ class BaryonifyShell(DefaultRunner):
                 ic    = np.flatnonzero(incut)
                 if ic.size: own[ic] = offsets(halos, hid[ic], x[ic], y[ic], z[ic])
 
-                tot = pix_offsets[pix]
-
                 #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1) from sub-pixel samples,
                 #correction_subpixels of them within the halo's core radius, else the centre
                 Pnp = np.zeros((3, pix.size))
@@ -641,15 +640,16 @@ class BaryonifyShell(DefaultRunner):
                         for k in range(3): Pnp[k, nps[sel]] = pixel_average(ps, hs, int(L), k)
 
                 hseg = np.searchsorted(hid, np.arange(halos.size + 1))
-                idx  = np.empty((1 + 2 * c_nw) * pix.size, dtype = np.int64)
-                val  = np.empty((1 + 2 * c_nw) * pix.size)
+                idx  = np.empty((1 + c_nw) * pix.size, dtype = np.int64)
+                val  = np.empty((1 + c_nw) * pix.size)
+                p1h  = np.empty(pix.size)                                   #the pairs' one-halo pixel masses
 
                 count = np.zeros(c_bounds.size, dtype = np.int64)
                 nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos],
                                           c_R[halos] / c_chi[halos], c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos],
-                                          c_polar[halos], own, tot, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
+                                          c_polar[halos], own, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
                                           _RING_DLN, c_bkg, q_unit, *c_rings, ang, x, y, z,
-                                          idx, val, c_bounds, count, cubic)
+                                          idx, val, p1h, c_bounds, count, cubic)
 
                 #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_subpixels): each child's
                 #one-halo mass moved by its own offset with and without u, deposited (as the map) at the children's level and
@@ -670,37 +670,35 @@ class BaryonifyShell(DefaultRunner):
                     o_c = offsets(halos, hid[rep], cx, cy, cz)
 
                     e_idx, e_val = np.empty(2 * c_nw * n_c, dtype = np.int64), np.empty(2 * c_nw * n_c)
-                    ne = _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), np.ascontiguousarray((tot - own)[rep]),
+                    ne = _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), pix_offsets[pix[rep]] - own[rep],
                                             m, *c_rings_f, e_idx, e_val, cubic)
                     e_idx, e_val = e_idx[:ne], e_val[:ne]
                     idx, val = np.concatenate([idx[:nd], e_idx]), np.concatenate([val[:nd], e_val]); nd = idx.size
                     if n_threads > 1: np.add.at(count, np.searchsorted(c_bounds, e_idx, side = 'right'), 1)
 
-                #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own)
-                return _scatter_entries(idx, val, nd, c_bounds, count, npix) if n_threads > 1 else (idx[:nd], val[:nd], None)
+                #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own);
+                #the one-halo pixel masses, summed per pixel for the map's transport
+                if n_threads > 1: return _scatter_entries(idx, val, nd, c_bounds, count, npix) + _bucket_entries(pix, p1h, n_threads, npix)
+                return idx[:nd], val[:nd], None, pix, p1h, None
 
             correction = _zeros(orig_map.size, n_threads)
-
-            #The background's whole-pixel transport, once, with the total offsets: - (W_tot[b] - b)
-            def chunk_background(mp):
-                idx, val = np.empty((c_nw + 1) * mp.size, dtype = np.int64), np.empty((c_nw + 1) * mp.size)
-                _background_deposits(NSIDE, mp, pix_offsets, float(c_bkg), *c_rings, idx, val, cubic)
-                return _bucket_entries(idx, val, n_threads, npix) if n_threads > 1 else (idx, val, None)
-
-            moved_all = _moved_pixels(pix_offsets)
-            bg_chunks = np.array_split(moved_all, max(1, int(np.ceil(moved_all.size / 250_000))))
+            one_halo   = _zeros(orig_map.size, n_threads)                   #S: the halos' one-halo pixel masses, summed
 
             #The chunks' deposits are accumulated by threads (each a range of pixels), in chunk order
             with _adder(n_threads) as add:
-                for c_idx, c_val, c_st in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
+                for c_idx, c_val, c_st, s_idx, s_val, s_st in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
                     if c_idx.size > 0: add(correction, c_idx, c_val, c_st)
-
-                for c_idx, c_val, c_st in self._run_chunks(chunk_background, bg_chunks):
-                    if c_idx.size > 0: add(correction, c_idx, c_val, c_st)
+                    if s_idx.size > 0: add(one_halo, s_idx, s_val, s_st)
 
 
-        #Only select regions with non-zero map-values. Zero value pixels don't matter.
-        p_pix = _nonzero(orig_map, n_threads) #np.where(orig_map != 0)[0], in threaded blocks
+        #The field moved by the whole-pixel transport: the map, or with the corrections, the map minus the uniform background b and
+        #the halos' one-halo pixel masses S. The correction removes the transport of both by the total offsets (the background
+        #stays uniform; the one-halo masses' transport is replaced by their exact one), and W_tot is the same linear transport
+        #for all halos, so the corrected map is W_tot[map - b - S] + b + the correction's pixel, own-offset and cross terms.
+        field = orig_map - c_bkg - one_halo if self.use_corrections else orig_map
+
+        #Only select regions with non-zero values. Zero value pixels don't matter.
+        p_pix = _nonzero(field, n_threads) #np.where(field != 0)[0], in threaded blocks
 
 
         #Reassign each displaced pixel to the four pixels around its new position. Done in chunks of pixels
@@ -709,7 +707,7 @@ class BaryonifyShell(DefaultRunner):
         #center, where healpy's weights are not exactly (1, 0, 0, 0): up to ~1e-10 of the value (most near the
         #poles, where angles from unit vectors lose precision) used to leak to the neighbouring pixels.
         def chunk_weights(pix):
-            moved, offset, moved_values, fixed, fixed_values = _split_moved(pix, pix_offsets, orig_map)
+            moved, offset, moved_values, fixed, fixed_values = _split_moved(pix, pix_offsets, field)
 
             if cubic:
                 c_pix, c_weight = np.empty((moved.size, 16), dtype = np.int64), np.empty((moved.size, 16))
@@ -731,14 +729,15 @@ class BaryonifyShell(DefaultRunner):
 
         #Do a quick check that the sum is the same
         new_sum = _sum(new_map, n_threads)
-        old_sum = _sum(orig_map, n_threads)
+        old_sum = _sum(field, n_threads)
         assert np.isclose(new_sum, old_sum), "ERROR in pixel regridding, sum(new_map) [%0.14e] != sum(oldmap) [%0.14e]" % (new_sum, old_sum)
 
 
         #Model correction (its net mass is the model's DMB - DMO mass within the correction radii, ~0 for large radii)
         if self.use_corrections:
-            self.correction_net_mass = float(np.sum(correction))
+            self.correction_net_mass = float(np.sum(correction) - np.sum(one_halo))
             new_map += correction
+            new_map += c_bkg
         return new_map
 
 
