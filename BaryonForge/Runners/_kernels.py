@@ -280,7 +280,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     halos' push upush of every pair: the own-moved one-halo mass crossing each edge of a core pixel (`_edge_flux`), moved by
     the mean push of the pixels on either side, from the upwind pixel (none from a pixel outside the core, whose one-halo mass
     the other halos do not push); each edge once. The non-zero deposits are written to idx, val (size 1 + nw per pair, 5 more
-    per core pair), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads' ranges; not counted for a single range);
+    per core pair; combined per pixel for each halo), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads' ranges; not counted for a single range);
     returns their number.
     """
 
@@ -324,6 +324,12 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     isc  = np.zeros(n, dtype = np.bool_)
     for c in range(core.size): isc[core[c]] = True
     cseg = np.searchsorted(core, hseg)                                     #halo h's core pairs: core[cseg[h]:cseg[h + 1]]
+
+    #A hash of the pixels of a halo's deposits, which are combined per pixel (its pairs deposit into overlapping pixels)
+    hsz = 1
+    while hsz < 2 * (1 + nw + 5) * nmax: hsz *= 2
+    hk, hpos, hts = np.full(hsz, -1, dtype = np.int64), np.empty(hsz, dtype = np.int64), np.empty(hsz, dtype = np.int64)
+    hmask = hsz - 1
 
     #The corners of the quadrature's pixels, once per pixel (pairs of neighbouring halos share pixels): a hash of the pixels;
     #je counts the quadrature's pairs of the previous halos (their index in uid)
@@ -433,6 +439,20 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
                     idx[nd] = nbe[i, e]; val[nd] = f; nd += 1
                     out    += f
             if out != 0.0: idx[nd] = pix[j]; val[nd] = -out; nd += 1
+
+        #the halo's deposits combined per pixel, in place (each pixel's entry where it first appears)
+        nu = nd0
+        for q in range(nd0, nd):
+            p = idx[q]
+            s = (p * 2654435761) & hmask
+            while hk[s] != -1 and hk[s] != p: s = (s + 1) & hmask
+            if hk[s] == -1:
+                hk[s] = p; hpos[s] = nu; hts[nu - nd0] = s
+                idx[nu] = p; val[nu] = val[q]; nu += 1
+            else:
+                val[hpos[s]] += val[q]
+        for q in range(nu - nd0): hk[hts[q]] = -1
+        nd = nu
 
         #the halo's deposits counted in the threads' ranges (after they are written: counting inside the writes slows the kernel)
         if bounds.size > 2:
