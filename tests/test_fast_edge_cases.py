@@ -47,6 +47,10 @@ Test index:
     test_legacy_projection_is_retained: checks the original real-space projection is still available.
     test_concentration_classes_and_instances: checks c_M_relation accepts classes and instances.
     test_cached_profiles_in_halo_model: checks cached (HOD) profiles inside CCL halo-model calls.
+    test_cached_profile_forwards_normalization: checks normalization and is_number_counts come from the input profile.
+    test_cached_ccl_profiles_in_halo_model: checks cached CCL matter profiles in P(k) and B(k) calls.
+    test_cached_profile_update_parameters_clears_cache: checks update_parameters reaches the input profile.
+    test_cached_profile_set_parameter_clears_cache: checks set_parameter, clear_cache and update_precision_fftlog.
 """
 
 from collections import Counter
@@ -945,3 +949,92 @@ def test_cached_profiles_in_halo_model(cosmo):
         ccl.halos.halomod_power_spectrum(cosmo, hmc, k, 0.8, cached_hod, prof_2pt=ccl.halos.Profile2ptHOD()),
         ccl.halos.halomod_power_spectrum(cosmo, hmc, k, 0.8, hod, prof_2pt=ccl.halos.Profile2ptHOD()),
     )
+
+
+def test_cached_profile_forwards_normalization(cosmo):
+    mass_def = ccl.halos.massdef.MassDef200c
+    concentration = ccl.halos.ConcentrationDuffy08(mass_def=mass_def)
+    hmc = ccl.halos.HMCalculator(mass_function="Tinker08", halo_bias="Tinker10", mass_def=mass_def, nM=16)
+    profiles = [
+        ccl.halos.HaloProfileNFW(mass_def=mass_def, concentration=concentration),
+        ccl.halos.HaloProfileEinasto(mass_def=mass_def, concentration=concentration),
+        ccl.halos.HaloProfileHOD(mass_def=mass_def, concentration=concentration),
+        ccl.halos.HaloProfilePressureGNFW(mass_def=mass_def),
+        bfg.Profiles.Schneider19.DarkMatter(**bpar_S19, r_steps=64),
+    ]
+    for profile in profiles:
+        for methods in (["real", "projected", "fourier"], ["fourier", "get_normalization"]):
+            cached = CachedProfile(profile, methods=methods)
+            assert cached.get_normalization(cosmo, 0.8, hmc=hmc) == pytest.approx(
+                profile.get_normalization(cosmo, 0.8, hmc=hmc), rel=1e-12
+            )
+            assert cached.is_number_counts == profile.is_number_counts
+
+
+def test_cached_ccl_profiles_in_halo_model(cosmo):
+    mass_def = ccl.halos.massdef.MassDef200c
+    hmc = ccl.halos.HMCalculator(mass_function="Tinker08", halo_bias="Tinker10", mass_def=mass_def, nM=16)
+    nfw = ccl.halos.HaloProfileNFW(mass_def=mass_def, concentration=ccl.halos.ConcentrationDuffy08(mass_def=mass_def))
+    k = np.array([0.1, 1.0])
+
+    np.testing.assert_allclose(
+        ccl.halos.halomod_power_spectrum(cosmo, hmc, k, 0.8, CachedProfile(nfw)),
+        ccl.halos.halomod_power_spectrum(cosmo, hmc, k, 0.8, nfw),
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 0.8, CachedProfile(nfw)),
+        bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 0.8, nfw),
+        rtol=1e-12,
+    )
+
+
+def test_cached_profile_update_parameters_clears_cache(cosmo):
+    mass_def = ccl.halos.massdef.MassDef200c
+    concentration = ccl.halos.ConcentrationDuffy08(mass_def=mass_def)
+    einasto = ccl.halos.HaloProfileEinasto(mass_def=mass_def, concentration=concentration, alpha=0.2)
+    cached = CachedProfile(einasto)
+    radii = np.array([0.1, 1.0])
+
+    before = cached.real(cosmo, radii, 1.0e14, 0.8)
+    cached.update_parameters(alpha=0.3)
+    assert einasto.alpha == 0.3
+
+    reference = ccl.halos.HaloProfileEinasto(mass_def=mass_def, concentration=concentration, alpha=0.3)
+    after = cached.real(cosmo, radii, 1.0e14, 0.8)
+    np.testing.assert_allclose(after, reference.real(cosmo, radii, 1.0e14, 0.8), rtol=1e-12)
+    assert not np.allclose(after, before)
+
+
+def test_cached_profile_set_parameter_clears_cache(cosmo):
+    parameters = {**bpar_S19, "r_steps": 64, "cutoff": 1000}
+    radii = np.array([0.1, 1.0])
+
+    def gas(**changes):
+        return bfg.Profiles.Schneider19.Gas(**{**parameters, **changes})
+
+    #set_parameter on the wrapper reaches the input profile, and the cache is cleared
+    cached = CachedProfile(gas())
+    before = cached.real(cosmo, radii, 1.0e14, 0.8)
+    cached.set_parameter("theta_ej", 6)
+    np.testing.assert_allclose(cached.real(cosmo, radii, 1.0e14, 0.8), gas(theta_ej=6).real(cosmo, radii, 1.0e14, 0.8))
+    assert not np.allclose(cached.real(cosmo, radii, 1.0e14, 0.8), before)
+
+    #A profile that holds the cached profile also clears its cache when setting parameters
+    holder = cached * 2
+    holder.set_parameter("theta_ej", 8)
+    np.testing.assert_allclose(cached.real(cosmo, radii, 1.0e14, 0.8), gas(theta_ej=8).real(cosmo, radii, 1.0e14, 0.8))
+
+    #Modifying the input profile directly requires clear_cache
+    cached.Profile.theta_ej = 4
+    cached.clear_cache()
+    np.testing.assert_allclose(cached.real(cosmo, radii, 1.0e14, 0.8), gas(theta_ej=4).real(cosmo, radii, 1.0e14, 0.8))
+
+    #update_precision_fftlog reaches the input profile and clears the cache
+    k = np.array([0.1, 1.0])
+    cached.fourier(cosmo, k, 1.0e14, 0.8)
+    cached.update_precision_fftlog(n_per_decade=50)
+    reference = gas()
+    reference.update_precision_fftlog(n_per_decade=50)
+    assert cached.Profile.precision_fftlog["n_per_decade"] == 50
+    np.testing.assert_allclose(cached.fourier(cosmo, k, 1.0e14, 0.8), reference.fourier(cosmo, k, 1.0e14, 0.8))

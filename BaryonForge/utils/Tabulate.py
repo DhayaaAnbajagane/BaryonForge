@@ -553,6 +553,10 @@ def _set_parameter_recursive(obj, key, value, seen):
         elif isinstance(getattr(obj, k), (ccl.halos.profiles.HaloProfile,)):
             _set_parameter_recursive(getattr(obj, k), key, value, seen)
 
+    #A CachedProfile's cache is keyed by the call arguments, so it must be cleared once the
+    #profile it wraps is modified (CachedProfile is defined in Cache.py, which imports this module).
+    if callable(getattr(type(obj), 'clear_cache', None)): obj.clear_cache()
+
 
 def _record_parameters(obj, keys):
     """
