@@ -1,7 +1,9 @@
 import numpy as np
 import pyccl as ccl
+from scipy.fft import fht
+from scipy.signal import lfilter
 from scipy.integrate import simpson
-from .halomodel import _check_triangles, _K_ANCHORS
+from .halomodel import _check_triangles, _K_ANCHORS, _Btree
 
 __all__ = ['bin_averaged_bispectrum', 'angular_bispectrum']
 
@@ -220,8 +222,221 @@ def _limber_weight(tracer, ell, chi, a):
     return out
 
 
+#Wavenumber [1/Mpc] above which the non-Limber calculation tapers the kernels (see _FKEMBispectrum)
+_K_SAFE = 10
+
+
+class _FKEMBispectrum(object):
+    """Exact (full-sky, non-Limber) and Limber projections of the tree-level matter bispectrum,
+    whose difference is the non-Limber correction in :func:`angular_bispectrum`.
+
+    For a general bispectrum, the reduced angular bispectrum is
+
+        b = (2/pi)^3 int x^2 dx prod_i [int dk_i k_i^2 j_li(k_i x) T_i(k_i)] B(k_1, k_2, k_3),
+
+    where T_i(k) = int dchi W_i(chi) j_li(k chi) is the transform of the kernel of leg i (with
+    j_l(z)/z^2 for der_bessel = -1). The tree-level bispectrum is a sum of three terms
+    2 F_2(k_a, k_b) P(k_a) P(k_b) D_a D_b D_c^2, with
+
+        2 F_2 = 10/7 + (k_a.k_b)(1/k_a^2 + 1/k_b^2) + 4/7 (k_a.k_b)^2 / (k_a^2 k_b^2).
+
+    The k_c integral then collapses to u_c(x) = (2/pi) int dk k^2 j_lc(kx) T_c(k), which is
+    W_c D^2 / x^2 for der_bessel = 0 (Bessel closure) and a Green's function integral for
+    der_bessel = -1. The dot products become gradients of the radial functions
+    F^L[q](x) = (2/pi) int dk k^(2 + q) P(k) T(k) j_L(kx), and their projection onto the
+    multipoles gives, for each term,
+
+        int x^2 dx u_c [10/7 F_a F_b - 5/7 (Gamma(F_a[0], F_b[-2]) + Gamma(F_a[-2], F_b[0]))
+                        + 2/7 L_c Gamma(F_a[-2], F_b[-2])],
+
+    with Gamma(f, g) = f'g' + (l_f(l_f + 1) + l_g(l_g + 1) - l_c(l_c + 1))/2 (f/x)(g/x) and the radial
+    Laplacian L_c. Derivatives and 1/x are evaluated with the Bessel recurrences (orders L +- 1),
+    and L_c with the product rule and L_L F^L[q] = -F^L[q + 2], so everything is a sum of products
+    of Hankel transforms (computed with FFTLog), without numerical derivatives.
+
+    The kernels are multiplied by (chi/chi_t)^4 / [1 + (chi/chi_t)^4], with
+    chi_t = max(chi_min, (l + 1/2) / _K_SAFE), in both the exact and the Limber projections. This removes
+    the low-chi region where the modes are beyond the FFTLog range, and where the Limber approximation
+    is accurate anyway, so the difference between the two projections is unaffected.
+    """
+
+    def __init__(self, cosmo, tracers, p_of_k_a_lin, chi_min, n_grid):
+
+        self.cosmo   = cosmo
+        self.chi_min = chi_min
+        self.pk2d    = cosmo.parse_pk(p_of_k_a_lin)
+
+        #Log-spaced grid in chi (and x), with the reciprocal grid in k (k_c = 1/r_c)
+        rmin, rmax = 1e-2, 1e6
+        self.N   = n_grid
+        self.dln = np.log(rmax / rmin) / n_grid
+        j   = np.arange(n_grid) - (n_grid - 1) / 2
+        lnc = 0.5 * np.log(rmin * rmax)
+        self.r  = np.exp(lnc + j * self.dln)
+        self.k  = np.exp(-lnc + j * self.dln)
+        self.pk = self.pk2d(self.k, 1.0)
+
+        chi_hi = []
+        for t in tracers:
+            if t.chi_max is None:
+                raise ValueError("The non-Limber calculation requires tracers with a finite chi_max.")
+            if np.any(np.isin(t.get_bessel_derivative(), [1, 2])):
+                raise ValueError("The non-Limber calculation only supports tracer contributions with "
+                                 "der_bessel = 0 or -1 (e.g. no redshift-space distortions).")
+            chi_hi.append(t.chi_max)
+
+        #Growth and scale factor within the range of the kernels
+        self.inside = self.r <= max(chi_hi)
+        self.D = np.zeros(self.N)
+        self.D[self.inside] = ccl.growth_factor(cosmo, ccl.scale_factor_of_chi(cosmo, self.r[self.inside]))
+        self.xmask  = (self.r >= 1e-2) & (self.r <= 2 * max(chi_hi))
+
+        self.kernels = {}
+        self.cache   = {}
+
+
+    def _hankel(self, f, ell, forward = True):
+        #int dr f(r) j_ell(k r) on the reciprocal grid, for f on r (forward) or on k (backward)
+        x_in, x_out = (self.r, self.k) if forward else (self.k, self.r)
+        return np.sqrt(np.pi / (2 * x_out)) * fht(f * x_in**-0.5, self.dln, ell + 0.5) / x_out
+
+
+    def _kernel(self, tracer):
+        #Kernel contributions (times the transfer function, which must not depend on k) on the grid
+        if id(tracer) not in self.kernels:
+            der = np.array(tracer.get_bessel_derivative())
+            lo  = 0 if tracer.chi_min is None else tracer.chi_min
+            m   = (self.r >= lo) & (self.r <= tracer.chi_max)
+            K   = np.zeros([der.size, self.N])
+            K[:, m] = tracer.get_kernel(self.r[m])
+
+            a  = ccl.scale_factor_of_chi(self.cosmo, self.r[m])
+            T1 = np.array(tracer.get_transfer(np.log(1e-3), a)).reshape(der.size, -1)
+            T2 = np.array(tracer.get_transfer(np.log(1e0),  a)).reshape(der.size, -1)
+            if not np.allclose(T1, T2, rtol = 1e-6, atol = 0):
+                raise ValueError("The non-Limber calculation requires transfer functions that do not depend on k.")
+            K[:, m] *= T1
+            self.kernels[id(tracer)] = (K, der)
+        return self.kernels[id(tracer)]
+
+
+    def _green(self, w, ell):
+        #u(x) = int dchi w(chi) r_<^ell / [(2 ell + 1) r_>^(ell + 1)] = [A(x) + B(x)] / [(2 ell + 1) x], with
+        #A(x) = int_0^x dchi w (chi/x)^ell and B(x) = int_x^inf dchi w (x/chi)^(ell + 1). Both obey recursions on
+        #the uniform log grid, and over each step, w * chi is taken as linear in ln(chi) while the power law is
+        #integrated exactly (a trapezoid rule is inaccurate once ell * dln is not small).
+        r, h = self.r, self.dln
+        g    = w * r
+        def steps(n):
+            #int_0^h [g_near + (g_far - g_near) t/h] exp(-n t) dt = c_near g_near + c_far g_far
+            E0 = -np.expm1(-n * h) / n
+            E1 = (1 - np.exp(-n * h) * (1 + n * h)) / n**2
+            return np.exp(-n * h), E0 - E1 / h, E1 / h
+        rho, cn, cf = steps(ell)
+        A = lfilter([1], [1, -rho], cn * g + cf * np.r_[0, g[:-1]])
+        rho, cn, cf = steps(ell + 1)
+        B = lfilter([1], [1, -rho], (cn * g + cf * np.r_[g[1:], 0])[::-1])[::-1]
+        return (A + B) / r / (2 * ell + 1)
+
+
+    def leg(self, tracer, ell):
+        """Radial functions of a leg at integer multipole ell."""
+        key = (id(tracer), ell)
+        if key in self.cache: return self.cache[key]
+
+        K, der = self._kernel(tracer)
+        f   = tracer.get_f_ell(np.array([float(ell)]))[:, 0]
+        cht = max(self.chi_min, (ell + 0.5) / _K_SAFE)
+        tap = (self.r / cht)**4 / (1 + (self.r / cht)**4)
+        x   = self.r
+
+        T, u, W = 0, 0, 0
+        for c in range(der.size):
+            w = f[c] * K[c] * tap
+            if der[c] == 0:
+                T = T + self._hankel(w * self.D, ell)
+                u = u + w * self.D**2 / x**2
+                W = W + w
+            else:
+                #j_l(z)/z^2 = [(j_{l-2} + j_l)/(2l - 1) + (j_l + j_{l+2})/(2l + 3)]/(2l + 1)
+                H = {L : self._hankel(w * self.D, L) for L in (ell - 2, ell, ell + 2)}
+                T = T + ((H[ell - 2] + H[ell]) / (2 * ell - 1) + (H[ell] + H[ell + 2]) / (2 * ell + 3)) / (2 * ell + 1)
+                u = u + self._green(w * self.D**2 / x**2, ell)
+                W = W + w / (ell + 0.5)**2
+
+        PT = self.pk * T
+        F  = {}
+        for L, q in [(ell, 0), (ell - 1, -1), (ell + 1, -1), (ell - 1, 1), (ell + 1, 1), (ell - 2, 0), (ell + 2, 0)]:
+            F[(L, q)] = (2 / np.pi * self._hankel(self.k**(2 + q) * PT, L, forward = False))[self.xmask]
+
+        out = dict(F = F, u = u[self.xmask], W = W[self.xmask])
+        self.cache[key] = out
+        return out
+
+
+    @staticmethod
+    def _coeffs(L):
+        #f' = sum_s alpha_s F^{L+s}[q+1] and f/x = sum_s beta_s F^{L+s}[q+1], for f = F^L[q] and s = -1, +1
+        return {-1 : L / (2 * L + 1), 1 : -(L + 1) / (2 * L + 1)}, {-1 : 1 / (2 * L + 1), 1 : 1 / (2 * L + 1)}
+
+
+    def _gamma(self, Fa, La, qa, Fb, Lb, qb, lc):
+        #Gamma(f, g) for f = F_a^{La}[qa] and g = F_b^{Lb}[qb]
+        aa, ba = self._coeffs(La)
+        ab, bb = self._coeffs(Lb)
+        mu  = 0.5 * (La * (La + 1) + Lb * (Lb + 1) - lc * (lc + 1))
+        out = 0
+        for s in (-1, 1):
+            for t in (-1, 1):
+                out = out + (aa[s] * ab[t] + mu * ba[s] * bb[t]) * Fa[(La + s, qa + 1)] * Fb[(Lb + t, qb + 1)]
+        return out
+
+
+    def _Lgamma(self, Fa, La, qa, Fb, Lb, qb, lc):
+        #L_c Gamma(f, g), with L_c[uv] = (L_u u) v + u (L_v v) + 2 Gamma(u, v) and L_L F^L[q] = -F^L[q + 2]
+        aa, ba = self._coeffs(La)
+        ab, bb = self._coeffs(Lb)
+        mu  = 0.5 * (La * (La + 1) + Lb * (Lb + 1) - lc * (lc + 1))
+        out = 0
+        for s in (-1, 1):
+            for t in (-1, 1):
+                u, v = (La + s, qa + 1), (Lb + t, qb + 1)
+                out  = out + (aa[s] * ab[t] + mu * ba[s] * bb[t]) * (
+                        - Fa[(u[0], u[1] + 2)] * Fb[v] - Fa[u] * Fb[(v[0], v[1] + 2)]
+                        + 2 * self._gamma(Fa, u[0], u[1], Fb, v[0], v[1], lc))
+        return out
+
+
+    def exact(self, tracers, ells):
+        """Exact reduced bispectrum of the tree-level matter bispectrum for one triangle."""
+        x   = self.r[self.xmask]
+        out = 0
+        for a, b, c in [(1, 2, 0), (0, 2, 1), (0, 1, 2)]:
+            la, lb, lc = ells[a], ells[b], ells[c]
+            Fa = self.leg(tracers[a], la)['F']
+            Fb = self.leg(tracers[b], lb)['F']
+            uc = self.leg(tracers[c], lc)['u']
+            R  = (10/7 * Fa[(la, 0)] * Fb[(lb, 0)]
+                  - 5/7 * (self._gamma(Fa, la, 0, Fb, lb, -2, lc) + self._gamma(Fa, la, -2, Fb, lb, 0, lc))
+                  + 2/7 * self._Lgamma(Fa, la, -2, Fb, lb, -2, lc))
+            out = out + np.trapz(x**3 * uc * R, dx = self.dln)
+        return out
+
+
+    def limber(self, tracers, ells):
+        """Limber reduced bispectrum of the same tree-level bispectrum and (tapered) kernels."""
+        x  = self.r[self.xmask]
+        D2 = self.D[self.xmask]**2
+        k  = [(l + 0.5) / x for l in ells]
+        P  = [self.pk2d(kk, 1.0) * D2 for kk in k]
+        W  = [self.leg(t, l)['W'] for t, l in zip(tracers, ells)]
+        return np.trapz(W[0] * W[1] * W[2] * _Btree(*k, *P) / x**3, dx = self.dln)
+
+
 def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_k_a, *,
-                       chi_min = None, chi_max = None, n_chi = 256):
+                       chi_min = None, chi_max = None, n_chi = 256,
+                       l_limber = -1, limber_max_error = 0.01, non_limber_integration_method = 'FKEM',
+                       p_of_k_a_lin = 'linear', fkem_chi_min = 1, fkem_Nchi = 2**14, return_meta = False):
 
     """Computes the angular (harmonic-space) bispectrum of three tracers in the
     Limber approximation, following the conventions of :func:`pyccl.cells.angular_cl`,
@@ -239,6 +454,23 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     angle-averaged bispectrum is
     :math:`B_{\\ell_1\\ell_2\\ell_3} = \\sqrt{(2\\ell_1 + 1)(2\\ell_2 + 1)(2\\ell_3 + 1)/4\\pi}
     \\begin{pmatrix}\\ell_1 & \\ell_2 & \\ell_3\\\\ 0 & 0 & 0\\end{pmatrix} b_{\\ell_1\\ell_2\\ell_3}`.
+
+    The Limber approximation is inaccurate for triangles with a small multipole, especially for narrow
+    kernels. As for the power spectrum in :func:`pyccl.cells.angular_cl` (the ``'FKEM'`` method), triangles
+    whose smallest multipole is below ``l_limber`` receive a non-Limber correction,
+
+    .. math::
+       b_{\\ell_1\\ell_2\\ell_3} = b^{\\rm Limber}_{\\ell_1\\ell_2\\ell_3}[B] +
+       b^{\\rm exact}_{\\ell_1\\ell_2\\ell_3}[B_{\\rm tree}] - b^{\\rm Limber}_{\\ell_1\\ell_2\\ell_3}[B_{\\rm tree}],
+
+    where :math:`B_{\\rm tree}` is the tree-level matter bispectrum of the linear power spectrum
+    ``p_of_k_a_lin`` (see :func:`~BaryonForge.utils.halomodel.bispectrum_tree`), which dominates on the
+    large scales where the Limber approximation fails. Its exact full-sky projection accounts for the
+    unequal-time growth of each leg, :math:`D(\\chi_a) D(\\chi_b) D(\\chi_c)^2` for the term with
+    :math:`F_2(\\mathbf{k}_a, \\mathbf{k}_b)`, and is computed with FFTLog. The correction requires
+    integer multipoles :math:`\\geq 2`, tracer contributions with ``der_bessel`` of 0 or -1 (e.g. number counts
+    without redshift-space distortions, weak lensing, CMB lensing, tSZ), and transfer functions that do not
+    depend on :math:`k`.
 
     The 3D bispectrum must be in the units expected by the tracers, as for the power spectrum
     used in :func:`pyccl.cells.angular_cl`. For example, the matter bispectrum is used with
@@ -270,11 +502,35 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     n_chi : int
         number of samples of the integral, which uses Simpson's rule on a logarithmic grid in
         :math:`\\chi`. Default is 256.
+    l_limber : int, float or 'auto'
+        triangles whose smallest multipole is below ``l_limber`` receive the non-Limber correction.
+        If ``'auto'``, the triangles are corrected in increasing order of their smallest multipole,
+        until the correction is smaller than ``limber_max_error`` (relative to the Limber result);
+        the remaining triangles use the Limber approximation. Default is -1 (Limber for all triangles).
+    limber_max_error : float
+        maximum fractional error of the Limber approximation, for ``l_limber = 'auto'``.
+    non_limber_integration_method : str
+        method for the non-Limber correction. Currently only ``'FKEM'`` (see above).
+    p_of_k_a_lin : str or :class:`~pyccl.pk2d.Pk2D`
+        linear power spectrum for the non-Limber correction, used at :math:`a = 1` and scaled with the
+        linear growth factor. Default is ``'linear'``.
+    fkem_chi_min : float
+        the kernels in the non-Limber correction are smoothly suppressed below
+        :math:`\\chi_t = {\\rm max}[{\\tt fkem\\_chi\\_min}, (\\ell + 1/2) / (10\\,{\\rm Mpc}^{-1})]`, in comoving Mpc,
+        in both its exact and Limber parts, so this only removes the region where the Limber approximation
+        is accurate. Default is 1.
+    fkem_Nchi : int
+        number of samples of the logarithmic grid (from :math:`10^{-2}` to :math:`10^6` Mpc) used by FFTLog in
+        the non-Limber correction. Default is :math:`2^{14}`.
+    return_meta : bool
+        if ``True``, also return a dictionary with the ``l_limber`` that was used (useful for ``'auto'``).
 
     Returns
     -------
     b : float or ndarray
         reduced angular bispectrum, one entry per triangle.
+    meta : dict
+        only if ``return_meta`` is ``True``.
     """
 
     L1, L2, L3 = _check_triangles(ell1, ell2, ell3)
@@ -307,6 +563,37 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     #Integrate in ln(chi), so dchi = chi * dln(chi)
     out = simpson(integrand * chi[:, None], x = np.log(chi), axis = 0)
 
+    #Non-Limber correction for the triangles with a small multipole
+    lmin = np.min(ells, axis = 0)
+    if l_limber == 'auto':
+        order = np.argsort(lmin, kind = 'stable')
+    elif l_limber > 0:
+        order = np.flatnonzero(lmin < l_limber)
+    else:
+        order = []
+
+    l_used = l_limber
+    if len(order) > 0:
+        if non_limber_integration_method != 'FKEM':
+            raise ValueError("non_limber_integration_method must be 'FKEM'.")
+        Lint = np.stack([L[order] for L in ells])
+        if np.any(np.abs(Lint - np.round(Lint)) > 1e-8) or np.any(Lint < 2):
+            raise ValueError("The non-Limber correction requires integer multipoles >= 2.")
+
+        fkem = _FKEMBispectrum(cosmo, tracers, p_of_k_a_lin, fkem_chi_min, fkem_Nchi)
+        for i in order:
+            e    = [int(round(L[i])) for L in ells]
+            corr = fkem.exact(tracers, e) - fkem.limber(tracers, e)
+            done = (l_limber == 'auto') and (np.abs(corr / out[i]) < limber_max_error)
+            out[i] += corr
+            if done:
+                l_used = lmin[i]
+                break
+        else:
+            if l_limber == 'auto': l_used = np.max(lmin)
+
     if (np.ndim(ell1) == 0) and (np.ndim(ell2) == 0) and (np.ndim(ell3) == 0):
         out = out[0]
+    if return_meta:
+        return out, {'l_limber' : l_used}
     return out

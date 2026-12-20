@@ -2,7 +2,9 @@
 
 The discrete bin averages are compared against a brute-force enumeration of all triangles of
 integer wavevectors, and the Limber projection against pyccl's ``angular_cl`` (using a third
-tracer whose kernel cancels the extra 1/chi^2 of the bispectrum).
+tracer whose kernel cancels the extra 1/chi^2 of the bispectrum). The exact (non-Limber) projection
+of the tree-level bispectrum is compared against an independent derivation, in which F_2 is written
+as a polynomial in k_c^2 and the powers of k_c act on the kernel through the radial Laplacian.
 
 Test index:
     test_shell_sampler_is_uniform_over_modes: checks the sampler draws exactly the modes lo <= |n| < hi, uniformly.
@@ -10,6 +12,10 @@ Test index:
     test_continuum_average: checks the 'continuum' average against simple limits and the discrete one for k >> k_f.
     test_bin_average_input_checks: checks invalid bins, methods and empty bins are rejected.
     test_angular_bispectrum_matches_angular_cl: checks the Limber conventions against pyccl's angular_cl.
+    test_green_function_matches_quadrature: checks the radial Green's function used for der_bessel = -1 legs.
+    test_exact_tree_matches_independent_derivation: checks the exact tree-level projection at low multipoles.
+    test_exact_tree_tends_to_limber: checks the non-Limber correction is large at low ell and vanishes at high ell.
+    test_angular_bispectrum_non_limber: checks l_limber (numeric and 'auto'), symmetry and input checks.
 """
 
 import numpy as np
@@ -17,7 +23,8 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from BaryonForge.utils.bispectrum import _ShellSampler
+from BaryonForge.utils.bispectrum import _ShellSampler, _FKEMBispectrum
+from scipy.integrate import quad
 from defaults import ccl_dict
 
 
@@ -128,3 +135,124 @@ def test_angular_bispectrum_matches_angular_cl(cosmo):
 
     with pytest.raises(ValueError):
         bfg.utils.angular_bispectrum(cosmo, WL, WL, X, 10., 10., 30., Bp)
+
+
+def _gauss_tracers(cosmo):
+    chi = np.linspace(1, 6000, 20000)
+    out = []
+    for c0, sig in [(1500, 150), (2200, 300), (1800, 250)]:
+        t = ccl.Tracer()
+        t.add_tracer(cosmo, kernel = (chi, 1e-3 * np.exp(-0.5 * ((chi - c0) / sig)**2)))
+        out.append(t)
+    return out
+
+
+def _wl_nc_tsz(cosmo):
+    z = np.linspace(0, 3, 600)
+    WL  = ccl.WeakLensingTracer(cosmo, dndz = (z, np.exp(-0.5 * ((z - 1) / 0.3)**2)))
+    NC  = ccl.NumberCountsTracer(cosmo, has_rsd = False, dndz = (z, np.exp(-0.5 * ((z - 0.5) / 0.05)**2)), bias = (z, np.ones_like(z)))
+    tSZ = ccl.tSZTracer(cosmo, z_max = 3)
+    return WL, NC, tSZ
+
+
+def test_green_function_matches_quadrature(cosmo):
+    f = _FKEMBispectrum(cosmo, _gauss_tracers(cosmo), 'linear', 1, 2**14)
+    #For w = 1/chi, the integrals are exactly x^-1 (1/ell + 1/(ell + 1)) / (2 ell + 1)
+    m = (f.r > 100) & (f.r < 1000)
+    for ell in [2, 50, 500]:
+        np.testing.assert_allclose((f._green(1 / f.r, ell) * f.r)[m] * (2 * ell + 1), 1 / ell + 1 / (ell + 1), rtol = 1e-5)
+
+    w = lambda c : np.exp(-0.5 * ((c - 1500) / 200)**2) / c**2
+    for ell in [2, 50]:
+        u = f._green(w(f.r), ell)
+        for i in np.searchsorted(f.r, [800., 1500., 2200.]):
+            x   = f.r[i]
+            g   = lambda c : w(c) * (min(c, x) / max(c, x))**ell / max(c, x) / (2 * ell + 1)
+            ref = quad(g, 300, x, limit = 500, epsrel = 1e-10)[0] + quad(g, x, 3000, limit = 500, epsrel = 1e-10)[0]
+            np.testing.assert_allclose(u[i], ref, rtol = 2e-3)
+
+
+def test_exact_tree_matches_independent_derivation(cosmo):
+    #Independent derivation: 2 F_2 = 5/7 - 5/14 (k_a^2/k_b^2 + k_b^2/k_a^2) + 3/14 k_c^2 (k_a^-2 + k_b^-2) + 1/7 k_c^4 k_a^-2 k_b^-2,
+    #and (2/pi) int dk k^(2 + 2n) j_l(kx) T_c(k) = (-L_c)^n [W_c D^2 / x^2], applied to smooth (Gaussian) kernels.
+    trs = _gauss_tracers(cosmo)
+    f   = _FKEMBispectrum(cosmo, trs, 'linear', 1, 2**15)
+    x   = f.r
+
+    def F(t, ell, q):
+        K, _ = f._kernel(t)
+        T    = f._hankel(K[0] * f.D, ell)
+        return 2 / np.pi * f._hankel(f.k**(2 + q) * f.pk * T, ell, forward = False)
+
+    def mL(y, ell):
+        yt  = np.gradient(y, f.dln, edge_order = 2)
+        ytt = np.gradient(yt, f.dln, edge_order = 2)
+        return -(ytt + yt - ell * (ell + 1) * y) / x**2
+
+    m = (x > 300) & (x < 5000)
+    for ells in [(3, 4, 5), (5, 5, 8), (10, 12, 15)]:
+        ref = 0
+        for a, b, c in [(1, 2, 0), (0, 2, 1), (0, 1, 2)]:
+            Fa = {q : F(trs[a], ells[a], q) for q in (-2, 0, 2)}
+            Fb = {q : F(trs[b], ells[b], q) for q in (-2, 0, 2)}
+            w  = f._kernel(trs[c])[0][0] * f.D**2 / x**2
+            K1 = mL(w, ells[c])
+            K2 = mL(K1, ells[c])
+            I  = (w * (5/7 * Fa[0] * Fb[0] - 5/14 * (Fa[2] * Fb[-2] + Fa[-2] * Fb[2]))
+                  + 3/14 * K1 * (Fa[-2] * Fb[0] + Fa[0] * Fb[-2]) + 1/7 * K2 * Fa[-2] * Fb[-2])
+            ref = ref + np.trapz((x**3 * I)[m], dx = f.dln)
+        np.testing.assert_allclose(f.exact(trs, list(ells)), ref, rtol = 1e-3)
+
+
+def test_exact_tree_tends_to_limber(cosmo):
+    WL, NC, tSZ = _wl_nc_tsz(cosmo)
+    for trs in [[WL, WL, WL], [NC, NC, WL], [tSZ, WL, WL]]:
+        f = _FKEMBispectrum(cosmo, trs, 'linear', 1, 2**14)
+        for ells in [(3, 3, 3), (2, 4, 4)]:
+            assert np.abs(f.limber(trs, list(ells)) / f.exact(trs, list(ells)) - 1) > 0.05
+        for ells in [(300, 300, 300), (200, 400, 400), (150, 600, 598)]:
+            np.testing.assert_allclose(f.limber(trs, list(ells)), f.exact(trs, list(ells)), rtol = 3e-3)
+
+
+def test_angular_bispectrum_non_limber(cosmo):
+    WL, NC, tSZ = _wl_nc_tsz(cosmo)
+    trs = [NC, NC, WL]
+    Bt  = lambda k1, k2, k3, a : bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, a)
+    l1, l2, l3 = np.array([2, 3, 5, 10, 20, 50]), np.array([2, 4, 5, 20, 20, 50]), np.array([2, 5, 8, 20, 30, 50])
+
+    #For the tree-level bispectrum, the corrected result is the exact projection
+    b_lim = bfg.utils.angular_bispectrum(cosmo, *trs, l1, l2, l3, Bt)
+    b_nl  = bfg.utils.angular_bispectrum(cosmo, *trs, l1, l2, l3, Bt, l_limber = 1000)
+    f     = _FKEMBispectrum(cosmo, trs, 'linear', 1, 2**14)
+    ex    = np.array([f.exact(trs, [a, b, c]) for a, b, c in zip(l1, l2, l3)])
+    np.testing.assert_allclose(b_nl, ex, rtol = 1e-3)
+    assert np.abs(b_lim[0] / ex[0] - 1) > 0.3
+
+    #Only triangles with a multipole below l_limber are corrected
+    b_10 = bfg.utils.angular_bispectrum(cosmo, *trs, l1, l2, l3, Bt, l_limber = 10)
+    np.testing.assert_allclose(b_10[:3], b_nl[:3], rtol = 1e-12, atol = 0)
+    np.testing.assert_allclose(b_10[3:], b_lim[3:], rtol = 1e-12, atol = 0)
+
+    #'auto' corrects in order of the smallest multipole until the correction is below limber_max_error
+    b_auto, meta = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, l1, l2, l3, Bt, l_limber = 'auto', return_meta = True)
+    b_all = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, l1, l2, l3, Bt, l_limber = 1000)
+    b_wl  = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, l1, l2, l3, Bt)
+    done  = np.min([l1, l2, l3], axis = 0) <= meta['l_limber']
+    assert 2 < meta['l_limber'] < 50
+    np.testing.assert_allclose(b_auto[done], b_all[done], rtol = 1e-12, atol = 0)
+    np.testing.assert_allclose(b_auto[~done], b_wl[~done], rtol = 1e-12, atol = 0)
+
+    #Symmetric under a joint permutation of the tracers and multipoles
+    b_perm = bfg.utils.angular_bispectrum(cosmo, trs[2], trs[0], trs[1], l3, l1, l2, Bt, l_limber = 1000)
+    np.testing.assert_allclose(b_perm, b_nl, rtol = 1e-10)
+
+    with pytest.raises(ValueError):
+        bfg.utils.angular_bispectrum(cosmo, *trs, 2.5, 2., 2., Bt, l_limber = 10)
+    with pytest.raises(ValueError):
+        bfg.utils.angular_bispectrum(cosmo, *trs, 1., 1., 1., Bt, l_limber = 10)
+    with pytest.raises(ValueError):
+        bfg.utils.angular_bispectrum(cosmo, *trs, 2., 2., 2., Bt, l_limber = 10, non_limber_integration_method = 'exact')
+    z   = np.linspace(0, 3, 600)
+    RSD = ccl.NumberCountsTracer(cosmo, has_rsd = True, dndz = (z, np.exp(-0.5 * ((z - 0.5) / 0.05)**2)), bias = (z, np.ones_like(z)))
+    with pytest.raises(ValueError):
+        bfg.utils.angular_bispectrum(cosmo, RSD, NC, NC, 2., 2., 2., Bt, l_limber = 10)
