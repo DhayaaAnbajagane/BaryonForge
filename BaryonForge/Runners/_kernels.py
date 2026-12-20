@@ -85,15 +85,15 @@ def _pix_vectors(nside, pix, x, y, z):
 
 
 @njit(nogil = True, cache = True)
-def _pair_vectors(nside, pix, hidx, hvec, x, y, z, ang):
-    """The unit vector (x, y, z) of each pair's pixel centre (healpy.pix2vec, once per distinct pixel) and its angle from the
-    pair's halo hidx (arccos of the clipped dot product)."""
+def _pair_vectors(nside, pix, hidx, hvec, x, y, z, cosg):
+    """The unit vector (x, y, z) of each pair's pixel centre (healpy.pix2vec, once per distinct pixel) and the cosine of its
+    angle from the pair's halo hidx."""
 
     _pix_vectors(nside, pix, x, y, z)
 
     for n in range(pix.size):
-        h      = hidx[n]
-        ang[n] = np.arccos(min(max(x[n] * hvec[h, 0] + y[n] * hvec[h, 1] + z[n] * hvec[h, 2], -1.0), 1.0))
+        h       = hidx[n]
+        cosg[n] = x[n] * hvec[h, 0] + y[n] * hvec[h, 1] + z[n] * hvec[h, 2]
 
 
 @njit(nogil = True, cache = True)
@@ -265,7 +265,7 @@ def _moved_pixels(offsets):
 
 @njit(nogil = True, cache = True)
 def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, quad, own, Pnp, cum,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, p1h, core, upush,
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, px, py, pz, idx, val, p1h, core, upush,
                       bounds, count, cubic):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
@@ -1518,7 +1518,7 @@ def _precompile():
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
             (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, b1, f2, f2, f4, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, f1, i1, f2, i1, i1, b))]
+                                  i1, i1, f1, i1, f1, f1, f1, i1, f1, f1, i1, f2, i1, i1, b))]
 
     for fn, s in sigs:
         try: fn.compile(s)

@@ -579,7 +579,8 @@ class BaryonifyShell(DefaultRunner):
             c_lnM   = np.log(H['M'])
 
             c_hvec   = np.ascontiguousarray(H['vec'])
-            c_core_a = c_core * c_R / c_chi                                     #angular core radius
+            c_cos_core = np.cos(c_core * c_R / c_chi)                           #cosines of the angular core and cutout radii
+            c_cos_cut  = np.cos(H['radius'])
             npix           = 12 * NSIDE**2
             c_bounds       = _bucket_bounds(n_threads, npix)                   #the accumulating threads' pixel ranges
 
@@ -598,14 +599,14 @@ class BaryonifyShell(DefaultRunner):
 
                 hidx    = halos[hid]
                 x, y, z = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
-                ang     = np.empty(pix.size)
+                cosg    = np.empty(pix.size)                                #the cosine of each pair's angle from its halo
 
-                _pair_vectors(NSIDE, pix, hidx, c_hvec, x, y, z, ang)
-                incut = ang < H['radius'][hidx] #pairs of the applied transport
+                _pair_vectors(NSIDE, pix, hidx, c_hvec, x, y, z, cosg)
+                incut = cosg > c_cos_cut[hidx] #pairs of the applied transport
                 own   = np.zeros((pix.size, 3)) #the own offset, for the pairs of the transport
                 ic    = np.flatnonzero(incut)
                 if ic.size: own[ic] = offsets(halos, hid[ic], x[ic], y[ic], z[ic])
-                core  = np.flatnonzero(incut & (ang < c_core_a[hidx])) #the cross term's pairs: in the transport, within the core
+                core  = np.flatnonzero(incut & (cosg > c_cos_core[hidx])) #the cross term's pairs: in the transport, within the core
                 push  = pix_offsets[pix] - own                              #the other halos' push u
 
                 #The pixel masses (P0, Pb, P1): the polar quadrature (in the kernel) for the halos smaller than _POLAR_MAX_SIZE
@@ -613,7 +614,7 @@ class BaryonifyShell(DefaultRunner):
                 #The quadrature's pairs (`quad`): those, and the core pairs of the others (the cross term's edges)
                 quad       = c_polar[hidx]
                 quad[core] = True
-                Pnp        = np.zeros((3, pix.size))
+                Pnp        = np.empty((3, pix.size))                       #(read by the kernel only for the pairs filled below)
                 big        = np.flatnonzero(~c_polar[hidx])
                 in_core    = np.isin(big, core, assume_unique = True)
 
@@ -636,7 +637,7 @@ class BaryonifyShell(DefaultRunner):
                 nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos],
                                           c_R[halos] / c_chi[halos], c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos],
                                           c_polar[halos], quad, own, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
-                                          _RING_DLN, c_bkg, q_unit, *c_rings, ang, x, y, z,
+                                          _RING_DLN, c_bkg, q_unit, *c_rings, x, y, z,
                                           idx, val, p1h, core, push, c_bounds, count, cubic)
 
                 #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own);
