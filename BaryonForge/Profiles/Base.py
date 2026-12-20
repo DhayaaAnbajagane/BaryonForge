@@ -226,8 +226,13 @@ class BaseBFGProfiles(ccl.halos.profiles.HaloProfile):
         obj_keys = dir(self)
 
         for k in obj_keys:
-            if isinstance(getattr(self, k), (ccl.halos.profiles.HaloProfile,)):
-                BaseBFGProfiles.update_precision_fftlog(getattr(self, k), _seen = _seen, **pars)
+            child = getattr(self, k)
+            #BFG profiles use their own method, so any override (eg. CachedProfile clearing its cache)
+            #is applied. CCL profiles do not recurse or accept _seen, so they use the BFG version.
+            if isinstance(child, BaseBFGProfiles):
+                child.update_precision_fftlog(_seen = _seen, **pars)
+            elif isinstance(child, (ccl.halos.profiles.HaloProfile,)):
+                BaseBFGProfiles.update_precision_fftlog(child, _seen = _seen, **pars)
                       
 
     @property

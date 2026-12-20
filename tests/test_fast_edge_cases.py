@@ -50,7 +50,7 @@ Test index:
     test_cached_profile_forwards_normalization: checks normalization and is_number_counts come from the input profile.
     test_cached_ccl_profiles_in_halo_model: checks cached CCL matter profiles in P(k) and B(k) calls.
     test_cached_profile_update_parameters_clears_cache: checks update_parameters reaches the input profile.
-    test_cached_profile_set_parameter_clears_cache: checks set_parameter, clear_cache and update_precision_fftlog.
+    test_cached_profile_set_parameter_clears_cache: checks set_parameter, clear_cache and update_precision_fftlog (incl. nested).
 """
 
 from collections import Counter
@@ -1037,4 +1037,10 @@ def test_cached_profile_set_parameter_clears_cache(cosmo):
     reference = gas()
     reference.update_precision_fftlog(n_per_decade=50)
     assert cached.Profile.precision_fftlog["n_per_decade"] == 50
+    np.testing.assert_allclose(cached.fourier(cosmo, k, 1.0e14, 0.8), reference.fourier(cosmo, k, 1.0e14, 0.8))
+
+    #update_precision_fftlog on a profile that holds the cached profile also clears its cache
+    holder.update_precision_fftlog(n_per_decade=80)
+    reference.update_precision_fftlog(n_per_decade=80)
+    assert cached.Profile.precision_fftlog["n_per_decade"] == 80
     np.testing.assert_allclose(cached.fourier(cosmo, k, 1.0e14, 0.8), reference.fourier(cosmo, k, 1.0e14, 0.8))
