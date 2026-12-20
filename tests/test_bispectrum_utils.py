@@ -16,6 +16,7 @@ Test index:
     test_exact_tree_matches_independent_derivation: checks the exact tree-level projection at low multipoles.
     test_exact_tree_tends_to_limber: checks the non-Limber correction is large at low ell and vanishes at high ell.
     test_angular_bispectrum_non_limber: checks l_limber (numeric and 'auto'), symmetry and input checks.
+    test_non_limber_large_scale_amplitudes: checks b_lin scales the correction leg by leg, as a rescaled kernel would.
 """
 
 import numpy as np
@@ -268,3 +269,34 @@ def test_angular_bispectrum_non_limber(cosmo):
     RSD = ccl.NumberCountsTracer(cosmo, has_rsd = True, dndz = (z, np.exp(-0.5 * ((z - 0.5) / 0.05)**2)), bias = (z, np.ones_like(z)))
     with pytest.raises(ValueError):
         bfg.utils.angular_bispectrum(cosmo, RSD, NC, NC, 2., 2., 2., Bt, l_limber = 10)
+
+
+def test_non_limber_large_scale_amplitudes(cosmo):
+    WL, NC, tSZ = _wl_nc_tsz(cosmo)
+    trs = [NC, NC, WL]
+    Bt  = lambda k1, k2, k3, a : bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, a)
+    ell = np.array([2., 4., 10.])
+
+    #Constant amplitudes scale the correction by their product, and the result by it for B = 6 B_tree
+    b_lin = [lambda a : 2.0, None, lambda a : 3.0 * np.ones_like(a)]
+    b_lim = bfg.utils.angular_bispectrum(cosmo, *trs, ell, ell, ell, Bt)
+    b_ref = bfg.utils.angular_bispectrum(cosmo, *trs, ell, ell, ell, Bt, l_limber = 1000)
+    b_amp = bfg.utils.angular_bispectrum(cosmo, *trs, ell, ell, ell, Bt, l_limber = 1000, b_lin = b_lin)
+    np.testing.assert_allclose(b_amp - b_lim, 6 * (b_ref - b_lim), rtol = 1e-10)
+    b_six = bfg.utils.angular_bispectrum(cosmo, *trs, ell, ell, ell, lambda *x : 6 * Bt(*x), l_limber = 1000, b_lin = b_lin)
+    np.testing.assert_allclose(b_six, 6 * b_ref, rtol = 1e-10)
+
+    #A time-dependent amplitude is the same as a kernel multiplied by b(a(chi))
+    b   = lambda a : 1 / a
+    chi = np.linspace(1, NC.chi_max, 5000)
+    K   = NC.get_kernel(chi)[0] * b(ccl.scale_factor_of_chi(cosmo, chi))
+    NCb = ccl.Tracer()
+    NCb.add_tracer(cosmo, kernel = (chi, K))
+    Bb  = lambda k1, k2, k3, a : b(a)**2 * Bt(k1, k2, k3, a)
+    res = bfg.utils.angular_bispectrum(cosmo, NC, NC, WL, ell, ell, ell, Bb, l_limber = 1000, b_lin = [b, b, None])
+    ref = bfg.utils.angular_bispectrum(cosmo, NCb, NCb, WL, ell, ell, ell, Bt, l_limber = 1000)
+    np.testing.assert_allclose(res, ref, rtol = 2e-3)
+
+    for bad in [[b, b], [b, b, 2.0]]:
+        with pytest.raises(ValueError):
+            bfg.utils.angular_bispectrum(cosmo, *trs, ell, ell, ell, Bt, l_limber = 10, b_lin = bad)

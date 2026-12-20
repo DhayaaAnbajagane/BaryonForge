@@ -4,6 +4,7 @@ import pyccl as ccl
 from scipy.fft import fht
 from scipy.signal import lfilter
 from scipy.integrate import simpson
+from scipy.interpolate import CubicSpline
 from .halomodel import _check_triangles, _Btree
 
 __all__ = ['bin_averaged_bispectrum', 'angular_bispectrum']
@@ -13,6 +14,9 @@ _K_MAX_LIMBER = 1e2
 
 #Wavenumber [1/Mpc] above which the non-Limber calculation tapers the kernels (see _FKEMBispectrum)
 _K_SAFE = 10
+
+#Number of scale factors at which the large-scale amplitudes (b_lin) are evaluated and interpolated
+_N_A_BLIN = 64
 
 
 def _check_bins(bins, name):
@@ -259,6 +263,10 @@ class _FKEMBispectrum(object):
     and L_c with the product rule and L_L F^L[q] = -F^L[q + 2], so everything is a sum of products
     of Hankel transforms (computed with FFTLog), without numerical derivatives.
 
+    A leg whose field has a large-scale amplitude b(a) (b = 1 for matter) has its kernel multiplied by
+    b(a(chi)), so the projected bispectrum is that of b_1 b_2 b_3 B_tree, with each amplitude at the
+    distance of its own leg.
+
     The kernels are multiplied by (chi/chi_t)^4 / [1 + (chi/chi_t)^4], with
     chi_t = max(chi_min, (l + 1/2) / _K_SAFE), in both the exact and the Limber projections. This removes
     the low-chi region where the modes are beyond the FFTLog range, and where the Limber approximation
@@ -306,9 +314,11 @@ class _FKEMBispectrum(object):
         return np.sqrt(np.pi / (2 * x_out)) * fht(f * x_in**-0.5, self.dln, ell + 0.5) / x_out
 
 
-    def _kernel(self, tracer):
-        #Kernel contributions (times the transfer function, which must not depend on k) on the grid
-        if id(tracer) not in self.kernels:
+    def _kernel(self, tracer, b = None):
+        #Kernel contributions on the grid, times the transfer function (which must not depend on k)
+        #and the large-scale amplitude b(a) of the leg's field (sampled and interpolated in ln a)
+        key = (id(tracer), id(b))
+        if key not in self.kernels:
             der = np.array(tracer.get_bessel_derivative())
             lo  = 0 if tracer.chi_min is None else tracer.chi_min
             m   = (self.r >= lo) & (self.r <= tracer.chi_max)
@@ -321,8 +331,14 @@ class _FKEMBispectrum(object):
             if not np.allclose(T1, T2, rtol = 1e-6, atol = 0):
                 raise ValueError("The non-Limber calculation requires transfer functions that do not depend on k.")
             K[:, m] *= T1
-            self.kernels[id(tracer)] = (K, der)
-        return self.kernels[id(tracer)]
+
+            if b is not None:
+                a_s = np.exp(np.linspace(np.log(a.min()), np.log(a.max()), _N_A_BLIN))
+                b_s = np.array([np.squeeze(b(aa)) for aa in a_s], dtype = float)
+                K[:, m] *= CubicSpline(np.log(a_s), b_s)(np.log(a))
+
+            self.kernels[key] = (K, der, (tracer, b)) #Keep references, so their ids stay unique
+        return self.kernels[key][:2]
 
 
     def _green(self, w, ell):
@@ -344,12 +360,12 @@ class _FKEMBispectrum(object):
         return (A + B) / r / (2 * ell + 1)
 
 
-    def leg(self, tracer, ell):
-        """Radial functions of a leg at integer multipole ell."""
-        key = (id(tracer), ell)
+    def leg(self, tracer, ell, b = None):
+        """Radial functions of a leg at integer multipole ell, with large-scale amplitude b(a)."""
+        key = (id(tracer), id(b), ell)
         if key in self.cache: return self.cache[key]
 
-        K, der = self._kernel(tracer)
+        K, der = self._kernel(tracer, b)
         f   = tracer.get_f_ell(np.array([float(ell)]))[:, 0]
         cht = max(self.chi_min, (ell + 0.5) / _K_SAFE)
         tap = (self.r / cht)**4 / (1 + (self.r / cht)**4)
@@ -412,15 +428,15 @@ class _FKEMBispectrum(object):
         return out
 
 
-    def exact(self, tracers, ells):
-        """Exact reduced bispectrum of the tree-level matter bispectrum for one triangle."""
+    def exact(self, tracers, ells, b_lin = (None, None, None)):
+        """Exact reduced bispectrum of the tree-level bispectrum for one triangle."""
         x   = self.r[self.xmask]
         out = 0
         for a, b, c in [(1, 2, 0), (0, 2, 1), (0, 1, 2)]:
             la, lb, lc = ells[a], ells[b], ells[c]
-            Fa = self.leg(tracers[a], la)['F']
-            Fb = self.leg(tracers[b], lb)['F']
-            uc = self.leg(tracers[c], lc)['u']
+            Fa = self.leg(tracers[a], la, b_lin[a])['F']
+            Fb = self.leg(tracers[b], lb, b_lin[b])['F']
+            uc = self.leg(tracers[c], lc, b_lin[c])['u']
             R  = (10/7 * Fa[(la, 0)] * Fb[(lb, 0)]
                   - 5/7 * (self._gamma(Fa, la, 0, Fb, lb, -2, lc) + self._gamma(Fa, la, -2, Fb, lb, 0, lc))
                   + 2/7 * self._Lgamma(Fa, la, -2, Fb, lb, -2, lc))
@@ -428,20 +444,21 @@ class _FKEMBispectrum(object):
         return out
 
 
-    def limber(self, tracers, ells):
+    def limber(self, tracers, ells, b_lin = (None, None, None)):
         """Limber reduced bispectrum of the same tree-level bispectrum and (tapered) kernels."""
         x  = self.r[self.xmask]
         D2 = self.D[self.xmask]**2
         k  = [(l + 0.5) / x for l in ells]
         P  = [self.pk2d(kk, 1.0) * D2 for kk in k]
-        W  = [self.leg(t, l)['W'] for t, l in zip(tracers, ells)]
+        W  = [self.leg(t, l, b)['W'] for t, l, b in zip(tracers, ells, b_lin)]
         return np.trapz(W[0] * W[1] * W[2] * _Btree(*k, *P) / x**3, dx = self.dln)
 
 
 def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_k_a, *,
                        chi_min = None, chi_max = None, n_chi = 256,
                        l_limber = -1, limber_max_error = 0.01, non_limber_integration_method = 'FKEM',
-                       p_of_k_a_lin = 'linear', fkem_chi_min = 1, fkem_Nchi = 2**14, return_meta = False):
+                       p_of_k_a_lin = 'linear', b_lin = None, fkem_chi_min = 1, fkem_Nchi = 2**14,
+                       return_meta = False):
 
     """Computes the angular (harmonic-space) bispectrum of three tracers in the
     Limber approximation, with an optional non-Limber correction for small multipoles,
@@ -476,10 +493,12 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     :math:`F_2(\\mathbf{k}_a, \\mathbf{k}_b)`, and is computed with FFTLog. The correction requires
     integer multipoles :math:`\\geq 2`, tracer contributions with ``der_bessel`` of 0 or -1 (e.g. number counts
     without redshift-space distortions, weak lensing, CMB lensing, tSZ), and transfer functions that do not
-    depend on :math:`k`. The correction projects the matter bispectrum, i.e. it assumes that every leg traces
-    the matter field on large scales (as for weak lensing, or number counts with the bias in the kernel). For
-    other fields, such as the pressure probed by the tSZ effect, the correction is not rescaled by the field's
-    large-scale amplitude (e.g. the bias-weighted mean pressure), and should not be used.
+    depend on :math:`k`. By default, every leg traces the matter field on large scales (as for weak lensing, or
+    number counts with the bias in the kernel). For other fields, such as the pressure probed by the tSZ effect,
+    pass the large-scale amplitude of each field with ``b_lin``, so that
+    :math:`B_{\\rm tree} \\rightarrow b_1 b_2 b_3 B_{\\rm tree}`, with each :math:`b_i` evaluated at the distance of
+    its own leg. For halo-model bispectra, use :func:`~BaryonForge.utils.halomodel.halomod_large_scale_bias`, which
+    gives the large-scale limit of the 3-halo term. The second-order bias terms are not included in the correction.
 
     The 3D bispectrum must be in the units expected by the tracers, as for the power spectrum
     used in :func:`pyccl.cells.angular_cl`. For example, the matter bispectrum is used with
@@ -523,6 +542,12 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     p_of_k_a_lin : str or :class:`~pyccl.pk2d.Pk2D`
         linear power spectrum for the non-Limber correction, used at :math:`a = 1` and scaled with the
         linear growth factor. Default is ``'linear'``.
+    b_lin : callable, list of callables, or None
+        the large-scale amplitudes :math:`b_i(a)` of the fields of the three legs, for the non-Limber correction.
+        Either one callable for all legs, or a list of three (with ``None`` for matter, :math:`b = 1`), e.g.
+        ``[None, None, lambda a : halomod_large_scale_bias(cosmo, hmc, a, prof3)]`` for two matter legs and a
+        pressure leg. Each is evaluated at 64 scale factors spanning its leg's kernel and interpolated, so it may
+        be expensive. Default is ``None`` (all legs are matter).
     fkem_chi_min : float
         the kernels in the non-Limber correction are smoothly suppressed below
         :math:`\\chi_t = {\\rm max}[{\\tt fkem\\_chi\\_min}, (\\ell + 1/2) / (10\\,{\\rm Mpc}^{-1})]`, in comoving Mpc,
@@ -554,6 +579,11 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         raise ValueError(f"l_limber must be a number or 'auto', not {l_limber!r}.")
     if (non_limber_integration_method != 'FKEM') and (l_limber == 'auto' or l_limber > 0):
         raise ValueError("non_limber_integration_method must be 'FKEM'.")
+
+    if (b_lin is None) or callable(b_lin):
+        b_lin = [b_lin] * 3
+    if (len(b_lin) != 3) or any((b is not None) and (not callable(b)) for b in b_lin):
+        raise ValueError("b_lin must be None, a callable, or a list of three callables (or None).")
 
     if chi_min is None:
         #Kernels vanish below their chi_min, but the tracer's chi_min can be large for kernels
@@ -599,7 +629,7 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
             if np.any(np.abs(e - np.round(e)) > 1e-8) or np.any(e < 2):
                 raise ValueError(f"The non-Limber correction requires integer multipoles >= 2, not {tuple(e)}.")
             e    = [int(round(l)) for l in e]
-            corr = fkem.exact(tracers, e) - fkem.limber(tracers, e)
+            corr = fkem.exact(tracers, e, b_lin) - fkem.limber(tracers, e, b_lin)
             done = (l_limber == 'auto') and (np.abs(corr) < limber_max_error * np.abs(out[i]))
             out[i] += corr
             if done:

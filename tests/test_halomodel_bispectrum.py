@@ -19,6 +19,7 @@ Test index:
     test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
     test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
     test_low_mem_batches_match: checks low_mem = True (batches of triangles) gives the same result and shapes.
+    test_large_scale_bias: checks the large-scale amplitude is 1 for matter and matches pyccl's I_1_1 for pressure.
     test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
     test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference (z = 0, 1).
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
@@ -282,6 +283,17 @@ def test_low_mem_batches_match(cosmo, hmc, monkeypatch):
     Blm  = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, low_mem = True, **kw)
     np.testing.assert_allclose(Blm, B, rtol = 1e-12)
     assert np.shape(bfg.utils.halomod_bispectrum(cosmo, hmc, 0.1, 0.1, 0.1, 1.0, prof, low_mem = True)) == ()
+
+
+def test_large_scale_bias(cosmo, hmc):
+    a = np.array([0.5, 1.0])
+    np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, hmc, a, _nfw()), 1, rtol = 1e-3)
+
+    #For pressure, the same as pyccl when the anchor wavenumbers are requested too
+    prs = ccl.halos.HaloProfilePressureGNFW(mass_def = ccl.halos.massdef.MassDef200c)
+    ref = [ccl.halos.halomod_bias_1pt(cosmo, hmc, np.array([1e-4, 1e2]), aa, prs)[0] for aa in a]
+    np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, hmc, a, prs), ref, rtol = 1e-10)
+    assert np.ndim(bfg.utils.halomod_large_scale_bias(cosmo, hmc, 1.0, prs)) == 0
 
 
 def test_smooth_transition(cosmo, hmc):
