@@ -230,8 +230,11 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
 
     Every profile's Fourier transform is computed once per scale factor, on the unique
     set of wavenumbers in ``(k1, k2, k3)``, and each profile is divided by its
-    ``get_normalization`` (which is 1 for BaryonForge profiles, so matter profiles should be
-    divided by the mean matter density beforehand, as is done for the power spectrum).
+    ``get_normalization``. This is 1 for BaryonForge profiles, so BaryonForge matter profiles should be
+    divided by the mean matter density beforehand, as is done for the power spectrum (CCL's matter
+    profiles are normalized by it already). The 1-halo term multiplies the mean profiles, so for discrete
+    tracers (e.g. HOD galaxies) it does not include the corrections for the moments of the number of
+    satellites, which :class:`pyccl.halos.Profile2ptHOD` applies to the power spectrum.
     CCL's FFTLog builds its radial grid from the (padded) range of requested wavenumbers, and
     is inaccurate if only a narrow range of (low) wavenumbers is requested. So the Fourier
     profiles are always evaluated with two extra anchor wavenumbers, ``1e-4`` and ``1e2``

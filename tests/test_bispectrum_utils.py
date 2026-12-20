@@ -53,6 +53,11 @@ def test_shell_sampler_is_uniform_over_modes():
         np.testing.assert_array_equal(modes, np.unique(exact, axis = 0))
         assert np.abs(counts.std() / counts.mean() - 1 / np.sqrt(300)) < 0.2 / np.sqrt(300)
 
+    #The k = 0 mode is excluded, also from the third side of the triangles
+    assert not np.any(np.all(_ShellSampler(0, 1.5)(rng, 10000) == 0, axis = -1))
+    k3 = bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : k3, (1, 1.5), (1, 1.5), (0, 1.5), method = 'discrete', boxsize = 2 * np.pi)
+    assert k3[0] >= 1
+
 
 def test_discrete_average_matches_enumeration():
     n  = _integer_grid(10)
@@ -241,6 +246,10 @@ def test_angular_bispectrum_non_limber(cosmo):
     assert 2 < meta['l_limber'] < 50
     np.testing.assert_allclose(b_auto[done], b_all[done], rtol = 1e-12, atol = 0)
     np.testing.assert_allclose(b_auto[~done], b_wl[~done], rtol = 1e-12, atol = 0)
+
+    #Only the corrected triangles need integer multipoles
+    b_auto = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, [2, 50, 300.5], [2, 50, 300.5], [2, 50, 300.5], Bt, l_limber = 'auto')
+    assert np.all(np.isfinite(b_auto))
 
     #Symmetric under a joint permutation of the tracers and multipoles
     b_perm = bfg.utils.angular_bispectrum(cosmo, trs[2], trs[0], trs[1], l3, l1, l2, Bt, l_limber = 1000)

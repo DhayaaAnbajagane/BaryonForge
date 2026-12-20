@@ -4,9 +4,15 @@ import pyccl as ccl
 from scipy.fft import fht
 from scipy.signal import lfilter
 from scipy.integrate import simpson
-from .halomodel import _check_triangles, _K_ANCHORS, _Btree
+from .halomodel import _check_triangles, _Btree
 
 __all__ = ['bin_averaged_bispectrum', 'angular_bispectrum']
+
+#Default largest wavenumber [1/Mpc] of the Limber integral at the smallest multipole (sets the default chi_min)
+_K_MAX_LIMBER = 1e2
+
+#Wavenumber [1/Mpc] above which the non-Limber calculation tapers the kernels (see _FKEMBispectrum)
+_K_SAFE = 10
 
 
 def _check_bins(bins, name):
@@ -43,14 +49,15 @@ def _continuum_triangles(b1, b2, b3, n_quad):
 
 
 class _ShellSampler(object):
-    #Uniform sampling of integer vectors n with lo <= |n| < hi (in units of the fundamental mode).
-    #Each (nx, ny) column contains a known number of valid nz, so a column is drawn with probability
-    #proportional to that count, and then nz uniformly within the column.
+    #Uniform sampling of integer vectors n with lo <= |n| < hi (in units of the fundamental mode),
+    #excluding n = 0. Each (nx, ny) column contains a known number of valid nz, so a column is drawn
+    #with probability proportional to that count, and then nz uniformly within the column.
 
     def __init__(self, lo, hi):
 
-        #Slightly lower the squared radii so that lo is inclusive and hi exclusive, despite round-off
-        Rlo2, Rhi2 = lo**2 * (1 - 1e-10), hi**2 * (1 - 1e-10)
+        #Slightly lower the squared radii so that lo is inclusive and hi exclusive, despite round-off.
+        #The lower bound is at least 1/2, which excludes the k = 0 mode (as FFT estimators do).
+        Rlo2, Rhi2 = max(lo**2 * (1 - 1e-10), 0.5), hi**2 * (1 - 1e-10)
         nmax   = int(np.ceil(hi))
         ax     = np.arange(-nmax, nmax + 1)
         nx, ny = [n.ravel() for n in np.meshgrid(ax, ax, indexing = 'ij')]
@@ -92,7 +99,7 @@ def _discrete_triangles(b1, b2, b3, kf, n_samples, rng, max_draws):
     #Uniform samples of the closed triangles (q1, q2, q3 = -q1 - q2) of integer wavevectors,
     #by drawing q1 and q2 uniformly from their shells and keeping those with q3 in its shell.
     s1, s2 = _ShellSampler(*(b1 / kf)), _ShellSampler(*(b2 / kf))
-    Rlo2, Rhi2 = (b3[0] / kf)**2 * (1 - 1e-10), (b3[1] / kf)**2 * (1 - 1e-10)
+    Rlo2, Rhi2 = max((b3[0] / kf)**2 * (1 - 1e-10), 0.5), (b3[1] / kf)**2 * (1 - 1e-10)
 
     out, Nacc, Ndraw = [], 0, 0
     while (Nacc < n_samples) and (Ndraw < max_draws):
@@ -134,7 +141,8 @@ def bin_averaged_bispectrum(b_of_k, k1_bins, k2_bins, k3_bins, *, method = 'cont
       as measured by FFT-based estimators. The average is estimated from ``n_samples`` triangles
       drawn uniformly (with replacement) from all closed triangles in the bin, so it converges to
       the exact discrete average. This matters for bins with few modes, e.g. near the fundamental
-      mode. The bins should be below the Nyquist frequency of the estimator's grid. The memory
+      mode. The :math:`\\mathbf{q} = 0` mode is excluded, and the bins should be below the Nyquist
+      frequency of the estimator's grid. The memory
       and time of the sampler grow as :math:`(k_{\\rm hi}/k_f)^2`, and the two methods agree
       once the bins contain many modes, so use ``'continuum'`` on small scales.
 
@@ -223,10 +231,6 @@ def _limber_weight(tracer, ell, chi, a):
     return out
 
 
-#Wavenumber [1/Mpc] above which the non-Limber calculation tapers the kernels (see _FKEMBispectrum)
-_K_SAFE = 10
-
-
 class _FKEMBispectrum(object):
     """Exact (full-sky, non-Limber) and Limber projections of the tree-level matter bispectrum,
     whose difference is the non-Limber correction in :func:`angular_bispectrum`.
@@ -286,11 +290,11 @@ class _FKEMBispectrum(object):
                                  "der_bessel = 0 or -1 (e.g. no redshift-space distortions).")
             chi_hi.append(t.chi_max)
 
-        #Growth and scale factor within the range of the kernels
-        self.inside = self.r <= max(chi_hi)
+        #Growth factor within the range of the kernels, and the range of the x integrals
+        inside = self.r <= max(chi_hi)
         self.D = np.zeros(self.N)
-        self.D[self.inside] = ccl.growth_factor(cosmo, ccl.scale_factor_of_chi(cosmo, self.r[self.inside]))
-        self.xmask  = (self.r >= 1e-2) & (self.r <= 2 * max(chi_hi))
+        self.D[inside] = ccl.growth_factor(cosmo, ccl.scale_factor_of_chi(cosmo, self.r[inside]))
+        self.xmask = self.r <= 2 * max(chi_hi)
 
         self.kernels = {}
         self.cache   = {}
@@ -440,7 +444,8 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
                        p_of_k_a_lin = 'linear', fkem_chi_min = 1, fkem_Nchi = 2**14, return_meta = False):
 
     """Computes the angular (harmonic-space) bispectrum of three tracers in the
-    Limber approximation, following the conventions of :func:`pyccl.cells.angular_cl`,
+    Limber approximation, with an optional non-Limber correction for small multipoles,
+    following the conventions of :func:`pyccl.cells.angular_cl`,
 
     .. math::
        b_{\\ell_1\\ell_2\\ell_3} = \\int \\frac{d\\chi}{\\chi^4}\\,
@@ -471,7 +476,10 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     :math:`F_2(\\mathbf{k}_a, \\mathbf{k}_b)`, and is computed with FFTLog. The correction requires
     integer multipoles :math:`\\geq 2`, tracer contributions with ``der_bessel`` of 0 or -1 (e.g. number counts
     without redshift-space distortions, weak lensing, CMB lensing, tSZ), and transfer functions that do not
-    depend on :math:`k`.
+    depend on :math:`k`. The correction projects the matter bispectrum, i.e. it assumes that every leg traces
+    the matter field on large scales (as for weak lensing, or number counts with the bias in the kernel). For
+    other fields, such as the pressure probed by the tSZ effect, the correction is not rescaled by the field's
+    large-scale amplitude (e.g. the bias-weighted mean pressure), and should not be used.
 
     The 3D bispectrum must be in the units expected by the tracers, as for the power spectrum
     used in :func:`pyccl.cells.angular_cl`. For example, the matter bispectrum is used with
@@ -495,8 +503,8 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         ``lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof)``.
         It is called once for every :math:`\\chi` sample.
     chi_min, chi_max : float or None
-        integration range in comoving Mpc. By default, ``chi_min`` is the smallest ``chi_min`` of the
-        three tracers, but at least :math:`(\\ell_{\\rm min} + 1/2) / (100\\,{\\rm Mpc}^{-1})`, and
+        integration range of the Limber integral in comoving Mpc. By default, ``chi_min`` is the smallest
+        ``chi_min`` of the three tracers, but at least :math:`(\\ell_{\\rm min} + 1/2) / (100\\,{\\rm Mpc}^{-1})`, and
         ``chi_max`` is the smallest ``chi_max`` of the three tracers (the product of the kernels
         vanishes beyond it). Set ``chi_max`` to exclude redshifts where ``b_of_k_a`` is not valid
         (e.g. the halo model at the very high redshifts of the CMB lensing kernel).
@@ -535,6 +543,8 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     """
 
     L1, L2, L3 = _check_triangles(ell1, ell2, ell3)
+    tracers    = [tracer1, tracer2, tracer3]
+    ells       = [L1, L2, L3]
 
     #As in pyccl.angular_cl, l_limber is a number or 'auto'
     if isinstance(l_limber, str):
@@ -542,14 +552,14 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
             raise ValueError(f"l_limber must be a number or 'auto', not '{l_limber}'.")
     elif not isinstance(l_limber, numbers.Real):
         raise ValueError(f"l_limber must be a number or 'auto', not {l_limber!r}.")
-    tracers    = [tracer1, tracer2, tracer3]
-    ells       = [L1, L2, L3]
+    if (non_limber_integration_method != 'FKEM') and (l_limber == 'auto' or l_limber > 0):
+        raise ValueError("non_limber_integration_method must be 'FKEM'.")
 
     if chi_min is None:
         #Kernels vanish below their chi_min, but the tracer's chi_min can be large for kernels
         #that are small (yet non-zero) at low chi. So use the smallest one, which is always safe.
         chis    = [t.chi_min for t in tracers if t.chi_min is not None]
-        chi_min = max([min(chis + [np.inf]), (np.min(ells) + 0.5) / _K_ANCHORS[1]])
+        chi_min = max([min(chis + [np.inf]), (np.min(ells) + 0.5) / _K_MAX_LIMBER])
     if chi_max is None:
         chis    = [t.chi_max for t in tracers if t.chi_max is not None]
         if len(chis) == 0:
@@ -582,22 +592,21 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
 
     l_used = l_limber
     if len(order) > 0:
-        if non_limber_integration_method != 'FKEM':
-            raise ValueError("non_limber_integration_method must be 'FKEM'.")
-        Lint = np.stack([L[order] for L in ells])
-        if np.any(np.abs(Lint - np.round(Lint)) > 1e-8) or np.any(Lint < 2):
-            raise ValueError("The non-Limber correction requires integer multipoles >= 2.")
-
         fkem = _FKEMBispectrum(cosmo, tracers, p_of_k_a_lin, fkem_chi_min, fkem_Nchi)
         for i in order:
-            e    = [int(round(L[i])) for L in ells]
+            #Only the triangles that are corrected need integer multipoles
+            e = np.array([L[i] for L in ells])
+            if np.any(np.abs(e - np.round(e)) > 1e-8) or np.any(e < 2):
+                raise ValueError(f"The non-Limber correction requires integer multipoles >= 2, not {tuple(e)}.")
+            e    = [int(round(l)) for l in e]
             corr = fkem.exact(tracers, e) - fkem.limber(tracers, e)
-            done = (l_limber == 'auto') and (np.abs(corr / out[i]) < limber_max_error)
+            done = (l_limber == 'auto') and (np.abs(corr) < limber_max_error * np.abs(out[i]))
             out[i] += corr
             if done:
                 l_used = lmin[i]
                 break
         else:
+            #With 'auto', every triangle was corrected
             if l_limber == 'auto': l_used = np.max(lmin)
 
     if (np.ndim(ell1) == 0) and (np.ndim(ell2) == 0) and (np.ndim(ell3) == 0):
