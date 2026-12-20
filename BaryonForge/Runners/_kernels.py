@@ -315,7 +315,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     fl  = np.empty((nmax, 4))
     nbe = np.empty((nmax, 4), dtype = np.int64)
     nbc = np.empty((nmax, 4), dtype = np.bool_)
-    raw = np.empty((4, nmax))
+    raw = np.empty((3, nmax))
 
     P    = np.empty((3, nmax))
     pair = np.empty(nmax, dtype = np.int64)                                #each polygon's pair (in the halo), each pair's polygon
@@ -623,8 +623,8 @@ def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY
     for i in range(n3 + 1): rb[i] = np.tan(edges[i])
 
     for j in range(np_h):
-        _ring_sums(rho, mr, cum_m, psn[j], ddn[j], iv, rg[j, 0], rg[j, 1], rg[j, 2], 0, 4, n3, res)
-        for k in range(4): out[k, j] += res[k]
+        _ring_sums(rho, mr, cum_m, psn[j], ddn[j], iv, rg[j, 0], rg[j, 1], rg[j, 2], res)
+        for k in range(3): out[k, j] += res[k]
 
         for e in range(4):
             if DX[j, e] != 0.0 or DY[j, e] != 0.0: flux[j, e] = _edge_flux(PX[j], PY[j], e, DX[j, e], DY[j, e], rb, mr, n3)
@@ -678,28 +678,21 @@ def _node_value(cum, k, ix, wM, wz):
 
 
 @njit(nogil = True, cache = True)
-def _ring_sums(rho, mr, cum_m, psi, d, iv, rmin, rin, rmax, k0, k1, n3, res):
+def _ring_sums(rho, mr, cum_m, psi, d, iv, rmin, rin, rmax, res):
     """
-    res[k] = sum_i mr[i, k] f_i, k in [k0, k1), over the rings of radii rho for the polygon of edge normals (psi, d) and radial
-    range (rmin, rin, rmax): the rings inside rin count whole (prefix sums cum_m), the others by their arc fraction. Returns the
-    same sum of table 3 over the first n3 rings only.
+    res[k] = sum_i mr[i, k] f_i, k = 0, 1, 2, over the rings of radii rho for the polygon of edge normals (psi, d) and radial
+    range (rmin, rin, rmax): the rings inside rin count whole (prefix sums cum_m), the others by their arc fraction.
     """
 
     n  = rho.size
     i0 = np.searchsorted(rho, rin, side = 'right')
-    for k in range(k0, k1): res[k] = cum_m[i0, k]
-
-    q3 = cum_m[min(i0, n3), 3]
     i1 = min(np.searchsorted(rho, rmax, side = 'right'), n)
+    for k in range(3): res[k] = cum_m[i0, k]
 
     for i in range(max(i0, np.searchsorted(rho, rmin, side = 'left')), i1):
         f = _arc_fraction(rho[i], psi, d, iv)
-
         if f != 0.0:
-            for k in range(k0, k1): res[k] += mr[i, k] * f
-            if i < n3: q3 += mr[i, 3] * f
-
-    return q3
+            for k in range(3): res[k] += mr[i, k] * f
 
 
 @njit(nogil = True, cache = True)
