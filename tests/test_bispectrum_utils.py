@@ -252,6 +252,9 @@ def test_angular_bispectrum_non_limber(cosmo):
         bfg.utils.angular_bispectrum(cosmo, *trs, 1., 1., 1., Bt, l_limber = 10)
     with pytest.raises(ValueError):
         bfg.utils.angular_bispectrum(cosmo, *trs, 2., 2., 2., Bt, l_limber = 10, non_limber_integration_method = 'exact')
+    for bad in ['Auto', None, [10]]:
+        with pytest.raises(ValueError, match = "l_limber must be a number or 'auto'"):
+            bfg.utils.angular_bispectrum(cosmo, *trs, 2., 2., 2., Bt, l_limber = bad)
     z   = np.linspace(0, 3, 600)
     RSD = ccl.NumberCountsTracer(cosmo, has_rsd = True, dndz = (z, np.exp(-0.5 * ((z - 0.5) / 0.05)**2)), bias = (z, np.ones_like(z)))
     with pytest.raises(ValueError):

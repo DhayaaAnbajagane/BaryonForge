@@ -1,3 +1,4 @@
+import numbers
 import numpy as np
 import pyccl as ccl
 from scipy.fft import fht
@@ -534,6 +535,13 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     """
 
     L1, L2, L3 = _check_triangles(ell1, ell2, ell3)
+
+    #As in pyccl.angular_cl, l_limber is a number or 'auto'
+    if isinstance(l_limber, str):
+        if l_limber != 'auto':
+            raise ValueError(f"l_limber must be a number or 'auto', not '{l_limber}'.")
+    elif not isinstance(l_limber, numbers.Real):
+        raise ValueError(f"l_limber must be a number or 'auto', not {l_limber!r}.")
     tracers    = [tracer1, tracer2, tracer3]
     ells       = [L1, L2, L3]
 
