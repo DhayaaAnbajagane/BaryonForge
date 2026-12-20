@@ -18,7 +18,8 @@ Test index:
     test_displacement_pairs_match_batch: checks the model's pair reader equals its batched readout, in the runner too.
     test_cubic_deposit_weights: checks the cubic deposit's weights (sum 1, exact at pixel centres, bilinear near the poles).
     test_cubic_deposit_keeps_small_scale_power: checks the bilinear deposit smooths a rotated field and the cubic one does not.
-    test_option_validation: checks correction_subpixels (powers of 4), the deposit tied to use_corrections, and removed options.
+    test_option_validation: checks the deposit tied to use_corrections, and removed options.
+    test_edge_flux_line_integral: the cross term's edge flux (_edge_flux) vs a brute-force line integral of a cuspy profile.
 """
 
 import warnings
@@ -511,19 +512,43 @@ def test_option_validation():
     shell  = bfg.LightconeShell(map=np.ones(hp.nside2npix(8)), cosmo=params.copy())
     cat    = bfg.HaloLightConeCatalog([30.0], [10.0], [1e14], [0.3], params.copy())
     make   = lambda **kw: bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=None, verbose=False, **kw)
-    for n, L in ((4, 1), (16, 2), (64, 3), (256, 4)):
-        R = make(correction_subpixels=n)
-        assert R.correction_subpixels == n and R._subpixel_level == L
-    for bad in (0, 1, 2, 8, 12, 32, -16):
-        with pytest.raises(ValueError):
-            make(correction_subpixels=bad)
     assert make()._deposit == 'bilinear'                                   #the whole-pixel transport
     shell_e = bfg.LightconeShell(map=np.ones(hp.nside2npix(8)), cosmo=params.copy(), z_min=0.28, z_max=0.32)
     with pytest.raises(ValueError):                                         #the corrections need a Baryonification2D model
         bfg.BaryonifyShell(cat, shell_e, epsilon_max=4, model=None, verbose=False, use_corrections=True)
-    for removed in ('subpixel_tracers', 'model_correction', 'correction_level', 'correction_cross_level', 'deposit'):
+    for removed in ('subpixel_tracers', 'model_correction', 'correction_level', 'correction_cross_level', 'deposit', 'correction_subpixels'):
         with pytest.raises(TypeError):
             make(**{removed: True})
+
+
+def test_edge_flux_line_integral():
+    #The cross term's mass crossing a pixel edge (_edge_flux: ring-mean densities times the edge's exact length in each ring, along
+    #the edge shifted by half the move) vs a brute-force line integral, for a cuspy profile exp(-r/2)/r and pixels of side 1
+    #within 4 of its centre: within a few percent per edge and one percent in total
+    du, dln, r0 = 0.5, 0.1, 1e-3
+    nlog  = int(np.ceil(np.log(du / dln / r0) / dln))
+    edges = np.concatenate([[0.0], r0 * np.exp(dln * np.arange(nlog + 1))])
+    edges = np.concatenate([edges, edges[-1] + du * np.arange(1, 40)])
+    mr    = np.zeros((edges.size - 1, 4))
+    mr[:, 3] = np.diff(4 * np.pi * (1 - np.exp(-edges / 2)))           #the exact ring masses
+    rng   = np.random.default_rng(0)
+    got, ref = [], []
+    for _ in range(200):
+        c, th = rng.uniform(-4, 4, 2), rng.uniform(0, np.pi / 2)
+        R  = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+        sq = np.array([[0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5], [0.5, -0.5]]) @ R.T + c
+        d  = rng.normal(0, 0.02, 2)
+        for e in range(4):
+            got.append(_kernels._edge_flux(sq[:, 0].copy(), sq[:, 1].copy(), e, d[0], d[1], edges, mr, edges.size - 1))
+            A, B = sq[e] - d / 2, sq[(e + 1) % 4] - d / 2
+            t    = (B - A) / np.linalg.norm(B - A)
+            n    = np.array([t[1], -t[0]]) * np.sign(np.dot([t[1], -t[0]], (A + B) / 2 - c))   #outward
+            x    = A + (np.arange(20000) + 0.5)[:, None] / 20000 * (B - A)
+            r    = np.linalg.norm(x, axis = 1)
+            ref.append(np.dot(n, d) * np.mean(np.exp(-r / 2) / r) * np.linalg.norm(B - A))
+    got, ref = np.array(got), np.array(ref)
+    assert np.sum(np.abs(got - ref)) < 0.01 * np.sum(np.abs(ref))
+    assert np.median(np.abs(got - ref) / np.abs(ref)) < 0.01
 
 
 def test_core_radii_crossover():

@@ -19,6 +19,7 @@ _JRLL     = np.array([2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4], dtype = np.int64)
 _JPLL     = np.array([1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7], dtype = np.int64)
 _NB_X     = np.array([-1, -1, 0, 1, 1, 1, 0, -1], dtype = np.int64) #neighbour offsets (healpy order: SW, W, NW, N, NE, E, SE, S)
 _NB_Y     = np.array([0, 1, 1, 1, 0, -1, -1, -1], dtype = np.int64)
+_EDGE_NB  = np.array([2, 0, 6, 4], dtype = np.int64)   #the neighbour across each pixel edge (hp_corners N-W, W-S, S-E, E-N: NW, SW, SE, NE)
 _NB_FACE  = np.array([[ 8,  9, 10, 11, -1, -1, -1, -1, 10, 11,  8,  9],
                       [ 5,  6,  7,  4,  8,  9, 10, 11,  9, 10, 11,  8],
                       [-1, -1, -1, -1,  5,  6,  7,  4, -1, -1, -1, -1],
@@ -263,25 +264,28 @@ def _moved_pixels(offsets):
 
 
 @njit(nogil = True, cache = True)
-def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, own, Pnp, cum,
-                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, p1h, bounds, count, cubic):
+def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, quad, own, Pnp, cum,
+                      lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, ang, px, py, pz, idx, val, p1h, core, upush,
+                      bounds, count, cubic):
     """
     The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
     (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
     R_ang, chi / R200c xr, R200c^2 R2, map units per table mass unit = pixel area chi^2 q_unit unit, background bk, polar flag):
-    the pixel masses (the polar quadrature `_polar_halo`, or the given Pnp = P0, Pb, P1 of the pair for the other halos) and the
-    deposits of each pair: its pixel (Pb - c_bkg), and the deposit of its pixel by its own offset ((c_bkg - P0 + P1) times the nw
-    weights, nw = 4 for the bilinear deposit, 16 with `cubic`, as the map's transport), with the pixel term folded into the entry
-    of its own pixel. The pair's one-halo pixel mass P1 is written to p1h: its transport by the total offset (-W_tot[P1]) is done
-    once for all halos, with the map's (BaryonifyShell). The cores' motion by the other halos (the cross term) is added by
-    BaryonifyShell at sub-pixel level. The non-zero deposits are written to idx, val (size 1 + nw per pair), and counted in
-    count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads' ranges; not counted for a single range);
+    the pixel masses (the polar quadrature `_polar_halo` of its pairs flagged `quad`, for the polar halos, else the given
+    Pnp = P0, Pb, P1 of the pair) and the deposits of each pair: its pixel (Pb - c_bkg), and the deposit of its pixel by its
+    own offset ((c_bkg - P0 + P1) times the nw weights, nw = 4 for the bilinear deposit, 16 with `cubic`, as the map's
+    transport), with the pixel term folded into the entry of its own pixel. The pair's one-halo pixel mass P1 is written to
+    p1h: its transport by the total offset (-W_tot[P1]) is done once for all halos, with the map's (BaryonifyShell). The cores'
+    motion by the other halos (the cross term), for the pairs core (sorted indices, all in the quadrature), with the other
+    halos' push upush of every pair: the own-moved one-halo mass crossing each edge of a core pixel (`_edge_flux`), moved by
+    the mean push of the pixels on either side, from the upwind pixel (none from a pixel outside the core, whose one-halo mass
+    the other halos do not push); each edge once. The non-zero deposits are written to idx, val (size 1 + nw per pair, 5 more
+    per core pair), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads' ranges; not counted for a single range);
     returns their number.
     """
 
     n    = pix.size
     nh   = hseg.size - 1
-    nx   = lnxg.size
     inv  = (bounds.size - 1) / (12 * nside * nside)
     x0   = np.exp(lnxg[0])
     lnx0 = lnxg[0]
@@ -289,8 +293,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     vec  = np.empty((n, 3))
 
     res = np.empty(4)
-    qx  = np.empty(4)
-    qy  = np.empty(4)
+    nb  = np.empty(8, dtype = np.int64)
     iv  = np.empty((8, 2))
     cp  = np.empty(16, dtype = np.int64)
 
@@ -304,27 +307,44 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     for h in range(nh): nmax = max(nmax, hseg[h + 1] - hseg[h])
     psn = np.empty((nmax, 4))
     ddn = np.empty((nmax, 4))
-    dsn = np.empty((nmax, 4))
-    rg  = np.empty((nmax, 6))
-    PX  = np.empty((nmax, 4))
-    PY  = np.empty((nmax, 4))
+    rg  = np.empty((nmax, 3))
+    PX  = np.empty((nmax, 4))                                              #the polygons (a halo's pairs in the quadrature): corners in the
+    PY  = np.empty((nmax, 4))                                              #gnomonic plane, the move of the matter at each edge,
+    DX  = np.empty((nmax, 4))                                              #the mass crossing it, the pixel across it and if
+    DY  = np.empty((nmax, 4))                                              #that pixel is in the core
+    fl  = np.empty((nmax, 4))
+    nbe = np.empty((nmax, 4), dtype = np.int64)
+    nbc = np.empty((nmax, 4), dtype = np.bool_)
+    raw = np.empty((4, nmax))
 
-    DX  = np.empty(nmax)
-    DY  = np.empty(nmax)
-    raw = np.empty((5, nmax))
-    P   = np.empty((5, nmax))
+    P    = np.empty((3, nmax))
+    pair = np.empty(nmax, dtype = np.int64)                                #each polygon's pair (in the halo), each pair's polygon
+    poly = np.empty(nmax, dtype = np.int64)                                #(-1: not in the quadrature)
+    gu   = np.empty((n, 2))                                                #the pairs' push in their halo's gnomonic plane
+    isc  = np.zeros(n, dtype = np.bool_)
+    for c in range(core.size): isc[core[c]] = True
+    cseg = np.searchsorted(core, hseg)                                     #halo h's core pairs: core[cseg[h]:cseg[h + 1]]
 
-    #The corners of the chunk's pixels, once per pixel (pairs of neighbouring halos share pixels): a hash of the pixels
-    ucrn, uid = _chunk_corners(nside, pix)
+    #The corners of the quadrature's pixels, once per pixel (pairs of neighbouring halos share pixels): a hash of the pixels;
+    #je counts the quadrature's pairs of the previous halos (their index in uid)
+    ucrn, uid = _chunk_corners(nside, pix[quad])
+    je        = 0
 
     for j in range(n): vec[j, 0], vec[j, 1], vec[j, 2] = px[j], py[j], pz[j]   #the pixel centres (_pair_vectors)
 
     for h in range(nh):
         a, b = hseg[h], hseg[h + 1]
         m    = b - a
+        ne   = 0
 
-        if polar[h]:
-            #Pixel corners and offsets in the halo's gnomonic plane, the polar quadrature
+        for jj in range(m):
+            poly[jj] = -1
+            if quad[a + jj]: poly[jj] = ne; pair[ne] = jj; ne += 1
+            if not (polar[h] and quad[a + jj]):
+                for k in range(3): P[k, jj] = Pnp[k, a + jj]
+
+        if ne > 0:
+            #The quadrature's pixel corners in the halo's gnomonic plane, the polar quadrature
             hv = hvec[h]
 
             if abs(hv[2]) < 0.9: rx, ry, rz = 0.0, 0.0, 1.0
@@ -336,33 +356,54 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
             e2[0], e2[1], e2[2] = hv[1]*e1[2] - hv[2]*e1[1], hv[2]*e1[0] - hv[0]*e1[2], hv[0]*e1[1] - hv[1]*e1[0]
             rmax = 0.0
 
-            for jj in range(m):
-                j    = a + jj
-                crn  = ucrn[uid[j]]
+            for i in range(ne):
+                crn  = ucrn[uid[je + i]]
                 cmax = 0.0
 
                 for k in range(4):
-                    cv        = crn[k, 0]*hv[0] + crn[k, 1]*hv[1] + crn[k, 2]*hv[2]
-                    PX[jj, k] = (crn[k, 0]*e1[0] + crn[k, 1]*e1[1] + crn[k, 2]*e1[2]) / cv
-                    PY[jj, k] = (crn[k, 0]*e2[0] + crn[k, 1]*e2[1] + crn[k, 2]*e2[2]) / cv
-                    cmax      = max(cmax, np.hypot(PX[jj, k], PY[jj, k]))
+                    cv       = crn[k, 0]*hv[0] + crn[k, 1]*hv[1] + crn[k, 2]*hv[2]
+                    PX[i, k] = (crn[k, 0]*e1[0] + crn[k, 1]*e1[1] + crn[k, 2]*e1[2]) / cv
+                    PY[i, k] = (crn[k, 0]*e2[0] + crn[k, 1]*e2[1] + crn[k, 2]*e2[2]) / cv
+                    cmax     = max(cmax, np.hypot(PX[i, k], PY[i, k]))
 
-                DX[jj], DY[jj] = 0.0, 0.0                                  #no translation (the polar quadrature's pixel masses only)
-                rmax   = max(rmax, np.arctan(cmax))
+                DX[i, :], DY[i, :] = 0.0, 0.0
+                rmax = max(rmax, np.arctan(cmax))
+            je += ne
 
-            raw[:, :m] = 0.0
+            #The cross term: the pairs' push in the gnomonic plane (the projection's derivative at the pixel centre), if the halo
+            #has a core pair; the move at each edge of a core pixel: the mean of the two pixels' (each edge once: between two
+            #core pixels, by the one with the lower pixel index)
+            if cseg[h + 1] > cseg[h]:
+                for j in range(a, b):
+                    cv = vec[j, 0]*hv[0] + vec[j, 1]*hv[1] + vec[j, 2]*hv[2]
+                    X  = (vec[j, 0]*e1[0] + vec[j, 1]*e1[1] + vec[j, 2]*e1[2]) / cv
+                    Y  = (vec[j, 0]*e2[0] + vec[j, 1]*e2[1] + vec[j, 2]*e2[2]) / cv
+                    uh = upush[j, 0]*hv[0] + upush[j, 1]*hv[1] + upush[j, 2]*hv[2]
+                    gu[j, 0] = (upush[j, 0]*e1[0] + upush[j, 1]*e1[1] + upush[j, 2]*e1[2] - X * uh) / cv
+                    gu[j, 1] = (upush[j, 0]*e2[0] + upush[j, 1]*e2[1] + upush[j, 2]*e2[2] - Y * uh) / cv
+
+            for c in range(cseg[h], cseg[h + 1]):
+                j, i = core[c], poly[core[c] - a]
+                hp_neighbours(nside, pix[j], nb)
+
+                for e in range(4):
+                    q         = nb[_EDGE_NB[e]]
+                    jq        = _seg_find(pix, a, b, q)
+                    nbe[i, e] = q
+                    nbc[i, e] = jq >= 0 and isc[jq]
+                    if nbc[i, e] and q < pix[j]: continue                  #(counted by the other core pixel)
+                    if jq < 0: DX[i, e], DY[i, e] = gu[j, 0], gu[j, 1]
+                    else:      DX[i, e], DY[i, e] = 0.5 * (gu[j, 0] + gu[jq, 0]), 0.5 * (gu[j, 1] + gu[jq, 1])
+
+            raw[:, :ne] = 0.0
+            fl[:ne]     = 0.0
             _polar_halo(du, dln, R_ang[h], rmax + du, cum, _axis_weight(lnMg, lnM[h]), _axis_weight(zg, zc[h]), x0, lnx0, dlx, xr[h], R2[h],
-                        PX[:m], PY[:m], DX[:m], DY[:m], raw[:, :m], psn, ddn, dsn, rg, iv, res, qx, qy, 0.0)
+                        PX[:ne], PY[:ne], DX[:ne], DY[:ne], raw[:, :ne], fl, psn, ddn, rg, iv, res)
 
-            for jj in range(m):
-                P[0, jj] = (raw[0, jj] + bk[h]) * q_unit
-                P[1, jj] = (raw[1, jj] + bk[h]) * q_unit
-                P[2, jj] = raw[2, jj] * q_unit
-                P[3, jj] = raw[3, jj] * q_unit
-                P[4, jj] = (raw[3, jj] + raw[4, jj]) * q_unit
-        else:
-            for jj in range(m):
-                for k in range(3): P[k, jj] = Pnp[k, a + jj]
+            for i in range(ne if polar[h] else 0):                         #(the pixel masses of the polar halos)
+                P[0, pair[i]] = (raw[0, i] + bk[h]) * q_unit
+                P[1, pair[i]] = (raw[1, i] + bk[h]) * q_unit
+                P[2, pair[i]] = raw[2, i] * q_unit
 
         nd0 = nd
 
@@ -380,122 +421,24 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
                 if v != 0.0: idx[nd] = cp[q]; val[nd] = v; nd += 1
             if v0 != 0.0: idx[nd] = pix[j]; val[nd] = v0; nd += 1
 
+        #the cross term of the core pairs: the mass crossing each edge, into (or, from a core pixel, out of) the edge neighbour
+        for c in range(cseg[h], cseg[h + 1]):
+            j, i = core[c], poly[core[c] - a]
+            out  = 0.0
+
+            for e in range(4):
+                f = fl[i, e] * q_unit
+                if f < 0.0 and not nbc[i, e]: f = 0.0                       #(no inflow from outside the core)
+                if f != 0.0:
+                    idx[nd] = nbe[i, e]; val[nd] = f; nd += 1
+                    out    += f
+            if out != 0.0: idx[nd] = pix[j]; val[nd] = -out; nd += 1
+
         #the halo's deposits counted in the threads' ranges (after they are written: counting inside the writes slows the kernel)
         if bounds.size > 2:
             for q in range(nd0, nd): count[_bucket_of(idx[q], bounds, bounds.size - 1, inv) + 1] += 1
 
     return nd
-
-
-@njit(nogil = True, cache = True)
-def _subpixel_children(nside, level, pix, sel, cx, cy, cz, cring):
-    """The 4^level children of the pixels pix[sel] (RING), each pixel's children contiguous: their RING index at nside 2^level (cring)
-    and centre unit vector (cx, cy, cz)."""
-
-    n2 = 1 << level
-    nf = nside * n2
-    k  = 0
-
-    for j in sel:
-        ix, iy, f = _ring2xyf(nside, pix[j])
-        for a in range(n2):
-            for b in range(n2):
-                c        = _xyf2ring(nf, ix * n2 + a, iy * n2 + b, f)
-                cring[k] = c
-                cx[k], cy[k], cz[k] = hp_pix2vec(nf, c)
-                k += 1
-
-
-@njit(nogil = True, cache = True)
-def _subpixel_masses(nf, cring, hc, tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit, out):
-    """The one-halo mass of each child (RING cring at nf, of halo hc): the log-profile table (as _table_at_centres) at the centres of its
-    4 x 4 sub-pixels (nside 4 nf), averaged, times unit[h]."""
-
-    d4 = 1.0 / (4 * nf)                                                   #a sub-pixel's width in face coordinates
-
-    for n in range(cring.size):
-        h          = hc[n]
-        ix, iy, f  = _ring2xyf(nf, cring[n])
-        i0, i1, f0 = _axis_weight(lnMg, lnM[h])
-        j0, j1, f1 = _axis_weight(zg, zc[h])
-        s          = 0.0
-
-        for a in range(4):
-            for b in range(4):
-                x, y, z    = _xyf2vec((4 * ix + a + 0.5) * d4, (4 * iy + b + 0.5) * d4, f, True)
-                cg         = min(max(x * vec[h, 0] + y * vec[h, 1] + z * vec[h, 2], -1.0), 1.0)
-                k0, k1, f2 = _axis_weight(lnxg, np.log(max(np.arccos(cg) * xr[h], 1e-3)))
-                v  = ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +
-                      f0 * ((1 - f1) * ((1 - f2) * tab[i1, j0, k0] + f2 * tab[i1, j0, k1]) + f1 * ((1 - f2) * tab[i1, j1, k0] + f2 * tab[i1, j1, k1])))
-                s += np.exp(v)
-
-        out[n] = s / 16 * unit[h]
-
-
-@njit(nogil = True, cache = True)
-def _subpixel_deposits(nside, level, cring, cx, cy, cz, own, u, m, rt0, rt1, rt2, rt3, idx, val, cubic):
-    """The sub-pixel cross term's deposits: + each child's mass m deposited at the children's NSIDE (_deposit_weights, ring tables rt*
-    of nside 2^level) with its own offset + u, - with its own offset; each into the parent pixel (RING, nside) of the landing pixel.
-    Bilinear: 8 entries per child. With `cubic`: the two deposits' 2 x 16 entries combined per parent pixel (at most 32, usually a few),
-    zeros dropped. Returns the number of entries written to idx, val."""
-
-    n2     = 1 << level
-    nf     = nside * n2
-    cp, cw = np.empty(16, dtype = np.int64), np.empty(16)
-    tp, tw = np.empty(16, dtype = np.int64), np.empty(16)
-    up, uv = np.empty(32, dtype = np.int64), np.empty(32)
-    off    = np.empty(3)
-    k      = 0
-
-    for n in range(cring.size):
-        if not cubic:
-            for t in range(2):
-                sgn = 1.0 if t == 0 else -1.0
-                for d in range(3): off[d] = own[n, d] + (u[n, d] if t == 0 else 0.0)
-
-                _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], off, rt0, rt1, rt2, rt3, cp, cw, False)
-                for q in range(4):
-                    gx, gy, gf = _ring2xyf(nf, cp[q])
-                    idx[k]     = _xyf2ring(nside, gx // n2, gy // n2, gf)
-                    val[k]     = sgn * m[n] * cw[q]
-                    k += 1
-            continue
-
-        #cubic: the deposits with (cp, cw) and without (tp, tw) the other halos' push u, then per parent pixel
-        for d in range(3): off[d] = own[n, d] + u[n, d]
-        _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], off, rt0, rt1, rt2, rt3, cp, cw, True)
-        _deposit_weights(nf, cring[n], cx[n], cy[n], cz[n], own[n], rt0, rt1, rt2, rt3, tp, tw, True)
-
-        same = True
-        for q in range(16):
-            if cp[q] != tp[q]:
-                same = False
-                break
-
-        nu = 0
-        for t in range(1 if same else 2):
-            for q in range(16):
-                if same:  v = m[n] * (cw[q] - tw[q]); c = cp[q]
-                elif t == 0: v = m[n] * cw[q];        c = cp[q]
-                else:        v = -m[n] * tw[q];       c = tp[q]
-                if v == 0.0: continue
-
-                gx, gy, gf = _ring2xyf(nf, c)
-                par        = _xyf2ring(nside, gx // n2, gy // n2, gf)
-                f          = -1
-                for e in range(nu):
-                    if up[e] == par:
-                        f = e
-                        break
-                if f >= 0: uv[f] += v
-                else:
-                    up[nu] = par; uv[nu] = v; nu += 1
-
-        for e in range(nu):
-            if uv[e] != 0.0:
-                idx[k] = up[e]; val[k] = uv[e]; k += 1
-
-    return k
 
 
 @njit(nogil = True, cache = True)
@@ -544,8 +487,8 @@ def _cell_neighbours(pos, reach, order, cstart, cell, dims, j0, j1, count, out, 
 
 @njit(nogil = True, cache = True)
 def _table_at_centres(tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit, hidx, x, y, z, out):
-    """exp of the log-profile table tab (on lnMg, zg, lnxg) at each pixel centre (x, y, z) of halo hidx (trilinear, clamped,
-    as BaryonifyShell._trilinear), times the halo's unit: the pixel-centre value of pixel_average at level 0."""
+    """exp of the log-profile table tab (on lnMg, zg, lnxg) at each pixel centre (x, y, z) of halo hidx (trilinear in
+    (log M, z, log x) on the regular grids, clamped), times the halo's unit."""
 
     for n in range(x.size):
         h  = hidx[n]
@@ -562,8 +505,8 @@ def _table_at_centres(tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit, hidx, x, y, z
 
 @njit(nogil = True, cache = True)
 def _table_at_x(tab, lnMg, zg, lnxg, lnM, zc, lx, out):
-    """exp of the log table tab (on lnMg, zg, lnxg) at (lnM[n], zc[n], lx) for every n (trilinear, clamped, as
-    BaryonifyShell._trilinear): eg. the background of each halo's tables (lx at the largest radius)."""
+    """exp of the log table tab (on lnMg, zg, lnxg) at (lnM[n], zc[n], lx) for every n (trilinear on the regular
+    grids, clamped): eg. the background of each halo's tables (lx at the largest radius)."""
 
     k0, k1, f2 = _axis_weight(lnxg, lx)
 
@@ -581,13 +524,14 @@ def _table_at_x(tab, lnMg, zg, lnxg, lnM, zc, lx, out):
 
 
 @njit(nogil = True, cache = True)
-def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY, out, psn, ddn, dsn, rg, iv, res, qx, qy, ctol):
+def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY, DX, DY, out, flux, psn, ddn, rg, iv, res):
     """
     The polar quadrature of one halo: its rings (log-spaced from 1e-3 R200c until du apart, then uniform, to rmax) with masses
     from the enclosed-mass tables cum (4, M, z, x; on log x from x0, spacing dlx) at the halo's mass and second coordinate
     (bilinear weights wM, wz: lower node, upper node, fraction), and out[k, j] += the masses of its pairs j (pixel
-    corners PX[j], PY[j], offsets DX[j], DY[j] in its gnomonic plane). psn, ddn, dsn, rg, iv, res, qx, qy: work arrays. The
-    translation is skipped for pixels holding less than ctol of the halo's transported one-halo mass.
+    corners PX[j], PY[j] in its gnomonic plane). For each edge e with a move (DX[j, e], DY[j, e]) != 0 of the matter at it:
+    flux[j, e] = the mass of table 3 crossing it outward (`_edge_flux`). psn, ddn, rg, iv, res: work
+    arrays.
     """
 
     #Ring edges: log-spaced from 1e-3 R200c until a quarter pixel apart (by multiplication), then uniform
@@ -610,24 +554,24 @@ def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY
         edges = np.empty(nuni)
         for i in range(nuni): edges[i] = i * du
 
-    #Each pair's pixel (and pixel shifted by -u'): edge normals and radial range about the halo
+    #Each pair's pixel: edge normals and radial range about the halo
     np_h = PX.shape[0]
 
-    #(the shifted pixel's geometry only for the pixels that get the translation, below)
     for j in range(np_h):
         _poly_normals(PX[j], PY[j], psn[j], ddn[j])
         rg[j, 0], rg[j, 1], rg[j, 2] = _poly_range(PX[j], PY[j], ddn[j])
 
     #Ring radii in the gnomonic plane; the rings inside every pixel's inscribed circle (or nearer than its distance) are only
-    #counted whole, so their masses are only needed through the prefix sums, which are the enclosed masses at the edges. A
-    #shifted pixel's distance and inscribed radius are at most |u'| less than the pixel's
+    #counted whole, so their masses are only needed through the prefix sums, which are the enclosed masses at the edges (and
+    #the ring holding that radius, for the edge fluxes). A translated edge's distance is at most |u'| less than the pixel's
     nr  = edges.size - 1
     rho = np.empty(nr)
     for i in range(nr): rho[i] = _tan_small(np.sqrt(edges[i] * edges[i + 1]) if edges[i] > 0 else 0.5 * edges[i + 1])
 
     rneed = 1e300
-    for j in range(np_h): rneed = min(rneed, max(rg[j, 0], rg[j, 1]) - np.hypot(DX[j], DY[j]))
-    ilo   = np.searchsorted(rho, rneed, side = 'right') if np_h > 0 else nr
+    for j in range(np_h):
+        for e in range(4): rneed = min(rneed, max(rg[j, 0], rg[j, 1]) - np.hypot(DX[j, e], DY[j, e]))
+    ilo   = max(np.searchsorted(rho, rneed, side = 'right') - 1, 0) if np_h > 0 else nr
     cum_m = np.zeros((nr + 1, 4))
     mr    = np.zeros((nr, 4))
     nx    = cum.shape[3]
@@ -646,34 +590,61 @@ def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY
     for i in range(ilo, nr):
         for k in range(4): mr[i, k] = cum_m[i + 1, k] - cum_m[i, k]
 
-    #The translation only needs the rings holding the one-halo mass (it is truncated within a few R200c): those up to
-    #where the remaining |mass| of table 3 is below 1e-7 of its total
+    #The edge fluxes only need the rings holding the one-halo mass (it is truncated within a few R200c): those up to where the
+    #remaining |mass| of table 3 is below 1e-7 of its total; their edges' radii in the gnomonic plane
     n3, tail, tot3 = nr, 0.0, abs(cum_m[nr, 3]) if nr > 0 else 0.0
     for i in range(ilo, nr): tot3 = max(tot3, abs(cum_m[i + 1, 3]))
 
     while n3 > ilo and tail + abs(mr[n3 - 1, 3]) < 1e-7 * tot3:
         tail += abs(mr[n3 - 1, 3])
         n3   -= 1
-    rho3 = rho[:n3]
+
+    rb = np.empty(n3 + 1)
+    for i in range(n3 + 1): rb[i] = np.tan(edges[i])
 
     for j in range(np_h):
-        q3 = _ring_sums(rho, mr, cum_m, psn[j], ddn[j], iv, rg[j, 0], rg[j, 1], rg[j, 2], 0, 4, n3, res)
+        _ring_sums(rho, mr, cum_m, psn[j], ddn[j], iv, rg[j, 0], rg[j, 1], rg[j, 2], 0, 4, n3, res)
         for k in range(4): out[k, j] += res[k]
 
-        #The translation by u': the same edges, each moved along its normal by n.u' (not for pixels with a negligible share of
-        #the one-halo mass)
-        if DX[j] == 0.0 and DY[j] == 0.0: continue
-        if abs(res[3]) < ctol * tot3: continue
-
         for e in range(4):
-            qx[e]     = PX[j, e] - DX[j]
-            qy[e]     = PY[j, e] - DY[j]
-            dsn[j, e] = ddn[j, e] - _edge_shift(PX[j], PY[j], e, DX[j], DY[j])
+            if DX[j, e] != 0.0 or DY[j, e] != 0.0: flux[j, e] = _edge_flux(PX[j], PY[j], e, DX[j, e], DY[j, e], rb, mr, n3)
 
-        rg[j, 3], rg[j, 4], rg[j, 5] = _poly_range(qx, qy, dsn[j])
-        if n3 == 0 or (rg[j, 0] > rho3[n3 - 1] and rg[j, 3] > rho3[n3 - 1]): continue
-        _ring_sums(rho3, mr, cum_m, psn[j], dsn[j], iv, rg[j, 3], rg[j, 4], rg[j, 5], 3, 4, n3, res)
-        out[4, j] += res[3] - q3
+
+@njit(nogil = True, cache = True)
+def _edge_flux(px, py, e, dx, dy, rb, mr, n3):
+    """
+    The mass of table 3 crossing the edge e of the convex quadrilateral (px, py) outward (negative: inward) when the matter at
+    the edge moves by d = (dx, dy): (n_e . d) times the line integral of the surface density along the edge shifted by -d/2
+    (the middle of the strip that crosses it; second order in d). The density is each ring's mean (mass mr[i, 3] over its area,
+    rings i < n3 between the gnomonic radii rb[i], rb[i + 1]), and the line integral is exact for it: each ring times the
+    edge's length inside it.
+    """
+
+    un = _edge_shift(px, py, e, dx, dy)
+    if un == 0.0: return 0.0
+
+    ax, ay = px[e] - 0.5 * dx, py[e] - 0.5 * dy
+    bx, by = px[(e + 1) % 4] - 0.5 * dx, py[(e + 1) % 4] - 0.5 * dy
+    L      = max(np.hypot(bx - ax, by - ay), 1e-300)
+    tx, ty = (bx - ax) / L, (by - ay) / L
+    s0     = tx * ax + ty * ay                                             #the edge's ends along it, from the foot of the
+    s1     = s0 + L                                                        #perpendicular from the halo centre
+    d2     = max(ax * ax + ay * ay - s0 * s0, 0.0)                         #squared distance of the edge's line
+
+    rmin = np.sqrt(d2 + (0.0 if s0 <= 0.0 <= s1 else min(s0 * s0, s1 * s1)))
+    rmax = np.sqrt(max(ax * ax + ay * ay, bx * bx + by * by))
+    i0   = max(np.searchsorted(rb, rmin, side = 'right') - 1, 0)
+    i1   = min(np.searchsorted(rb, rmax, side = 'left'), n3)
+    I    = 0.0
+
+    for i in range(i0, i1):
+        ra2, rb2 = rb[i] * rb[i], rb[i + 1] * rb[i + 1]
+        if rb2 <= d2: continue
+        sa, sb = np.sqrt(max(ra2 - d2, 0.0)), np.sqrt(rb2 - d2)            #the ring along the line: |s| in [sa, sb]
+        ln     = max(min(s1, sb) - max(s0, sa), 0.0) + max(min(s1, -sa) - max(s0, -sb), 0.0)
+        I     += mr[i, 3] * ln / (np.pi * (rb2 - ra2))
+
+    return un * I
 
 
 @njit(nogil = True, cache = True, inline = 'always')
@@ -890,7 +861,7 @@ def _unique_pixels(pix):
 
 @njit(nogil = True, cache = True)
 def _axis_weight(g, x):
-    """Lower node and weight of x on the regular grid g, clamped (as BaryonifyShell._trilinear)."""
+    """Lower node and weight of x on the regular grid g, clamped."""
 
     step = g[1] - g[0]
     t    = 0.0 if step == 0 else min(max((x - g[0]) / step, 0.0), g.size - 1 - 1e-9)
@@ -1529,13 +1500,12 @@ def _precompile():
             (_discs,             (i8, f2, f1, i1, i8, i1, i1, f1, i1)),
             (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
             (_pix_vectors,       (i8, i1, f1, f1, f1)),
-            (_subpixel_deposits, (i8, i8, i1, f1, f1, f1, f2, f2, f1, i1, i1, f1, i1, i1, f1, b)),
             (_map_weights_cubic, (i8, i1, f2, i1, i1, f1, i1, i2, f2)),
             (_moved_pixels,      (f2,)),
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
             (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
-            (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, f2, f2, f4, f1, f1, f1, f, f, f, f,
-                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, f1, i1, i1, b))]
+            (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, b1, f2, f2, f4, f1, f1, f1, f, f, f, f,
+                                  i1, i1, f1, i1, f1, f1, f1, f1, i1, f1, f1, i1, f2, i1, i1, b))]
 
     for fn, s in sigs:
         try: fn.compile(s)

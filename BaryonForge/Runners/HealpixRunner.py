@@ -16,7 +16,7 @@ from ._chunks import (_add_at, _add_rows_at, _adder, _row_adder, _bucket_entries
                       _all_close_to_zero, _nonzero, _sum, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_pair_geometry, _unit_vector_shift, _split_moved, _table_at_centres, regrid_pixels_hpix,
                        _correction_pairs, hp_ring_tables, _discs, _pair_vectors, _pix_vectors,
-                       _cell_neighbours, _table_at_x, _subpixel_children, _subpixel_masses, _subpixel_deposits,
+                       _cell_neighbours, _table_at_x,
                        _map_weights_cubic)
 
 
@@ -24,7 +24,8 @@ __all__ = ['DefaultRunner', 'BaryonifyShell', 'PaintProfilesShell', 'PaintProfil
            'regrid_pixels_hpix']
 
 
-_POLAR_MAX_SIZE = 4    #Halos with R200c below this many pixels get the model correction's polar quadrature
+_POLAR_MAX_SIZE = 4    #Halos with R200c below this many pixels get the model correction's polar quadrature (pixel masses)
+_CORE_SAMPLES   = 2    #The others: in their cores, their profiles averaged over the 4^_CORE_SAMPLES children of each pixel
 _RING_DU        = 0.5  #Its rings: log-spaced (dln r = _RING_DLN) from 1e-3 R200c until this many pixels apart, then uniform
 _RING_DLN       = 0.1
 _PAIR_MARGIN    = 1.0  #The correction's pairs extend this many pixels beyond the cutout (a pixel crossing its edge is within it)
@@ -336,8 +337,8 @@ class BaryonifyShell(DefaultRunner):
         its longitude on each; bilinear near the poles), which moves the mass by central differences, without the bilinear
         smoothing (an error of order f^2 k^4); the correction uses the same deposit. Validated against 3D baryonification of
         a simulation, the result converges with NSIDE at fixed ell. The cubic deposit is not used without the corrections:
-        it sharpens the unresolved halo cores, which only the correction removes. It costs about 5.5x (NSIDE 1024) to 9x
-        (NSIDE 2048) the time of the whole-pixel transport, growing with the number of pixels in each halo's cutout.
+        it sharpens the unresolved halo cores, which only the correction removes. It costs about 5x (NSIDE 1024) to 8x
+        (NSIDE 4096) the time of the whole-pixel transport, growing with the number of pixels in each halo's cutout.
 
         The correction uses the halo's model profiles, whose exact transport is known: the projected DMO profile moved by
         the 2D displacement is the projected DMB profile. With P the model's pixel masses (map units), b the map's mean per
@@ -352,12 +353,14 @@ class BaryonifyShell(DefaultRunner):
         the whole-pixel transport of the halo's model by its exact one. The uniform background's whole-pixel transport is
         removed once, with the total offsets, rather than once per halo: it is not linear in the offset (its numerical
         diffusion goes as |o|), so the per-halo terms would overcount it where offsets of overlapping halos cancel.
-        The cross term X_h is the error of moving the halo's compact one-halo profile by the OTHER halos' displacement,
-        u = o - o_h: the pixels within the halo's core radius are split into sub-pixel children
-        (`correction_subpixels`), each moved by the halo's own offset with and without u, and the difference is
-        deposited at the children's resolution and summed into the pixels, minus [W_o - W_{o_h}] of the one-halo pixel
-        masses (what the map's transport did to them). u is the sum of the 2D displacements of all the other halos whose
-        cutouts cover the pixel. Each is the average push over the whole column, so u is right for
+        The cross term X_h is the motion of the halo's compact one-halo profile by the OTHER halos' displacement,
+        u = o - o_h (the map's transport does not move the one-halo pixel masses S): the halo's own-moved one-halo mass
+        within its core radius moves with u, as the mass crossing each edge of its core pixels, the line integral of its
+        surface density along the edge (from the polar quadrature's exact ring masses) times the component of u across it
+        (the mean of the u of the pixels on either side), along the edge shifted by half that move (second order in u).
+        The mass comes from the upwind pixel, and none from a pixel outside the core, whose one-halo mass the other halos
+        do not push. It conserves mass and has no sub-pixel resolution parameter. u is the sum of the 2D displacements of
+        all the other halos whose cutouts cover the pixel. Each is the average push over the whole column, so u is right for
         projected statistics on average, though not pair by pair (a shell carries no line-of-sight positions within it):
         a core far from a halo along the line of sight is pushed when it should not be, and a close 3D neighbour less than
         its true push. Validated against 3D baryonification of a simulation, this additive cross term converges with
@@ -371,19 +374,16 @@ class BaryonifyShell(DefaultRunner):
         With extra halo properties (a model tabulated with `other_params`), the correction is an average over the halos of
         each mass and redshift: its tables use the median of each property over the catalog's halos near each (mass,
         redshift) node, while the transport uses each halo's own values (a warning says so).
-        Pixel masses of halos smaller than 4 pixels (R200c) are exact integrals over rings about the halo: each ring (radii
+        Pixel masses of halos smaller than 4 pixels (R200c) are integrals over rings about the halo: each ring (radii
         log-spaced in the core, then half a pixel apart) carries its exact mass from the tabulated enclosed masses, times the
-        fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane. This resolves the transport within the pixel
-        holding such a halo at any resolution. Larger halos use `correction_subpixels` sub-pixel samples per pixel within
-        their core radius, and the pixel-centre value beyond.
+        fraction of its circle inside the pixel, computed exactly in the halo's gnomonic plane. This resolves the transport
+        within the pixel holding such a halo at any resolution, and conserves its mass exactly. Larger halos spread their
+        mass over many pixels, where the rings' split among pixels is too coarse (about 3 percent per pixel): their pixel
+        masses are the profiles averaged over 16 sub-pixel samples within the core radius, and at the pixel centre beyond.
+        The cross term's edge integrals use the rings for all halos.
         The model must be a `Baryonification2D`, with a DMO profile that has a one-halo `DarkMatter` component (for
         the cross term), and the shell edges are needed (to convert model masses to map units with the shell's mean
         density).
-    correction_subpixels : int, optional
-        The number of sub-pixels each pixel is split into by the corrections (the own term's samples within the cores of
-        halos larger than 4 pixels, and the cross term's children): a power of 4 (4, 16, 64, ...; HEALPix splits a pixel
-        into 4^L children). Both terms vanish as the resolution increases. Default 16 (64 changes the baryonic suppression
-        of the power spectrum by less than 0.01 percentage points on simulated shells at NSIDE 4096).
 
     Methods
     -------
@@ -394,18 +394,12 @@ class BaryonifyShell(DefaultRunner):
 
     def __init__(self, HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity = False,
                  mass_def = None, include_pixel_size = False, verbose = True, n_jobs = 1,
-                 *, use_corrections = False, correction_subpixels = 16):
-        n, L = int(correction_subpixels), 0
-        while (n > 1) and (n % 4 == 0): n, L = n // 4, L + 1
-        if (n != 1) or (L < 1) or (correction_subpixels != 4**L):
-            raise ValueError(f"correction_subpixels must be a power of 4 (4, 16, 64, 256, ...), but got {correction_subpixels!r}.")
+                 *, use_corrections = False):
         super().__init__(HaloLightConeCatalog, LightconeShell, epsilon_max, model, use_ellipticity,
                          mass_def, include_pixel_size, verbose, n_jobs)
 
-        self.use_corrections      = use_corrections
-        self.correction_subpixels = 4**L
-        self._subpixel_level      = L                                         #correction_subpixels = 4^L children per pixel
-        self._deposit             = 'cubic' if use_corrections else 'bilinear'  #the map's deposit (the correction uses the same)
+        self.use_corrections = use_corrections
+        self._deposit        = 'cubic' if use_corrections else 'bilinear'      #the map's deposit (the correction uses the same)
 
         if use_corrections:
             if getattr(LightconeShell, 'z_min', None) is None:
@@ -493,7 +487,6 @@ class BaryonifyShell(DefaultRunner):
             c_R    = H['R'] / H['a']                                                           #Comoving R200c
             c_chi  = H['D'] / H['a']                                                           #Comoving distance
             c_area = 4*np.pi / orig_map.size                                                   #Pixel solid angle
-            c_lvl  = self._subpixel_level
             c_bkg  = _sum(orig_map, n_threads) / orig_map.size                                 #Uniform background per pixel (map mean)
 
 
@@ -567,20 +560,6 @@ class BaryonifyShell(DefaultRunner):
 
             c_cum_arr = np.ascontiguousarray(np.stack(c_cum))
 
-            def pixel_average(pix, hidx, lvl, k):
-                #Pixel average of table k over the 4^lvl children of each pixel (lvl = 0: the pixel centre)
-                n_ch  = 4**lvl
-                child = (hp.ring2nest(NSIDE, pix)[:, None] * n_ch + np.arange(n_ch)[None, :]).ravel()
-                cv    = np.stack(hp.pix2vec(NSIDE * 2**lvl, child, nest = True), axis = 1)
-                hs    = np.repeat(hidx, n_ch)
-
-                cosg  = np.einsum('ij,ij->i', cv, H['vec'][hs])
-
-                xs   = np.arccos(np.clip(cosg, -1, 1)) * c_chi[hs] / c_R[hs]
-                pts  = [np.log(H['M'][hs]), c_zc[hs], np.log(np.clip(xs, 1e-3, None))]
-                unit = c_area * c_chi[hidx]**2 * q_unit
-                return np.exp(self._trilinear(tabs[k], (lnMg, zg, lnxg), pts)).reshape(pix.size, n_ch).mean(axis = 1) * unit
-
             c_pixsize = np.sqrt(c_area)
 
             #The correction's pairs extend 1.5 pixels beyond the cutout: the displacement applied at its edge (small but
@@ -588,16 +567,15 @@ class BaryonifyShell(DefaultRunner):
             #own offset is zero, as in the applied transport.
             H_corr = dict(H); H_corr['radius'] = H['radius'] + _PAIR_MARGIN * c_pixsize
 
-            #Per halo: the background b of its tables (their value at the largest radius) per pixel, whether its pixel masses come
-            #from the polar quadrature (halos smaller than _POLAR_MAX_SIZE pixels) or from sub-pixel samples; ring tables of the
-            #HEALPix interpolation
+            #Per halo: the background b of its tables (their value at the largest radius) per pixel, whether all its pixel masses
+            #come from the polar quadrature (halos smaller than _POLAR_MAX_SIZE pixels; the others' only in their cores); ring
+            #tables of the HEALPix interpolation
             c_bk = np.empty(H['M'].size)
             _table_at_x(tabs[0], lnMg, zg, lnxg, np.log(H['M']), np.ascontiguousarray(c_zc, dtype = float), float(lnxg[-1]), c_bk)
             c_bk   *= c_area * c_chi**2
             c_polar = c_R / c_chi < _POLAR_MAX_SIZE * c_pixsize
             c_unit  = c_area * c_chi**2 * q_unit
             c_rings = _ring_tables(NSIDE)
-            c_rings_f = _ring_tables(NSIDE << self._subpixel_level)   #the children's (sub-pixel cross term)
             c_lnM   = np.log(H['M'])
 
             c_hvec   = np.ascontiguousarray(H['vec'])
@@ -606,9 +584,9 @@ class BaryonifyShell(DefaultRunner):
             c_bounds       = _bucket_bounds(n_threads, npix)                   #the accumulating threads' pixel ranges
 
             def chunk_correction(halos):
-                #The model correction of a chunk of halos: the pairs (sorted by halo, then pixel), their own and total offsets, then
-                #the rest per pair in `_correction_pairs` (the pixel masses, the polar quadrature, and the own term's deposits), and
-                #the cross term at sub-pixel level
+                #The model correction of a chunk of halos: the pairs (sorted by halo, then pixel), their own offsets and the other
+                #halos' push, then the rest per pair in `_correction_pairs` (the pixel masses, the polar quadrature, the own term's
+                #deposits and the cross term's edge fluxes)
                 halos    = np.asarray(halos)
                 pix, hid = self._chunk_pixels(halos, H_corr, NSIDE, min_pixels = 4)
                 if pix.size == 0: return (np.zeros(0, dtype = np.int64), np.zeros(0), None) * 2
@@ -628,52 +606,38 @@ class BaryonifyShell(DefaultRunner):
                 ic    = np.flatnonzero(incut)
                 if ic.size: own[ic] = offsets(halos, hid[ic], x[ic], y[ic], z[ic])
                 core  = np.flatnonzero(incut & (ang < c_core_a[hidx])) #the cross term's pairs: in the transport, within the core
-                n_c   = core.size * 4**self._subpixel_level                 #its sub-pixel children
+                push  = pix_offsets[pix] - own                              #the other halos' push u
 
-                #Halos of _POLAR_MAX_SIZE pixels or more: their pixel masses (P0, Pb, P1) from sub-pixel samples,
-                #correction_subpixels of them within the halo's core radius, else the centre
-                Pnp = np.zeros((3, pix.size))
-                nps = np.where(~c_polar[hidx])[0]
+                #The pixel masses (P0, Pb, P1): the polar quadrature (in the kernel) for the halos smaller than _POLAR_MAX_SIZE
+                #pixels; for the others, the profiles averaged over sub-pixel samples within the core, else at the pixel centre.
+                #The quadrature's pairs (`quad`): those, and the core pairs of the others (the cross term's edges)
+                quad       = c_polar[hidx]
+                quad[core] = True
+                Pnp        = np.zeros((3, pix.size))
+                big        = np.flatnonzero(~c_polar[hidx])
+                in_core    = np.isin(big, core, assume_unique = True)
 
-                if nps.size > 0:
-                    lv = np.where(ang[nps] * c_chi[hidx[nps]] < c_core[hidx[nps]] * c_R[hidx[nps]], c_lvl, 0)
-
-                    for L in np.unique(lv):
-                        sel, ps, hs = np.where(lv == L)[0], pix[nps[lv == L]], hidx[nps[lv == L]]
-                        for k in range(3): Pnp[k, nps[sel]] = pixel_average(ps, hs, int(L), k)
+                for lvl, sel in ((0, big[~in_core]), (_CORE_SAMPLES, big[in_core])):
+                    if sel.size == 0: continue
+                    n_ch = 4**lvl
+                    cv   = np.stack(hp.pix2vec(NSIDE << lvl, (hp.ring2nest(NSIDE, pix[sel])[:, None] * n_ch + np.arange(n_ch)).ravel(), nest = True))
+                    hs   = np.repeat(hidx[sel], n_ch)
+                    for k in range(3):
+                        v = np.empty(hs.size)
+                        _table_at_centres(tabs[k], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R, c_unit / n_ch, hs, cv[0], cv[1], cv[2], v)
+                        Pnp[k, sel] = v.reshape(sel.size, n_ch).sum(axis = 1)
 
                 hseg = np.searchsorted(hid, np.arange(halos.size + 1))
-                idx  = np.empty((1 + c_nw) * pix.size + 2 * c_nw * n_c, dtype = np.int64)   #the pairs' deposits, then the cross term's
+                idx  = np.empty((1 + c_nw) * pix.size + 5 * core.size, dtype = np.int64)   #the pairs' deposits, the cross term's
                 val  = np.empty(idx.size)
                 p1h  = np.empty(pix.size)                                   #the pairs' one-halo pixel masses
 
                 count = np.zeros(c_bounds.size, dtype = np.int64)
                 nd    = _correction_pairs(NSIDE, pix, hseg, np.ascontiguousarray(H['vec'][halos]), np.log(H['M'][halos]), c_zc[halos],
                                           c_R[halos] / c_chi[halos], c_chi[halos] / c_R[halos], c_R[halos]**2, c_unit[halos], c_bk[halos],
-                                          c_polar[halos], own, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
+                                          c_polar[halos], quad, own, Pnp, c_cum_arr, lnMg, zg, lnxg, _RING_DU * c_pixsize,
                                           _RING_DLN, c_bkg, q_unit, *c_rings, ang, x, y, z,
-                                          idx, val, p1h, c_bounds, count, cubic)
-
-                #The cores' motion by the other halos, u = tot - own, at sub-pixel level (correction_subpixels): each child's
-                #one-halo mass moved by its own offset with and without u, deposited (as the map) at the children's level and
-                #summed into the pixels (+ / -); the kernel removed the map's [W_o - W_own] of the one-halo pixel masses
-                if core.size > 0:
-                    lvl, n_ch  = self._subpixel_level, 4**self._subpixel_level
-                    cring      = np.empty(n_c, dtype = np.int64)
-                    cx, cy, cz = np.empty(n_c), np.empty(n_c), np.empty(n_c)
-                    _subpixel_children(NSIDE, lvl, pix, core, cx, cy, cz, cring)
-
-                    #each child's mass from its 16 sub-pixels, and its own offset (the halo's displacement at the child)
-                    rep = np.repeat(core, n_ch)
-                    m   = np.empty(n_c)
-                    _subpixel_masses(NSIDE << lvl, cring, hidx[rep], tabs[2], lnMg, zg, lnxg, c_hvec, c_lnM, c_zc, c_chi / c_R,
-                                     c_unit / n_ch, m)
-                    o_c = offsets(halos, hid[rep], cx, cy, cz)
-
-                    ne = _subpixel_deposits(NSIDE, lvl, cring, cx, cy, cz, np.ascontiguousarray(o_c), pix_offsets[pix[rep]] - own[rep],
-                                            m, *c_rings_f, idx[nd:], val[nd:], cubic)
-                    if n_threads > 1: count += np.bincount(np.searchsorted(c_bounds, idx[nd:nd + ne], side = 'right'), minlength = count.size)
-                    nd += ne
+                                          idx, val, p1h, core, push, c_bounds, count, cubic)
 
                 #sorted into the accumulating threads' pixel ranges with the kernel's counts (each thread then adds only its own);
                 #the one-halo pixel masses, summed per pixel for the map's transport
@@ -891,32 +855,6 @@ class BaryonifyShell(DefaultRunner):
                 MT        = np.pi * x[0]**2 * S[0] + w @ m
                 ST        = np.maximum(np.diff(MT) / A, 1e-300)
                 out[i, j] = np.interp(lnxg, np.log(xc), np.log(ST))
-
-        return out
-
-
-    @staticmethod
-    def _trilinear(tab, grids, pts):
-        """Trilinear interpolation of `tab` (shape of the three regular `grids`) at points `pts` (3 arrays), clamped."""
-
-        idx, frac = [], []
-
-        for g, p in zip(grids, pts):
-            step = g[1] - g[0]
-            t    = np.zeros(p.size) if step == 0 else np.clip((p - g[0]) / step, 0, g.size - 1 - 1e-9)
-            i0   = t.astype(int); idx.append(i0); frac.append(t - i0)
-
-        out = 0
-
-        for c in range(8):
-            b  = [(c >> d) & 1 for d in range(3)]
-            w  = np.ones(pts[0].size)
-            ii = []
-
-            for d in range(3):
-                w = w * (frac[d] if b[d] else 1 - frac[d])
-                ii.append(np.minimum(idx[d] + b[d], grids[d].size - 1))
-            out = out + w * tab[ii[0], ii[1], ii[2]]
 
         return out
 
