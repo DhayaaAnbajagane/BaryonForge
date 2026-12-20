@@ -320,7 +320,6 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     P    = np.empty((3, nmax))
     pair = np.empty(nmax, dtype = np.int64)                                #each polygon's pair (in the halo), each pair's polygon
     poly = np.empty(nmax, dtype = np.int64)                                #(-1: not in the quadrature)
-    gu   = np.empty((n, 2))                                                #the pairs' push in their halo's gnomonic plane
     isc  = np.zeros(n, dtype = np.bool_)
     for c in range(core.size): isc[core[c]] = True
     cseg = np.searchsorted(core, hseg)                                     #halo h's core pairs: core[cseg[h]:cseg[h + 1]]
@@ -376,20 +375,11 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
                 rmax = max(rmax, np.arctan(cmax))
             je += ne
 
-            #The cross term: the pairs' push in the gnomonic plane (the projection's derivative at the pixel centre), if the halo
-            #has a core pair; the move at each edge of a core pixel: the mean of the two pixels' (each edge once: between two
-            #core pixels, by the one with the lower pixel index)
-            if cseg[h + 1] > cseg[h]:
-                for j in range(a, b):
-                    cv = vec[j, 0]*hv[0] + vec[j, 1]*hv[1] + vec[j, 2]*hv[2]
-                    X  = (vec[j, 0]*e1[0] + vec[j, 1]*e1[1] + vec[j, 2]*e1[2]) / cv
-                    Y  = (vec[j, 0]*e2[0] + vec[j, 1]*e2[1] + vec[j, 2]*e2[2]) / cv
-                    uh = upush[j, 0]*hv[0] + upush[j, 1]*hv[1] + upush[j, 2]*hv[2]
-                    gu[j, 0] = (upush[j, 0]*e1[0] + upush[j, 1]*e1[1] + upush[j, 2]*e1[2] - X * uh) / cv
-                    gu[j, 1] = (upush[j, 0]*e2[0] + upush[j, 1]*e2[1] + upush[j, 2]*e2[2] - Y * uh) / cv
-
+            #The cross term: the move at each edge of a core pixel, the mean of the push of the two pixels across it in the
+            #gnomonic plane (each edge once: between two core pixels, by the one with the lower pixel index)
             for c in range(cseg[h], cseg[h + 1]):
-                j, i = core[c], poly[core[c] - a]
+                j, i   = core[c], poly[core[c] - a]
+                gx, gy = _gnomonic_push(vec[j], upush[j], hv, e1, e2)
                 hp_neighbours(nside, pix[j], nb)
 
                 for e in range(4):
@@ -398,8 +388,10 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
                     nbe[i, e] = q
                     nbc[i, e] = jq >= 0 and isc[jq]
                     if nbc[i, e] and q < pix[j]: continue                  #(counted by the other core pixel)
-                    if jq < 0: DX[i, e], DY[i, e] = gu[j, 0], gu[j, 1]
-                    else:      DX[i, e], DY[i, e] = 0.5 * (gu[j, 0] + gu[jq, 0]), 0.5 * (gu[j, 1] + gu[jq, 1])
+                    if jq < 0: DX[i, e], DY[i, e] = gx, gy
+                    else:
+                        qx, qy = _gnomonic_push(vec[jq], upush[jq], hv, e1, e2)
+                        DX[i, e], DY[i, e] = 0.5 * (gx + qx), 0.5 * (gy + qy)
 
             raw[:, :ne] = 0.0
             fl[:ne]     = 0.0
@@ -596,13 +588,16 @@ def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY
     mr    = np.zeros((nr, 4))
     nx    = cum.shape[3]
 
+    lx1 = np.log(r0 * xr)                                                  #log x of the first ring edge (then dln apart)
+
     for i in range(ilo, nr + 1):   #the enclosed masses of the 4 tables (linear in log x; as x^2 inside the first node)
         xx = edges[i] * xr
 
         if xx < x0:
             for k in range(4): cum_m[i, k] = _node_value(cum, k, 0, wM, wz) * (xx / x0)**2 * R2
         else:
-            t  = min(max((np.log(xx) - lnx0) / dlx, 0.0), nx - 1 - 1e-9)
+            lx = lx1 + (i - 1) * dln if 1 <= i <= nlog else np.log(xx)
+            t  = min(max((lx - lnx0) / dlx, 0.0), nx - 1 - 1e-9)
             i0 = np.int64(t)
             i1 = min(i0 + 1, nx - 1)
             for k in range(4): cum_m[i, k] = (_node_value(cum, k, i0, wM, wz) * (1 - (t - i0)) + _node_value(cum, k, i1, wM, wz) * (t - i0)) * R2
@@ -620,7 +615,7 @@ def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY
         n3   -= 1
 
     rb = np.empty(n3 + 1)
-    for i in range(n3 + 1): rb[i] = np.tan(edges[i])
+    for i in range(n3 + 1): rb[i] = _tan_small(edges[i])
 
     for j in range(np_h):
         _ring_sums(rho, mr, cum_m, psn[j], ddn[j], iv, rg[j, 0], rg[j, 1], rg[j, 2], res)
@@ -744,6 +739,17 @@ def _arc_fraction(rho, psi, d, iv):
             tot += ce - cs; cs, ce = iv[i, 0], iv[i, 1]
 
     return max(1.0 - (tot + ce - cs) / TP, 0.0)
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _gnomonic_push(v, u, hv, e1, e2):
+    """The unit-vector shift u at the point v in the gnomonic plane about hv (axes e1, e2): the projection's derivative."""
+
+    cv = v[0]*hv[0] + v[1]*hv[1] + v[2]*hv[2]
+    uh = u[0]*hv[0] + u[1]*hv[1] + u[2]*hv[2]
+    X  = (v[0]*e1[0] + v[1]*e1[1] + v[2]*e1[2]) / cv
+    Y  = (v[0]*e2[0] + v[1]*e2[1] + v[2]*e2[2]) / cv
+    return (u[0]*e1[0] + u[1]*e1[1] + u[2]*e1[2] - X * uh) / cv, (u[0]*e2[0] + u[1]*e2[1] + u[2]*e2[2] - Y * uh) / cv
 
 
 @njit(nogil = True, cache = True)
@@ -1091,8 +1097,7 @@ def hp_interp_cubic(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt):
         aq   = a0 if q == 0 else (a1 if q == 1 else (a2 if q == 2 else a3))
         ir   = ir1 - 1 + q
         sp, nr, sh = rstart[ir], rnpix[ir], rshift[ir]
-        dphi = 2 * np.pi / nr
-        tmp  = phi / dphi - 0.5 * sh
+        tmp  = phi * (nr * (0.5 / np.pi)) - 0.5 * sh                          #(the ring's pixels per radian: no division)
         i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
         s    = tmp - i1
         s2   = s * s; s3 = s2 * s
