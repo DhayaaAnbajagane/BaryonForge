@@ -1,13 +1,16 @@
 import numbers
+import itertools
 import numpy as np
 import pyccl as ccl
 from scipy.fft import fht
 from scipy.signal import lfilter
 from scipy.integrate import simpson
 from scipy.interpolate import CubicSpline
+from scipy.special import gammaln
 from .halomodel import _check_triangles, _Btree
 
-__all__ = ['bin_averaged_bispectrum', 'angular_bispectrum']
+__all__ = ['triangle_bins', 'bin_averaged_bispectrum', 'angular_bispectrum',
+           'bin_averaged_angular_bispectrum', 'angular_bispectrum_cov_G']
 
 #Default largest wavenumber [1/Mpc] of the Limber integral at the smallest multipole (sets the default chi_min)
 _K_MAX_LIMBER = 1e2
@@ -17,6 +20,62 @@ _K_SAFE = 10
 
 #Number of scale factors at which the large-scale amplitudes (b_lin) are evaluated and interpolated
 _N_A_BLIN = 64
+
+
+def triangle_bins(edges, ordered = True, multipoles = False):
+
+    """All triplets of bins, from a single set of bin edges, that contain closed triangles.
+    The bins are :math:`[e_n, e_{n+1})`, and a triplet of bins is kept if some triangle with sides
+    in those bins closes, i.e. :math:`{\\rm lo}_a < {\\rm hi}_b + {\\rm hi}_c` for every leg :math:`a`.
+    For multipoles, a triplet of bins is kept if it contains a closed triangle of integer multipoles
+    with an even sum (otherwise the full-sky bispectrum vanishes).
+    The output can be passed as the ``k1_bins, k2_bins, k3_bins`` of :func:`bin_averaged_bispectrum` or the
+    ``l1_bins, l2_bins, l3_bins`` of :func:`bin_averaged_angular_bispectrum` and :func:`angular_bispectrum_cov_G`.
+
+    Parameters
+    ----------
+    edges : array_like
+        increasing bin edges (wavenumbers or multipoles), with ``N + 1`` entries for ``N`` bins.
+    ordered : bool
+        if ``True`` (default), only triplets with bin indices :math:`n_1 \\leq n_2 \\leq n_3`
+        (e.g. for an auto-bispectrum). Otherwise, all orderings (e.g. for cross-bispectra).
+    multipoles : bool
+        if ``True``, the edges are multipoles, and the bins are tested for integer triangles with an
+        even sum (as needed by :func:`bin_averaged_angular_bispectrum` and :func:`angular_bispectrum_cov_G`).
+        Default is ``False`` (wavenumbers).
+
+    Returns
+    -------
+    bins1, bins2, bins3 : ndarray
+        the edges ``[lo, hi)`` of the three legs, each with shape ``(N_triangles, 2)``.
+    """
+
+    edges = np.asarray(edges, dtype = float)
+    if (edges.ndim != 1) or (edges.size < 2) or np.any(np.diff(edges) <= 0):
+        raise ValueError("edges must be a 1D, increasing array with at least two entries.")
+
+    lo, hi = edges[:-1], edges[1:]
+    out    = []
+    for n in itertools.product(range(lo.size), repeat = 3):
+        if ordered and not (n[0] <= n[1] <= n[2]): continue
+        if multipoles:
+            keep = _has_angular_triangle(*[(lo[i], hi[i]) for i in n])
+        else:
+            keep = all(lo[n[a]] < hi[n[b]] + hi[n[c]] for a, b, c in [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
+        if keep: out.append(n)
+
+    n = np.array(out, dtype = int).reshape(-1, 3)
+    return tuple(np.stack([lo[n[:, i]], hi[n[:, i]]], axis = 1) for i in range(3))
+
+
+def _has_angular_triangle(b1, b2, b3):
+    #Whether the bins (lo <= l < hi) contain integer multipoles that close and have an even sum. For every
+    #(l1, l2), l3 must lie in [max(lo3, |l1 - l2|), min(hi3 - 1, l1 + l2)] with the parity of l1 + l2.
+    l1, l2 = np.meshgrid(*[np.arange(np.ceil(b[0]), np.ceil(b[1])) for b in (b1, b2)], indexing = 'ij')
+    lo3 = np.maximum(np.ceil(b3[0]), np.abs(l1 - l2))
+    hi3 = np.minimum(np.ceil(b3[1]) - 1, l1 + l2)
+    lo3 = lo3 + (lo3 + l1 + l2) % 2  #Smallest candidate with the right parity
+    return bool(np.any(lo3 <= hi3))
 
 
 def _check_bins(bins, name):
@@ -644,3 +703,184 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     if return_meta:
         return out, {'l_limber' : l_used}
     return out
+
+
+def _wigner3j_000_sq(l1, l2, l3):
+    #The squared Wigner 3j symbol (l1 l2 l3; 0 0 0) for integer multipoles, which vanishes unless
+    #l1 + l2 + l3 is even and the multipoles close a triangle (e.g. Edmonds 1957, eq. 3.7.17).
+    l1, l2, l3 = [np.asarray(l, dtype = float) for l in (l1, l2, l3)]
+    L  = l1 + l2 + l3
+    g  = L / 2
+    ok = (L % 2 == 0) & (l3 >= np.abs(l1 - l2)) & (l3 <= l1 + l2)
+    lf = lambda n : gammaln(np.where(ok, n, 0) + 1)
+    out = (lf(L - 2 * l1) + lf(L - 2 * l2) + lf(L - 2 * l3) - lf(L + 1)
+           + 2 * (lf(g) - lf(g - l1) - lf(g - l2) - lf(g - l3)))
+    return np.where(ok, np.exp(out), 0.0)
+
+
+def _angular_triplets(b1, b2, b3):
+    #The integer triplets (l1, l2, l3) in a bin (each with lo <= l < hi) that close and have an even sum,
+    #and their number of full-sky modes N = (2 l1 + 1)(2 l2 + 1)(2 l3 + 1)/(4 pi) (l1 l2 l3; 0 0 0)^2
+    L  = np.meshgrid(*[np.arange(np.ceil(b[0]), np.ceil(b[1])) for b in (b1, b2, b3)], indexing = 'ij')
+    L  = [l.ravel() for l in L]
+    N  = (2 * L[0] + 1) * (2 * L[1] + 1) * (2 * L[2] + 1) / (4 * np.pi) * _wigner3j_000_sq(*L)
+    ok = N > 0
+    return np.stack([l[ok] for l in L], axis = -1).astype(int), N[ok]
+
+
+def _check_angular_bins(l1_bins, l2_bins, l3_bins):
+    bins = [_check_bins(b, n) for b, n in zip([l1_bins, l2_bins, l3_bins], ['l1_bins', 'l2_bins', 'l3_bins'])]
+    bins = np.broadcast_arrays(*bins)
+    if np.any(np.stack(bins)[..., 0] < 1):
+        raise ValueError("Multipole bins must start at ell >= 1.")
+    return bins
+
+
+def bin_averaged_angular_bispectrum(b_of_ell, l1_bins, l2_bins, l3_bins, *, max_triplets = None, seed = None):
+
+    """Averages an angular bispectrum over bins of multipole triangles, weighting each triplet by its
+    number of full-sky modes,
+
+    .. math::
+       \\bar{b}_{\\rm bin} = \\frac{\\sum_{\\ell_1\\ell_2\\ell_3 \\in {\\rm bin}} N_{\\ell_1\\ell_2\\ell_3}\\,b_{\\ell_1\\ell_2\\ell_3}}
+       {\\sum_{\\ell_1\\ell_2\\ell_3 \\in {\\rm bin}} N_{\\ell_1\\ell_2\\ell_3}}, \\qquad
+       N_{\\ell_1\\ell_2\\ell_3} = \\frac{(2\\ell_1 + 1)(2\\ell_2 + 1)(2\\ell_3 + 1)}{4\\pi}
+       \\begin{pmatrix}\\ell_1 & \\ell_2 & \\ell_3\\\\ 0 & 0 & 0\\end{pmatrix}^2,
+
+    where the sums run over the integer multipoles in the bin, :math:`{\\rm lo}_i \\leq \\ell_i < {\\rm hi}_i`, that
+    close a triangle and have an even sum (the full-sky bispectrum vanishes otherwise). This is the expectation
+    value of the binned estimator
+    :math:`\\hat{b}_{\\rm bin} = \\int d\\hat{n}\\,T_1(\\hat{n})\\,T_2(\\hat{n})\\,T_3(\\hat{n}) / \\sum N`, where :math:`T_i` is the
+    map of leg :math:`i` filtered to the multipoles of its bin, and its Gaussian covariance is given by
+    :func:`angular_bispectrum_cov_G`.
+
+    Parameters
+    ----------
+    b_of_ell : callable
+        the reduced angular bispectrum, with signature ``b_of_ell(l1, l2, l3)`` for 1D arrays of integer
+        multipoles, returning an array whose last axis runs over the triplets, e.g.
+        ``lambda l1, l2, l3 : angular_bispectrum(cosmo, t1, t2, t3, l1, l2, l3, b_of_k_a)``.
+        All triplets of all bins are passed in a single call.
+    l1_bins, l2_bins, l3_bins : array_like
+        the edges :math:`[\\ell_{\\rm lo}, \\ell_{\\rm hi})` of each leg, with shape ``(N_bins, 2)``, or ``(2,)``
+        for a single bin (see :func:`triangle_bins` with ``multipoles = True``). The bins must start at
+        :math:`\\ell \\geq 1`.
+    max_triplets : int or None
+        if a bin has more triplets than this, the average is estimated from ``max_triplets`` triplets drawn
+        (with replacement) with probability proportional to :math:`N_{\\ell_1\\ell_2\\ell_3}`. This limits the
+        number of evaluations of ``b_of_ell`` for wide bins. Default is ``None`` (all triplets).
+    seed : int or None
+        seed of the random number generator, for ``max_triplets``.
+
+    Returns
+    -------
+    b : ndarray
+        the bin-averaged bispectrum, with the shape of the output of ``b_of_ell`` except that its last
+        axis runs over the ``N_bins`` bins.
+    """
+
+    bins = _check_angular_bins(l1_bins, l2_bins, l3_bins)
+    Nbin = bins[0].shape[0]
+    rng  = np.random.default_rng(seed)
+
+    samples = []
+    for i in range(Nbin):
+        t, N = _angular_triplets(bins[0][i], bins[1][i], bins[2][i])
+        if N.size == 0:
+            raise ValueError(f"Bin {i} contains no closed multipole triangles with an even sum.")
+        if (max_triplets is not None) and (N.size > max_triplets):
+            t = t[rng.choice(N.size, size = max_triplets, p = N / N.sum())]
+            N = np.ones(max_triplets)
+        samples.append((t, N))
+
+    t   = np.concatenate([s[0] for s in samples])
+    N   = np.concatenate([s[1] for s in samples])
+    ind = np.repeat(np.arange(Nbin), [s[1].size for s in samples])
+
+    b   = np.asarray(b_of_ell(*t.T.astype(float)))
+    out = np.zeros(b.shape[:-1] + (Nbin,))
+    for i in range(Nbin):
+        m = ind == i
+        out[..., i] = np.sum(b[..., m] * N[m], axis = -1) / np.sum(N[m])
+
+    return out
+
+
+def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None, l2_bins_b = None, l3_bins_b = None,
+                             fsky = 1.0):
+
+    """Gaussian covariance of binned angular bispectra (see :func:`bin_averaged_angular_bispectrum`),
+
+    .. math::
+       {\\rm Cov}(\\hat{b}_A, \\hat{b}'_B) = \\frac{1}{f_{\\rm sky}\\,W_A W_B} \\sum_{\\ell_1\\ell_2\\ell_3 \\in A}
+       N_{\\ell_1\\ell_2\\ell_3} \\sum_{\\sigma} \\left[\\sigma(\\ell_1\\ell_2\\ell_3) \\in B\\right]
+       C^{1\\sigma_1}_{\\ell_1} C^{2\\sigma_2}_{\\ell_2} C^{3\\sigma_3}_{\\ell_3},
+
+    where :math:`W = \\sum N` over the triplets of each bin, and :math:`\\sigma` runs over the six ways of pairing
+    the legs of the first bispectrum with those of the second: leg :math:`i` of the first, with multipole
+    :math:`\\ell_i`, is paired with leg :math:`\\sigma_i` of the second, which then has multipole :math:`\\ell_i`.
+    Each pairing contributes if the resulting triplet is in bin :math:`B` of the second bispectrum, with the
+    power spectra :math:`C^{ij}` between the paired legs. For an auto-bispectrum and a single triplet, this is
+    :math:`\\Delta\\,C_{\\ell_1}C_{\\ell_2}C_{\\ell_3}/(f_{\\rm sky} N_{\\ell_1\\ell_2\\ell_3})`, with :math:`\\Delta = 1, 2, 6` for
+    scalene, isosceles and equilateral triangles. The power spectra should include noise. This is the
+    disconnected (Gaussian) part of the covariance, with the usual :math:`1/f_{\\rm sky}` scaling for partial skies.
+
+    Parameters
+    ----------
+    cls : array_like
+        the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
+        ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second,
+        for :math:`\\ell = 0, \\ldots, \\ell_{\\rm max}`. For an auto-covariance, this is the matrix of spectra of the
+        three tracers, e.g. ``[[angular_cl(cosmo, ti, tj, ell) + noise_ij for tj in tracers] for ti in tracers]``.
+    l1_bins, l2_bins, l3_bins : array_like
+        the multipole bins of the first bispectrum, with shape ``(N_bins, 2)`` (see :func:`triangle_bins` with
+        ``multipoles = True``).
+    l1_bins_b, l2_bins_b, l3_bins_b : array_like or None
+        the multipole bins of the second bispectrum. Default to those of the first.
+    fsky : float
+        sky fraction. Default is 1.
+
+    Returns
+    -------
+    cov : ndarray
+        the covariance of the bin-averaged reduced bispectra, with shape ``(N_bins, N_bins_b)``.
+    """
+
+    cls = np.asarray(cls, dtype = float)
+    if (cls.ndim != 3) or (cls.shape[:2] != (3, 3)):
+        raise ValueError("cls must have shape (3, 3, ell_max + 1).")
+
+    binsA = _check_angular_bins(l1_bins, l2_bins, l3_bins)
+    if (l1_bins_b is None) and (l2_bins_b is None) and (l3_bins_b is None):
+        binsB = binsA
+    else:
+        binsB = _check_angular_bins(*[a if b is None else b for a, b in zip([l1_bins, l2_bins, l3_bins], [l1_bins_b, l2_bins_b, l3_bins_b])])
+
+    tripA = [_angular_triplets(binsA[0][i], binsA[1][i], binsA[2][i]) for i in range(binsA[0].shape[0])]
+    tripB = tripA if binsB is binsA else [_angular_triplets(binsB[0][i], binsB[1][i], binsB[2][i]) for i in range(binsB[0].shape[0])]
+    WA, WB = [np.array([np.sum(N) for _, N in trip]) for trip in (tripA, tripB)]
+    if np.any(WA == 0) or np.any(WB == 0):
+        raise ValueError("Every bin must contain closed multipole triangles with an even sum.")
+
+    lmax = max(np.max(t) for t, _ in tripA + tripB)
+    if cls.shape[-1] <= lmax:
+        raise ValueError(f"cls must extend to ell = {lmax}, the largest multipole in the bins.")
+
+    loB = np.stack([b[:, 0] for b in binsB], axis = 1)
+    hiB = np.stack([b[:, 1] for b in binsB], axis = 1)
+
+    cov = np.zeros([len(tripA), len(tripB)])
+    for a, (t, N) in enumerate(tripA):
+        for s in itertools.permutations(range(3)):
+            #Leg i of the first bispectrum is paired with leg s[i] of the second, which then has multipole t[:, i]
+            tp = np.empty_like(t)
+            tp[:, list(s)] = t
+            w  = N * cls[0, s[0], t[:, 0]] * cls[1, s[1], t[:, 1]] * cls[2, s[2], t[:, 2]]
+
+            #Only the bins that overlap the range of the paired triplets
+            cand = np.flatnonzero(np.all((loB <= tp.max(axis = 0)) & (hiB > tp.min(axis = 0)), axis = 1))
+            for b in cand:
+                m = np.all((tp >= loB[b]) & (tp < hiB[b]), axis = 1)
+                cov[a, b] += np.sum(w[m])
+
+    return cov / np.outer(WA, WB) / fsky
