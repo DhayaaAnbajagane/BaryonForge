@@ -180,15 +180,15 @@ class DefaultRunner(object):
                 'other'  : {key : np.asarray(cat[key]) for key in keys}}
 
 
-    def _halo_chunks(self, H, NSIDE):
+    def _halo_chunks(self, H, NSIDE, max_pairs = None):
         """
-        Splits the catalog, in order, into chunks of consecutive halos with at most ~`_max_pairs_per_chunk`
-        (halo, pixel) pairs each (estimated from the cutout areas), and with enough chunks to balance the
-        threads. The chunking does not change the output.
+        Splits the catalog, in order, into chunks of consecutive halos with at most ~`max_pairs` (default
+        `_max_pairs_per_chunk`) (halo, pixel) pairs each (estimated from the cutout areas), and with enough chunks to
+        balance the threads. The chunking does not change the output.
         """
 
         n_pix = np.pi * H['radius']**2 / hp.nside2pixarea(NSIDE) + 4
-        return _chunk_bounds(n_pix, self._max_pairs_per_chunk, self._n_threads())
+        return _chunk_bounds(n_pix, max_pairs or self._max_pairs_per_chunk, self._n_threads())
 
 
     def _run_chunks(self, function, chunks, desc = None):
@@ -650,7 +650,10 @@ class BaryonifyShell(DefaultRunner):
 
             #The chunks' deposits are accumulated by threads (each a range of pixels), in chunk order
             with _adder(n_threads) as add:
-                for c_idx, c_val, c_st, s_idx, s_val, s_st in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE), 'Model correction'):
+                #(chunks of a quarter of the pairs: a pair of the correction costs ~8x one of the transport, and smaller chunks
+                #shorten the threads' wait for the last ones)
+                for c_idx, c_val, c_st, s_idx, s_val, s_st in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE, self._max_pairs_per_chunk // 4),
+                                                                              'Model correction'):
                     if c_idx.size > 0: add(correction, c_idx, c_val, c_st)
                     if s_idx.size > 0: add(one_halo, s_idx, s_val, s_st)
 
@@ -684,11 +687,20 @@ class BaryonifyShell(DefaultRunner):
             return moved_values, c_pix.T, c_weight.T, fixed, fixed_values
 
         new_map = _zeros(orig_map.size, n_threads)
-        chunks  = np.array_split(p_pix, max(1, int(np.ceil(p_pix.size / 250_000))))
+        chunks  = np.array_split(p_pix, max(1, int(np.ceil(p_pix.size / max(250_000, 64 * NSIDE)))))
 
-        for moved_values, c_pix, c_weight, fixed, fixed_values in self._run_chunks(chunk_weights, chunks):
-            regrid_pixels_hpix(new_map, moved_values, c_pix, c_weight) #GIL-free kernels, so the threads keep working
+        #Each chunk deposits into the map in place: a chunk is a run of consecutive pixels (RING order) spanning at least 16
+        #rings, and a pixel's deposit stays within a few rings of it (the deposit's 4 rings about its new position, a fraction
+        #of a pixel away), so the even chunks, then the odd ones, never touch the same pixels and run in parallel; the order
+        #of the contributions to each pixel does not depend on n_jobs
+        def chunk_deposit(pix):
+            moved_values, c_pix, c_weight, fixed, fixed_values = chunk_weights(pix)
+            regrid_pixels_hpix(new_map, moved_values, c_pix, c_weight)
             _add_at(new_map, fixed, fixed_values)
+            return None
+
+        for parity in (0, 1):
+            for _ in self._run_chunks(chunk_deposit, chunks[parity::2]): pass
 
 
         #Do a quick check that the sum is the same
