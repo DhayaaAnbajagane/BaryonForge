@@ -9,7 +9,7 @@ from scipy import interpolate
 from ..utils.Tabulate import _get_parameter, _set_parameter, _record_parameters, _restore_parameters
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius, _batch_method
 from ..Profiles.BaryonCorrection import Baryonification2D
-from ._chunks import (_add_at, _adder, _row_adder, _bucket_entries, _bucket_bounds, _scatter_entries, _zeros,
+from ._chunks import (_add_at, _adder, _bucket_entries, _bucket_bounds, _scatter_entries, _zeros,
                       _all_close_to_zero, _nonzero, _sum, _max_row_norm, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_discs, _pix_vectors, _pair_vectors, _pair_distances, _unit_vector_shift, _split_moved, regrid_pixels_hpix,
                        _map_weights_cubic, _correction_pairs, _table_at_centres, _table_at_x, hp_ring_tables)
@@ -123,8 +123,9 @@ class DefaultRunner(object):
             raise NotImplementedError("You have set use_ellipticity = True, but this not yet implemented for HealpixRunner")
 
 
-    #Largest number of (halo, pixel) pairs handled in one chunk. Bounds the memory of a chunk (~100 bytes
-    #per pair), while keeping the per-chunk overheads (one pix2vec and one model call) negligible.
+    #Largest number of (halo, pixel) pairs handled in one chunk. Bounds the memory of a chunk (~100 bytes per pair
+    #in the transport, a few times more in BaryonifyShell's corrections, which use chunks of a quarter of this), and
+    #with it that of the up to 2 n_threads chunks in flight, while keeping the per-chunk overheads negligible.
     _max_pairs_per_chunk = 1_000_000
 
 
@@ -405,6 +406,11 @@ class BaryonifyShell(DefaultRunner):
             If the sum of the new map values does not match the sum of the original map values,
             indicating an error in pixel regridding.
 
+        ValueError
+            If a halo has a non-finite mass, position or redshift, or z <= 0. With `use_corrections`, also if the model's
+            one-halo profile is not a component of its DMO profile, or a halo's cutout or core is too large on the sky for
+            the corrections (a halo very near the observer, or a very coarse NSIDE).
+
         Notes
         -----
         - This method assumes flat cosmologies for distance calculations.
@@ -488,7 +494,7 @@ class BaryonifyShell(DefaultRunner):
         #accumulation), and each thread adds the offsets of one range of pixels, in the same order as a serial loop.
         pix_offsets = _zeros([orig_map.size, 3], n_threads)
 
-        with _row_adder(n_threads) as add:
+        with _adder(n_threads, rows = True) as add:
             for pix, offset, starts in self._run_chunks(chunk_offsets, self._halo_chunks(H, NSIDE), 'Baryonifying matter'):
                 add(pix_offsets, pix, offset, starts)
 

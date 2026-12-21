@@ -112,8 +112,8 @@ def _pair_distances(x, y, z, hid, hvec, D):
     r = np.empty(x.size)
 
     for i in range(x.size):
-        px, py, pz, dx, dy, dz = _pair_separation(x[i], y[i], z[i], hvec[hid[i]], D[hid[i]])
-        r[i]                   = np.sqrt((dx*dx + dy*dy) + dz*dz)
+        _, _, _, dx, dy, dz = _pair_separation(x[i], y[i], z[i], hvec[hid[i]], D[hid[i]])
+        r[i]                = np.sqrt((dx*dx + dy*dy) + dz*dz)
 
     return r
 
@@ -1084,7 +1084,7 @@ def hp_query_disc(nside, vx, vy, vz, radius, out, write):
     irmin = _ring_above(nside, np.cos(rlat1)) + 1
 
     if rlat1 <= 0 and irmin > 1:   #north pole in the disc
-        sp, rp, sh = _ring_small(nside, irmin - 1)
+        sp, rp, _ = _ring_small(nside, irmin - 1)
 
         if write:
             for p in range(sp + rp): out[n + p] = p
@@ -1122,7 +1122,7 @@ def hp_query_disc(nside, vx, vy, vz, radius, out, write):
                         n += ip_hi - ip_lo + 1
 
     if rlat2 >= np.pi and irmax + 1 < 4 * nside:   #south pole in the disc
-        sp, rp, sh = _ring_small(nside, irmax + 1)
+        sp, _, _ = _ring_small(nside, irmax + 1)
 
         if write:
             for p in range(sp, npix): out[n] = p; n += 1

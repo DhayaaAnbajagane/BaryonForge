@@ -110,17 +110,24 @@ def _bucket_entries(index, values, n_buckets, size):
 
 
 @contextmanager
-def _range_adder(n_threads, add_slice):
+def _adder(n_threads, rows = False):
     """
-    Yields `add(target, index, values, starts)`: the target split into `n_threads` ranges, each accumulated by its own thread
-    in the order of the calls (`add_slice` for the entries starts[t]..starts[t + 1] - 1, already sorted into range t by
-    `_bucket_entries` or `_scatter_entries`), so every entry receives its contributions in the original order whatever the
-    threads' timing. `add` returns without waiting (the main thread goes on with the next chunk; at most 2 n_threads calls
-    pending), and the context waits for all of them at its end.
+    Yields `add(target, index, values, starts)`, the same as `_add_at` (or `_add_rows_at`, for the rows of a 2D target, with
+    `rows`). With `n_threads > 1`, the target is split into `n_threads` ranges, each accumulated by its own thread in the order
+    of the calls (`starts`: of the entries, already sorted into the ranges by `_bucket_entries` or `_scatter_entries`;
+    ignored with one thread), so every entry receives its contributions in the original order whatever the threads' timing.
+    `add` then returns without waiting (at most 2 n_threads calls pending), and the target is complete at the end of the
+    context.
     """
 
-    queues  = [ThreadPoolExecutor(max_workers = 1) for t in range(n_threads)]
-    pending = deque()
+    if n_threads == 1:
+        add_all = _add_rows_at if rows else _add_at
+        yield lambda target, index, values, starts: add_all(target, index, values)
+        return
+
+    add_slice = _add_rows_at_slice if rows else _add_at_slice
+    queues    = [ThreadPoolExecutor(max_workers = 1) for t in range(n_threads)]
+    pending   = deque()
 
     def add(target, index, values, starts):
         #each range's entries to its own queue
@@ -137,35 +144,6 @@ def _range_adder(n_threads, add_slice):
             for f in futures: f.result()
     finally:
         for q in queues: q.shutdown(wait = True)
-
-
-@contextmanager
-def _adder(n_threads):
-    """
-    Yields `add(target, index, values, starts)`, the same as `_add_at` (1D target); with `n_threads > 1`, the target is
-    accumulated in `n_threads` ranges by separate threads (`_range_adder`; `starts` of the entries sorted into the ranges,
-    ignored with one thread), and is complete at the end of the context. Every entry receives its contributions in the
-    original order.
-    """
-
-    if n_threads == 1:
-        yield lambda target, index, values, starts: _add_at(target, index, values)
-        return
-
-    with _range_adder(n_threads, _add_at_slice) as add:
-        yield add
-
-
-@contextmanager
-def _row_adder(n_threads):
-    """`_adder` for the rows of a 2D target (`_add_rows_at`)."""
-
-    if n_threads == 1:
-        yield lambda target, index, values, starts: _add_rows_at(target, index, values)
-        return
-
-    with _range_adder(n_threads, _add_rows_at_slice) as add:
-        yield add
 
 
 def _in_blocks(function, size, n_threads):
