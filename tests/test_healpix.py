@@ -23,6 +23,7 @@ Test index:
     test_parallel_deposit_chunks_never_share_pixels: checks the in-place deposit chunks run at once never share pixels.
     test_invalid_halos_raise: checks halos with a non-finite property or at z = 0 raise a clear error.
     test_corrections_need_consistent_profiles: checks the one-halo profile is a DMO component, and n_jobs-independent corrections.
+    test_pixel_window_checks: checks the pixel-window rules (whole pixel: convolved profiles; corrections: unconvolved).
 """
 
 import warnings
@@ -740,3 +741,30 @@ def test_corrections_need_consistent_profiles():
     with pytest.raises(ValueError, match = 'one-halo component'):
         run(0.5)                                                                #(denser than the DMO profile at its centre)
     assert np.array_equal(run(1.5), run(1.5, n_jobs = 3))
+
+
+def test_pixel_window_checks():
+    #The whole-pixel transport should use profiles convolved with the pixel window (a warning otherwise, or for another NSIDE); the
+    #corrections integrate the unconvolved profiles over the pixels, so ConvolvedProfile is an error there (it applies the window twice)
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE  = 64
+    shell  = bfg.LightconeShell(map=np.ones(hp.nside2npix(NSIDE)), cosmo=params.copy(), z_min=0.28, z_max=0.32)
+    cat    = bfg.HaloLightConeCatalog([30.0], [10.0], [1e14], [0.3], params.copy())
+    DMO, DMB = FloorGaussian(1.5, 0.0), FloorGaussian(2.5, 0.0)
+    DMO.DarkMatter = FloorGaussian(1.5, 0.0)
+    model  = lambda pix: bfg.Baryonification2D(*[(bfg.ConvolvedProfile(P, pix) if pix else P) for P in (DMO, DMB)], cosmo=cosmo, epsilon_max=4)
+    make   = lambda D, **kw: bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=D, verbose=False, **kw)
+
+    with pytest.raises(ValueError, match = 'ConvolvedProfile'):
+        make(model(bfg.HealPixel(NSIDE)), use_corrections=True)
+    with pytest.warns(UserWarning, match = 'pixel window'):
+        make(model(None))
+    with pytest.warns(UserWarning, match = r'HealPixel\(32\)'):
+        make(model(bfg.HealPixel(32)))
+
+    D, D0 = model(bfg.HealPixel(NSIDE)), model(None)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        make(D)                                                             #the whole-pixel transport with the pixel window
+        make(D0, use_corrections=True)                                      #the corrections with unconvolved profiles

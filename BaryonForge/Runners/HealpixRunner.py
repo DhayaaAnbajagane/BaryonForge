@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from scipy import interpolate
 from ..utils.Tabulate import _get_parameter, _set_parameter, _record_parameters, _restore_parameters
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius, _batch_method
+from ..utils.Pixel import ConvolvedProfile, HealPixel
 from ..Profiles.BaryonCorrection import Baryonification2D
 from ._chunks import (_add_at, _adder, _bucket_entries, _bucket_bounds, _scatter_entries, _zeros,
                       _all_close_to_zero, _nonzero, _sum, _max_row_norm, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
@@ -305,7 +306,9 @@ class BaryonifyShell(DefaultRunner):
     use_corrections : bool, optional
         If False (default), the whole-pixel transport: each pixel moves by the summed displacement of the halos whose
         cutouts cover it, and its mass is deposited onto the 4 pixels around its new centre (HEALPix bilinear weights).
-        It is fast, but loses power towards the pixel scale (see Notes).
+        It is fast, but loses power towards the pixel scale (see Notes). Its model's profiles should include the pixel window,
+        ConvolvedProfile(<profile>, HealPixel(NSIDE)) (a warning is raised otherwise). With the corrections, the profiles
+        must not include it: they are integrated over the pixels exactly (an error is raised for ConvolvedProfile).
 
         If True, the transport's discretization error is removed halo by halo with the model's profiles, and the map is
         deposited with cubic (Catmull-Rom) weights onto 16 pixels (bilinear near the poles). Validated against 3D
@@ -384,6 +387,23 @@ class BaryonifyShell(DefaultRunner):
 
             if not hasattr(model.DMO, 'DarkMatter'):
                 raise ValueError("use_corrections needs a DMO profile with a one-halo `DarkMatter` component (eg. Schneider25.DarkMatterOnly), for its cross term.")
+
+        #The pixel window: the whole-pixel transport moves each pixel by the displacement of the pixel-averaged profiles (a
+        #ConvolvedProfile with HealPixel(NSIDE)), while the corrections integrate the unconvolved profiles over the pixels themselves
+        convolved = [p for p in (getattr(model, 'DMO', None), getattr(model, 'DMB', None)) if isinstance(p, ConvolvedProfile)]
+
+        if use_corrections and convolved:
+            raise ValueError("use_corrections integrates the model's profiles over the pixels itself: pass unconvolved DMO and DMB profiles "
+                             "to the Baryonification2D model, not ConvolvedProfile (it would apply the pixel window twice).")
+
+        if (not use_corrections) and hasattr(model, 'DMO'):
+            if not convolved:
+                warnings.warn(f"The whole-pixel transport (use_corrections = False) moves pixels by the displacement of the model's profiles, "
+                              f"which do not include the pixel window here. Use profiles convolved with it, "
+                              f"ConvolvedProfile(<profile>, HealPixel({LightconeShell.NSIDE})), or use_corrections = True.")
+            for p in convolved:
+                if isinstance(p.Pixel, HealPixel) and p.Pixel.NSIDE != LightconeShell.NSIDE:
+                    warnings.warn(f"The model's profiles are convolved with HealPixel({p.Pixel.NSIDE}), but the shell has NSIDE {LightconeShell.NSIDE}.")
 
 
     def process(self):
