@@ -637,7 +637,6 @@ class BaryonifyShell(DefaultRunner):
             #The corrections of a chunk of halos: the pairs (sorted by halo, then pixel), their own offsets and the other
             #halos' push, the pixel masses of the halos not in the quadrature, then the rest per pair in `_correction_pairs`
             #(the polar quadrature, the own term's deposits and the cross term's edge fluxes)
-            halos    = np.asarray(halos)
             pix, hid = self._chunk_pixels(halos, H_pairs, NSIDE, min_pixels = 4)
             if pix.size == 0: return (np.zeros(0, dtype = np.int64), np.zeros(0), None) * 2
             key      = hid * npix + pix

@@ -47,8 +47,8 @@ _MOREBITS = 6.123233995736765886130E-17
 @njit(nogil = True, cache = True)
 def _discs(nside, hvec, radius, halos, min_pixels, rt0, rt1, rt2, rt3):
     """The pixels within the cutout (radius) of every halo in `halos` (hp_query_disc), each halo's in increasing order and halos in
-    order; a halo with fewer than min_pixels uses the 4 pixels of HEALPix interpolation at its centre. Returns pixels and the
-    chunk-local halo index of each (as DefaultRunner._chunk_pixels)."""
+    order; a halo with fewer than min_pixels uses the 4 (distinct, not sorted) pixels of HEALPix interpolation at its centre.
+    Returns pixels and the chunk-local halo index of each (as DefaultRunner._chunk_pixels)."""
 
     cnt   = np.empty(halos.size, dtype = np.int64)
     small = np.zeros(halos.size, dtype = np.bool_)
@@ -289,7 +289,6 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
     lnx0 = lnxg[0]
     dlx  = lnxg[1] - lnxg[0]
     nw   = 16 if cubic else 4
-    vec  = np.empty((n, 3))
     res  = np.empty(3)
     nb   = np.empty(8, dtype = np.int64)
     iv   = np.empty((8, 2))
@@ -334,8 +333,6 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
     ucrn, uid = _chunk_corners(nside, pix[quad])
     je        = 0
 
-    for j in range(n): vec[j, 0], vec[j, 1], vec[j, 2] = px[j], py[j], pz[j]   #the pixel centres (_pair_vectors)
-
     for h in range(nh):
         a, b = hseg[h], hseg[h + 1]
         m    = b - a
@@ -379,7 +376,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
             #across the edges (NW, SW, SE, NE) always exist; only the corner neighbours can be missing (-1)
             for c in range(cseg[h], cseg[h + 1]):
                 j, i   = core[c], poly[core[c] - a]
-                gx, gy = _gnomonic_push(vec[j], upush[j], hv, e1, e2)
+                gx, gy = _gnomonic_push(px[j], py[j], pz[j], upush[j], hv, e1, e2)
                 hp_neighbours(nside, pix[j], nb)
 
                 for e in range(4):
@@ -391,7 +388,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
                     if nbc[i, e] and q < pix[j]: continue                  #(counted by the other core pixel)
                     if jq < 0: DX[i, e], DY[i, e] = gx, gy
                     else:
-                        qx, qy = _gnomonic_push(vec[jq], upush[jq], hv, e1, e2)
+                        qx, qy = _gnomonic_push(px[jq], py[jq], pz[jq], upush[jq], hv, e1, e2)
                         DX[i, e], DY[i, e] = 0.5 * (gx + qx), 0.5 * (gy + qy)
 
             raw[:, :ne] = 0.0
@@ -411,7 +408,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
             p1h[j] = P[2, jj]
             v0     = P[1, jj] - c_bkg                                  #the pixel term
             a_o    = c_bkg - P[0, jj] + P[2, jj]                       #the own-offset deposit's mass
-            _deposit_weights(nside, pix[j], vec[j, 0], vec[j, 1], vec[j, 2], own[j], rt0, rt1, rt2, rt3, cp, cw, cubic)
+            _deposit_weights(nside, pix[j], px[j], py[j], pz[j], own[j], rt0, rt1, rt2, rt3, cp, cw, cubic)
 
             for q in range(nw):
                 v = a_o * cw[q]
@@ -486,8 +483,7 @@ def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY
     from the enclosed-mass tables cum (4, M, z, x; on log x from x0, spacing dlx) at the halo's mass and second coordinate
     (bilinear weights wM, wz: lower node, upper node, fraction), and out[k, j] += the masses of its pairs j (pixel
     corners PX[j], PY[j] in its gnomonic plane). For each edge e with a move (DX[j, e], DY[j, e]) != 0 of the matter at it:
-    flux[j, e] = the mass of table 3 crossing it outward (`_edge_flux`). psn, ddn, rg, iv, res: work
-    arrays.
+    flux[j, e] = the mass of table 3 crossing it outward (`_edge_flux`). psn, ddn, rg, iv, res: work arrays.
     """
 
     #Ring edges: log-spaced from 1e-3 R200c until du apart (by multiplication), then uniform
@@ -686,13 +682,14 @@ def _arc_fraction(rho, psi, d, iv):
 
 
 @njit(nogil = True, cache = True, inline = 'always')
-def _gnomonic_push(v, u, hv, e1, e2):
-    """The unit-vector shift u at the point v in the gnomonic plane about hv (axes e1, e2): the projection's derivative."""
+def _gnomonic_push(vx, vy, vz, u, hv, e1, e2):
+    """The unit-vector shift u at the point (vx, vy, vz) in the gnomonic plane about hv (axes e1, e2): the projection's
+    derivative."""
 
-    cv = v[0]*hv[0] + v[1]*hv[1] + v[2]*hv[2]
+    cv = vx*hv[0] + vy*hv[1] + vz*hv[2]
     uh = u[0]*hv[0] + u[1]*hv[1] + u[2]*hv[2]
-    X  = (v[0]*e1[0] + v[1]*e1[1] + v[2]*e1[2]) / cv
-    Y  = (v[0]*e2[0] + v[1]*e2[1] + v[2]*e2[2]) / cv
+    X  = (vx*e1[0] + vy*e1[1] + vz*e1[2]) / cv
+    Y  = (vx*e2[0] + vy*e2[1] + vz*e2[2]) / cv
     return (u[0]*e1[0] + u[1]*e1[1] + u[2]*e1[2] - X * uh) / cv, (u[0]*e2[0] + u[1]*e2[1] + u[2]*e2[2] - Y * uh) / cv
 
 
