@@ -26,12 +26,12 @@ def _neighbours_many(nside, pix):
 
 
 @njit
-def _corners_many(nside, pix, fast = False):
+def _corners_many(nside, pix):
     out = np.empty((pix.size, 3, 4))
     tmp = np.empty((4, 3))
 
     for i in range(pix.size):
-        K.hp_corners(nside, pix[i], tmp, fast)
+        K.hp_corners(nside, pix[i], tmp)
         out[i] = tmp.T
 
     return out
@@ -56,14 +56,14 @@ def _pixels(nside, rng):
 
 @pytest.mark.parametrize("nside", [1, 2, 8, 64, 1024])
 def test_pixel_geometry_matches_healpy(nside):
-    """Pixel centres, neighbours and corners of the numba HEALPix ports equal healpy's (RING), including the polar caps."""
+    """Pixel centres and neighbours of the numba HEALPix ports equal healpy's (RING), including the polar caps, and corners agree
+    to 1e-15 (inline sin and cos)."""
 
     pix = _pixels(nside, np.random.default_rng(1))
 
     assert np.array_equal(_pix2vec_many(nside, pix), np.stack(hp.pix2vec(nside, pix), axis = 1))
     assert np.array_equal(_neighbours_many(nside, pix), hp.get_all_neighbours(nside, pix))
-    assert np.array_equal(_corners_many(nside, pix), np.asarray(hp.boundaries(nside, pix, step = 1)).reshape(-1, 3, 4))
-    assert np.allclose(_corners_many(nside, pix, True), np.asarray(hp.boundaries(nside, pix, step = 1)).reshape(-1, 3, 4), rtol = 0, atol = 1e-15)
+    assert np.allclose(_corners_many(nside, pix), np.asarray(hp.boundaries(nside, pix, step = 1)).reshape(-1, 3, 4), rtol = 0, atol = 1e-15)
 
 
 @pytest.mark.parametrize("nside", [1, 2, 8, 64, 1024])

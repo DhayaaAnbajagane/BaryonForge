@@ -112,13 +112,19 @@ def _pair_distances(x, y, z, hid, hvec, D):
     r = np.empty(x.size)
 
     for i in range(x.size):
-        h          = hid[i]
-        d          = D[h]
-        px, py, pz = x[i]*d, y[i]*d, z[i]*d
-        dx, dy, dz = px - hvec[h, 0]*d, py - hvec[h, 1]*d, pz - hvec[h, 2]*d
-        r[i]       = np.sqrt((dx*dx + dy*dy) + dz*dz)
+        px, py, pz, dx, dy, dz = _pair_separation(x[i], y[i], z[i], hvec[hid[i]], D[hid[i]])
+        r[i]                   = np.sqrt((dx*dx + dy*dy) + dz*dz)
 
     return r
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _pair_separation(x, y, z, hv, d):
+    """The position (x, y, z) * d of a pixel with unit vector (x, y, z) at the distance d of a halo with unit vector hv, and
+    its separation from the halo."""
+
+    px, py, pz = x*d, y*d, z*d
+    return px, py, pz, px - hv[0]*d, py - hv[1]*d, pz - hv[2]*d
 
 
 @njit(nogil = True, error_model = 'numpy', cache = True) #numpy semantics: 0/0 = nan for a pixel at the halo center
@@ -132,10 +138,7 @@ def _unit_vector_shift(x, y, z, hid, hvec, D, r, disp):
     out = np.empty((P, 3))
 
     for i in range(P):
-        h          = hid[i]
-        d          = D[h]
-        px, py, pz = x[i]*d, y[i]*d, z[i]*d
-        dx, dy, dz = px - hvec[h, 0]*d, py - hvec[h, 1]*d, pz - hvec[h, 2]*d
+        px, py, pz, dx, dy, dz = _pair_separation(x[i], y[i], z[i], hvec[hid[i]], D[hid[i]])
 
         ox = disp[i] * (dx / r[i])
         oy = disp[i] * (dy / r[i])
@@ -231,13 +234,13 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
 
 @njit(nogil = True, cache = True)
 def _map_weights_cubic(nside, pix, offsets, rt0, rt1, rt2, rt3, c_pix, c_w):
-    """The map's transport with the cubic deposit: the 16 pixels and weights (c_pix, c_w of shape (n, 16)) of the moved pixels pix,
-    each at its centre displaced by offsets[pix]."""
+    """The map's transport with the cubic deposit: the 16 pixels and weights (c_pix, c_w of shape (n, 16)) of the pixels pix,
+    each at its centre displaced by offsets[pix] (`_deposit_weights`)."""
 
     for j in range(pix.size):
         p       = pix[j]
         x, y, z = hp_pix2vec(nside, p)
-        hp_interp_cubic(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, c_pix[j], c_w[j])
+        _deposit_weights(nside, p, x, y, z, offsets[p], rt0, rt1, rt2, rt3, c_pix[j], c_w[j], True)
 
 
 #=======================================================================================================================
@@ -287,7 +290,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
     dlx  = lnxg[1] - lnxg[0]
     nw   = 16 if cubic else 4
     vec  = np.empty((n, 3))
-    res  = np.empty(4)
+    res  = np.empty(3)
     nb   = np.empty(8, dtype = np.int64)
     iv   = np.empty((8, 2))
     cp   = np.empty(16, dtype = np.int64)
@@ -381,7 +384,8 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
 
                 for e in range(4):
                     q         = nb[_EDGE_NB[e]]
-                    jq        = _seg_find(pix, a, b, q)
+                    jq        = a + np.searchsorted(pix[a:b], q)                  #its pair in the halo, or -1
+                    jq        = jq if (jq < b and pix[jq] == q) else -1
                     nbe[i, e] = q
                     nbc[i, e] = jq >= 0 and isc[jq]
                     if nbc[i, e] and q < pix[j]: continue                  #(counted by the other core pixel)
@@ -433,8 +437,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
         nu = nd0
         for q in range(nd0, nd):
             p = idx[q]
-            s = (p * 2654435761) & hmask
-            while hk[s] != -1 and hk[s] != p: s = (s + 1) & hmask
+            s = _hash_slot(hk, p, hmask)
             if hk[s] == -1:
                 hk[s] = p; hpos[s] = nu; hts[nu - nd0] = s
                 idx[nu] = p; val[nu] = val[q]; nu += 1
@@ -698,7 +701,7 @@ def _poly_normals(px, py, psi, d):
     """Outward normal angle psi[e] of each edge e of the convex quadrilateral (px, py), and the distance d[e] of its line from
     the origin (positive if the origin is on the inner side)."""
 
-    sgn = 1.0 if ((px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0])) > 0 else -1.0
+    sgn = _orientation(px, py)
 
     for e in range(4):
         x0, y0 = px[e], py[e]
@@ -736,29 +739,21 @@ def _poly_range(px, py, d):
 def _edge_shift(px, py, e, dx, dy):
     """n_e . (dx, dy) for the outward unit normal n_e of edge e of the convex quadrilateral (px, py) (as _poly_normals)."""
 
-    sgn    = 1.0 if ((px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0])) > 0 else -1.0
+    sgn    = _orientation(px, py)
     ex, ey = px[(e + 1) % 4] - px[e], py[(e + 1) % 4] - py[e]
     L      = max(np.sqrt(ex*ex + ey*ey), 1e-300)
     return sgn * (ey * dx - ex * dy) / L
 
 
-@njit(nogil = True, cache = True)
-def _seg_find(pix, a, b, q):
-    """Index of pixel q in the sorted pix[a:b], or -1."""
+@njit(nogil = True, cache = True, inline = 'always')
+def _orientation(px, py):
+    """1 if the convex quadrilateral (px, py) runs counter-clockwise, else -1."""
 
-    lo, hi = a, b
-
-    while lo < hi:
-        mid = (lo + hi) >> 1
-
-        if pix[mid] < q: lo = mid + 1
-        else:            hi = mid
-
-    return lo if (lo < b and pix[lo] == q) else -1
+    return 1.0 if ((px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0])) > 0 else -1.0
 
 
 @njit(nogil = True, cache = True)
-def _deposit_weights(nside, pix, x, y, z, off, rt0, rt1, rt2, rt3, cp, cw, cubic = False):
+def _deposit_weights(nside, pix, x, y, z, off, rt0, rt1, rt2, rt3, cp, cw, cubic):
     """Deposit of the pixel pix (centre x, y, z) displaced by the unit-vector offset off: its 4 pixels and bilinear weights, or with
     `cubic` its 16 pixels and cubic weights (`hp_interp_cubic`; cp, cw of size 16); a pixel with no offset stays in place (weights
     1, 0, ...), as in the map's transport."""
@@ -779,7 +774,7 @@ def _chunk_corners(nside, pix):
 
     upix, uid = _unique_pixels(pix)
     ucrn      = np.empty((upix.size, 4, 3))
-    for q in range(upix.size): hp_corners(nside, upix[q], ucrn[q], True)
+    for q in range(upix.size): hp_corners(nside, upix[q], ucrn[q])
     return ucrn, uid
 
 
@@ -798,14 +793,23 @@ def _unique_pixels(pix):
 
     for j in range(pix.size):
         p = pix[j]
-        k = (p * 0x9E3779B1) & (size - 1)
-        while keys[k] != -1 and keys[k] != p: k = (k + 1) & (size - 1)
+        k = _hash_slot(keys, p, size - 1)
 
         if keys[k] == -1:
             keys[k] = p; slot[k] = nu; upix[nu] = p; nu += 1
         uid[j] = slot[k]
 
     return upix[:nu], uid
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _hash_slot(keys, p, mask):
+    """The slot of the pixel p in the open-addressing hash `keys` (size mask + 1, a power of 2; -1 for an empty slot, linear
+    probing): its own slot, or the empty one where it goes."""
+
+    s = (p * 0x9E3779B1) & mask
+    while keys[s] != -1 and keys[s] != p: s = (s + 1) & mask
+    return s
 
 
 @njit(nogil = True, cache = True)
@@ -913,18 +917,18 @@ def hp_neighbours(nside, pix, out):
 
 
 @njit(nogil = True, cache = True)
-def hp_corners(nside, pix, out, fast = False):
-    """The 4 corners of RING pixel pix (healpy.boundaries with step = 1: N, W, S, E) into out[k, 0:3]; with `fast`, with the
-    inline sin and cos (within ~1 ulp of healpy's)."""
+def hp_corners(nside, pix, out):
+    """The 4 corners of RING pixel pix (healpy.boundaries with step = 1: N, W, S, E) into out[k, 0:3], with the inline sin and
+    cos (within ~1 ulp of healpy's)."""
 
     ix, iy, face = _ring2xyf(nside, pix)
     dc           = 0.5 / nside
     xc           = (ix + 0.5) / nside
     yc           = (iy + 0.5) / nside
-    out[0, 0], out[0, 1], out[0, 2] = _xyf2vec(xc + dc, yc + dc, face, fast)
-    out[1, 0], out[1, 1], out[1, 2] = _xyf2vec(xc - dc, yc + dc, face, fast)
-    out[2, 0], out[2, 1], out[2, 2] = _xyf2vec(xc - dc, yc - dc, face, fast)
-    out[3, 0], out[3, 1], out[3, 2] = _xyf2vec(xc + dc, yc - dc, face, fast)
+    out[0, 0], out[0, 1], out[0, 2] = _xyf2vec(xc + dc, yc + dc, face)
+    out[1, 0], out[1, 1], out[1, 2] = _xyf2vec(xc - dc, yc + dc, face)
+    out[2, 0], out[2, 1], out[2, 2] = _xyf2vec(xc - dc, yc - dc, face)
+    out[3, 0], out[3, 1], out[3, 2] = _xyf2vec(xc + dc, yc - dc, face)
 
 
 @njit(nogil = True, cache = True)
@@ -935,47 +939,24 @@ def hp_interp_tab(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt, fast 
 
     npix = 12 * nside * nside
     r    = np.sqrt(x*x + y*y + z*z)
-    cz   = z / r
 
     if fast: theta, phi = _atan2_c(np.sqrt(x*x + y*y), z), _atan2_c(y, x)
     else:    theta, phi = np.arctan2(np.sqrt(x*x + y*y), z), np.arctan2(y, x)
     if phi < 0: phi += 2 * np.pi
-    az = abs(cz)
 
-    if az <= 2.0 / 3.0:
-        ir1 = np.int64(nside * (2 - 1.5 * cz))
-    else:
-        ir1 = np.int64(nside * np.sqrt(3 * (1 - az)))
-        if cz <= 0: ir1 = 4 * nside - ir1 - 1
-
+    ir1            = _ring_above(nside, z / r)
     ir2            = ir1 + 1
     theta1, theta2 = 0.0, 0.0
 
     if ir1 > 0:
-        sp, nr, theta1, shift = rstart[ir1], rnpix[ir1], rtheta[ir1], rshift[ir1]
-        dphi = 2 * np.pi / nr
-        tmp  = phi / dphi - 0.5 * shift
-        i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
-        w1   = (phi - (i1 + 0.5 * shift) * dphi) / dphi
-        i2   = i1 + 1
-
-        if i1 < 0:   i1 += nr
-        if i2 >= nr: i2 -= nr
-        pix[0] = sp + i1; pix[1] = sp + i2
-        wgt[0] = 1 - w1;  wgt[1] = w1
+        theta1             = rtheta[ir1]
+        pix[0], pix[1], w1 = _ring_pair(phi, rstart[ir1], rnpix[ir1], rshift[ir1])
+        wgt[0], wgt[1]     = 1 - w1, w1
 
     if ir2 < 4 * nside:
-        sp, nr, theta2, shift = rstart[ir2], rnpix[ir2], rtheta[ir2], rshift[ir2]
-        dphi = 2 * np.pi / nr
-        tmp  = phi / dphi - 0.5 * shift
-        i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
-        w1   = (phi - (i1 + 0.5 * shift) * dphi) / dphi
-        i2   = i1 + 1
-
-        if i1 < 0:   i1 += nr
-        if i2 >= nr: i2 -= nr
-        pix[2] = sp + i1; pix[3] = sp + i2
-        wgt[2] = 1 - w1;  wgt[3] = w1
+        theta2             = rtheta[ir2]
+        pix[2], pix[3], w1 = _ring_pair(phi, rstart[ir2], rnpix[ir2], rshift[ir2])
+        wgt[2], wgt[3]     = 1 - w1, w1
 
     if ir1 == 0:
         wtheta  = theta / theta2
@@ -999,6 +980,22 @@ def hp_interp_tab(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt, fast 
         wgt[2] *= wtheta;       wgt[3] *= wtheta
 
 
+@njit(nogil = True, cache = True, inline = 'always')
+def _ring_pair(phi, sp, nr, shift):
+    """The 2 pixels of a ring (start pixel sp, nr pixels, shift) about the longitude phi, and the bilinear weight of the
+    second (healpix_cxx get_interpol)."""
+
+    dphi = 2 * np.pi / nr
+    tmp  = phi / dphi - 0.5 * shift
+    i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
+    w1   = (phi - (i1 + 0.5 * shift) * dphi) / dphi
+    i2   = i1 + 1
+
+    if i1 < 0:   i1 += nr
+    if i2 >= nr: i2 -= nr
+    return sp + i1, sp + i2, w1
+
+
 @njit(nogil = True, cache = True)
 def hp_interp_cubic(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt):
     """
@@ -1010,17 +1007,10 @@ def hp_interp_cubic(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt):
     """
 
     r     = np.sqrt(x*x + y*y + z*z)
-    cz    = z / r
     theta = _atan2_c(np.sqrt(x*x + y*y), z)
     phi   = _atan2_c(y, x)
     if phi < 0: phi += 2 * np.pi
-    az    = abs(cz)
-
-    if az <= 2.0 / 3.0:
-        ir1 = np.int64(nside * (2 - 1.5 * cz))
-    else:
-        ir1 = np.int64(nside * np.sqrt(3 * (1 - az)))
-        if cz <= 0: ir1 = 4 * nside - ir1 - 1
+    ir1   = _ring_above(nside, z / r)
 
     if (ir1 < 2) or (ir1 + 2 > 4 * nside - 1) or (rnpix[ir1 - 1] < 8) or (rnpix[ir1 + 2] < 8):
         hp_interp_tab(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt, True)
@@ -1028,29 +1018,30 @@ def hp_interp_cubic(nside, x, y, z, rstart, rnpix, rtheta, rshift, pix, wgt):
             pix[k] = pix[0]; wgt[k] = 0.0
         return
 
-    #Catmull-Rom weights of the rings ir1 - 1 .. ir1 + 2
-    t  = (theta - rtheta[ir1]) / (rtheta[ir1 + 1] - rtheta[ir1])
-    t2 = t * t; t3 = t2 * t
-    a0, a1 = 0.5 * (-t + 2.0 * t2 - t3), 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3)
-    a2, a3 = 0.5 * (t + 4.0 * t2 - 3.0 * t3), 0.5 * (-t2 + t3)
+    #The rings ir1 - 1 .. ir1 + 2 and, on each, the 4 pixels about the longitude
+    a = _catmull_rom((theta - rtheta[ir1]) / (rtheta[ir1 + 1] - rtheta[ir1]))
 
     for q in range(4):
-        aq   = a0 if q == 0 else (a1 if q == 1 else (a2 if q == 2 else a3))
-        ir   = ir1 - 1 + q
+        ir         = ir1 - 1 + q
         sp, nr, sh = rstart[ir], rnpix[ir], rshift[ir]
-        tmp  = phi * (nr * (0.5 / np.pi)) - 0.5 * sh                          #(the ring's pixels per radian: no division)
-        i1   = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
-        s    = tmp - i1
-        s2   = s * s; s3 = s2 * s
+        tmp        = phi * (nr * (0.5 / np.pi)) - 0.5 * sh                    #(the ring's pixels per radian: no division)
+        i1         = np.int64(tmp) - 1 if tmp < 0 else np.int64(tmp)
+        b          = _catmull_rom(tmp - i1)
 
         for e in range(4):
             i = i1 - 1 + e
             if i < 0:     i += nr
             elif i >= nr: i -= nr
-            b = 0.5 * (-s + 2.0 * s2 - s3) if e == 0 else (0.5 * (2.0 - 5.0 * s2 + 3.0 * s3) if e == 1 else
-                (0.5 * (s + 4.0 * s2 - 3.0 * s3) if e == 2 else 0.5 * (-s2 + s3)))
             pix[4*q + e] = sp + i
-            wgt[4*q + e] = aq * b
+            wgt[4*q + e] = a[q] * b[e]
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _catmull_rom(t):
+    """The Catmull-Rom weights of the nodes -1, 0, 1, 2 at the fraction t between nodes 0 and 1."""
+
+    t2 = t * t; t3 = t2 * t
+    return 0.5 * (-t + 2.0 * t2 - t3), 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3), 0.5 * (t + 4.0 * t2 - 3.0 * t3), 0.5 * (-t2 + t3)
 
 
 def hp_ring_tables(nside):
@@ -1215,9 +1206,9 @@ def _xyf2ring(nside, ix, iy, face):
 
 
 @njit(nogil = True, cache = True)
-def _xyf2vec(x, y, face, fast):
-    """Unit vector of the point (x, y) (continuous coordinates) of face `face` (healpix_cxx xyf2loc, loc2vec); fast: the inline
-    sin / cos (`_sincos_c`) instead of libm's."""
+def _xyf2vec(x, y, face):
+    """Unit vector of the point (x, y) (continuous coordinates) of face `face` (healpix_cxx xyf2loc, loc2vec), with the inline
+    sin / cos (`_sincos_c`)."""
 
     jr            = _JRLL[face] - x - y
     sth, have_sth = 0.0, False
@@ -1243,37 +1234,26 @@ def _xyf2vec(x, y, face, fast):
     phi = 0.0 if nr < 1e-15 else (0.25 * np.pi * tmp) / nr
     if not have_sth: sth = np.sqrt((1.0 - z) * (1.0 + z))
 
-    if fast: sp, cp = _sincos_c(phi)
-    else:    sp, cp = np.sin(phi), np.cos(phi)
+    sp, cp = _sincos_c(phi)
     return sth * cp, sth * sp, z
 
 
 @njit(nogil = True, cache = True)
 def _ring_info(nside, ring):
-    """Start pixel, number of pixels, colatitude and shift of ring `ring` (healpix get_ring_info2)."""
+    """Start pixel, number of pixels, colatitude and shift of ring `ring` (healpix get_ring_info2: `_ring_small` and the
+    colatitude, from the northern ring of the same latitude)."""
 
-    npix  = 12 * nside * nside
-    ncap  = 2 * nside * (nside - 1)
-    fact2 = 4.0 / npix
-    fact1 = (nside << 1) * fact2
+    fact2 = 4.0 / (12 * nside * nside)
     north = 4 * nside - ring if ring > 2 * nside else ring
 
     if north < nside:
         tmp   = north * north * fact2
         theta = np.arctan2(np.sqrt(tmp * (2 - tmp)), 1 - tmp)
-        nr    = 4 * north
-        shift = True
-        start = 2 * north * (north - 1)
     else:
-        theta = np.arccos((2 * nside - north) * fact1)
-        nr    = 4 * nside
-        shift = ((north - nside) & 1) == 0
-        start = ncap + (north - nside) * nr
+        theta = np.arccos((2 * nside - north) * ((nside << 1) * fact2))
 
-    if north != ring:
-        theta = np.pi - theta
-        start = npix - start - nr
-    return start, nr, theta, shift
+    start, nr, shift = _ring_small(nside, ring)
+    return start, nr, (np.pi - theta if north != ring else theta), shift
 
 
 @njit(nogil = True, cache = True)
@@ -1454,7 +1434,6 @@ def _precompile():
             (_split_moved,       (i1, f2, f1)),
             (regrid_pixels_hpix, (f1, f1, i2, f2)),
             (regrid_pixels_hpix, (f1, f1, i2F, f2F)),
-            (_table_at_centres,  (f3, f1, f1, f1, f2F, f1, f1, f1, f1, i1, f1, f1, f1, f1)),
             (_table_at_centres,  (f3, f1, f1, f1, f2, f1, f1, f1, f1, i1, f1, f1, f1, f1)),
             (_ring_info,         (i8, i8)),
             (_discs,             (i8, f2, f1, i1, i8, i1, i1, f1, i1)),
