@@ -22,6 +22,7 @@ Test index:
     test_edge_flux_line_integral: the cross term's edge flux (_edge_flux) vs a brute-force line integral of a cuspy profile.
     test_parallel_deposit_chunks_never_share_pixels: checks the in-place deposit chunks run at once never share pixels.
     test_invalid_halos_raise: checks halos with a non-finite property or at z = 0 raise a clear error.
+    test_corrections_need_consistent_profiles: checks the one-halo profile is a DMO component, and n_jobs-independent corrections.
 """
 
 import warnings
@@ -705,3 +706,37 @@ def test_invalid_halos_raise():
         cat = bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z], params.copy())
         with pytest.raises(ValueError, match = 'non-finite'):
             bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=GaussianProfile(), verbose=False).process()
+
+
+def test_corrections_need_consistent_profiles():
+    #The corrections' one-halo profile (DMO.DarkMatter) must be a component of the DMO profile, and their result must not
+    #depend on n_jobs, also for a map whose sums are not exact in floating point
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE, M, z_h  = 128, 1e15, 0.3
+    z_lo, z_hi     = 0.28, 0.32
+    chi_lo, chi_hi = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi])))
+    chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + z_h))
+    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - M) / (4*np.pi*chi_h**2)
+    vec    = np.stack(hp.pix2vec(NSIDE, np.arange(hp.nside2npix(NSIDE))), axis = 1)
+    R      = np.arccos(np.clip(vec @ hp.ang2vec(30.0, 10.0, lonlat=True), -1, 1)) * chi_h
+    dmo    = (floor + M / (2*np.pi*1.5**2) * np.exp(-R**2/2/1.5**2)) * (4*np.pi/vec.shape[0]) * chi_h**2
+    dmo   *= 1 + 1e-3 * np.random.default_rng(2).normal(size = dmo.size)       #(not exact sums)
+    cat    = bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z_h], params.copy())
+
+    def run(width_1h, n_jobs = 1):
+        DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(2.5, floor)
+        DMO.DarkMatter = FloorGaussian(width_1h, 0.0)
+        for P in (DMO, DMB, DMO.DarkMatter): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+        D = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+        D.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                             R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
+        shell = bfg.LightconeShell(map=dmo, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=D, verbose=False, n_jobs=n_jobs, use_corrections=True).process()
+
+    with pytest.raises(ValueError, match = 'one-halo component'):
+        run(0.5)                                                                #(denser than the DMO profile at its centre)
+    assert np.array_equal(run(1.5), run(1.5, n_jobs = 3))

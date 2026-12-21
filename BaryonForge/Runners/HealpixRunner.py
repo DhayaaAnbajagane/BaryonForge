@@ -9,7 +9,7 @@ from scipy import interpolate
 from ..utils.Tabulate import _get_parameter, _set_parameter, _record_parameters, _restore_parameters
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius, _batch_method
 from ..Profiles.BaryonCorrection import Baryonification2D
-from ._chunks import (_add_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _bucket_bounds, _scatter_entries, _zeros,
+from ._chunks import (_add_at, _adder, _row_adder, _bucket_entries, _bucket_bounds, _scatter_entries, _zeros,
                       _all_close_to_zero, _nonzero, _sum, _max_row_norm, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
 from ._kernels import (_discs, _pix_vectors, _pair_vectors, _pair_distances, _unit_vector_shift, _split_moved, regrid_pixels_hpix,
                        _map_weights_cubic, _correction_pairs, _table_at_centres, _table_at_x, hp_ring_tables)
@@ -434,12 +434,11 @@ class BaryonifyShell(DefaultRunner):
             return orig_map
 
 
-        #Build interpolator between redshift and ang-diam-dist. Assume we never use z > 30
+        #Build interpolator between redshift and ang-diam-dist.
         z_m = np.max(self.HaloLightConeCatalog.cat['z'])
         z_t = np.linspace(0, z_m + 0.1, 1000)
         D_a = interpolate.CubicSpline(z_t, ccl.angular_diameter_distance(cosmo, 1/(1 + z_t)))
 
-        assert np.max(self.HaloLightConeCatalog.cat['z']) <= 30, f"We assume max(z) = 30, but your catalog has max(z) = {np.max(self.HaloLightConeCatalog.cat['z'])}"
         keys = _check_p_keys(self.model) #Names of extra (tabulated) model parameters
         H    = self._halo_table(cosmo, D_a, keys)
 
@@ -480,7 +479,7 @@ class BaryonifyShell(DefaultRunner):
             off      = offsets(halos, hid, x, y, z)
 
             #Sorted into the accumulating threads' pixel ranges (each thread then adds only its own)
-            if n_threads > 1: return _bucket_rows(pix, off, n_threads, orig_map.size)
+            if n_threads > 1: return _bucket_entries(pix, off, n_threads, orig_map.size)
             return pix, off, None
 
 
@@ -769,6 +768,11 @@ class BaryonifyShell(DefaultRunner):
                         disp[i, j]    = np.where(x < self.epsilon_max, np.nan_to_num(d), 0.0)
         finally:
             _restore_parameters(orig)
+
+        #The one-halo profile must be a component of the DMO profile (with the two-halo term, if any, the rest)
+        if np.any(logS[1] > logS[0] + 0.05):
+            raise ValueError("use_corrections needs DMO.DarkMatter to be the one-halo component of the DMO profile, but its projected "
+                             "profile exceeds the DMO profile's (eg. a different projection depth, proj_cutoff, than the DMO profile).")
 
         #Untransported tables through the same remap (d = 0), so that they agree exactly with the transported ones where d = 0
         tabs = np.stack([_transport_table(lnxg, logS[0]), _transport_table(lnxg, logS[0], disp),
