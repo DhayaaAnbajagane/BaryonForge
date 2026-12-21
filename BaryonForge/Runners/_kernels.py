@@ -103,38 +103,29 @@ def _pair_vectors(nside, pix, hidx, hvec, x, y, z, cosg):
 
 
 @njit(nogil = True, cache = True)
-def _pair_geometry(x, y, z, hid, hvec, D, full):
+def _pair_distances(x, y, z, hid, hvec, D):
     """
-    For every (halo, pixel) pair, with (x, y, z) the pixel's unit vector and `hid` the index of its halo:
-    the distance between the pixel and the halo (physical Mpc, at the halo's distance `D`), and, if `full`,
-    the pixel position `vec * D` and the separation `vec * D - vec_halo * D`.
+    For every (halo, pixel) pair, with (x, y, z) the pixel's unit vector and `hid` the index of its halo: the distance
+    |vec * D - vec_halo * D| between the pixel and the halo (physical Mpc, at the halo's distance `D`).
     """
 
-    P    = x.size
-    r    = np.empty(P)
-    pos  = np.empty((P if full else 0, 3))
-    diff = np.empty((P if full else 0, 3))
+    r = np.empty(x.size)
 
-    for i in range(P):
+    for i in range(x.size):
         h          = hid[i]
         d          = D[h]
         px, py, pz = x[i]*d, y[i]*d, z[i]*d
         dx, dy, dz = px - hvec[h, 0]*d, py - hvec[h, 1]*d, pz - hvec[h, 2]*d
         r[i]       = np.sqrt((dx*dx + dy*dy) + dz*dz)
 
-        if full:
-            pos[i, 0],  pos[i, 1],  pos[i, 2]  = px, py, pz
-            diff[i, 0], diff[i, 1], diff[i, 2] = dx, dy, dz
-
-    return r, pos, diff
+    return r
 
 
 @njit(nogil = True, error_model = 'numpy', cache = True) #numpy semantics: 0/0 = nan for a pixel at the halo center
 def _unit_vector_shift(x, y, z, hid, hvec, D, r, disp):
     """
-    Change of each pixel's unit vector when its position moves by `disp` along its separation from its halo (`hid`), with
-    the position, the separation and its length `r` as in `_pair_geometry` (offsets that are not finite, eg. for a pixel at
-    the halo center, are set to zero).
+    Change of each pixel's unit vector when its position (vec * D) moves by `disp` along its separation from its halo (`hid`),
+    of length `r` (`_pair_distances`). Offsets that are not finite, eg. for a pixel at the halo center, are set to zero.
     """
 
     P   = x.size
@@ -381,7 +372,8 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar,
             je += ne
 
             #The cross term: the move at each edge of a core pixel, the mean of the push of the two pixels across it in the
-            #gnomonic plane (each edge once: between two core pixels, by the one with the lower pixel index)
+            #gnomonic plane (each edge once: between two core pixels, by the one with the lower pixel index). The neighbours
+            #across the edges (NW, SW, SE, NE) always exist; only the corner neighbours can be missing (-1)
             for c in range(cseg[h], cseg[h + 1]):
                 j, i   = core[c], poly[core[c] - a]
                 gx, gy = _gnomonic_push(vec[j], upush[j], hv, e1, e2)
@@ -1457,7 +1449,7 @@ def _precompile():
     i1, i2, i2F         = T.int64[::1], T.int64[:, ::1], T.int64[::1, :]
     b1                  = T.boolean[::1]
 
-    sigs = [(_pair_geometry,     (f1, f1, f1, i1, f2, f1, b)),
+    sigs = [(_pair_distances,    (f1, f1, f1, i1, f2, f1)),
             (_unit_vector_shift, (f1, f1, f1, i1, f2, f1, f1, f1)),
             (_split_moved,       (i1, f2, f1)),
             (regrid_pixels_hpix, (f1, f1, i2, f2)),

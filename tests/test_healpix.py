@@ -21,6 +21,7 @@ Test index:
     test_option_validation: checks the deposit tied to use_corrections, and removed options.
     test_edge_flux_line_integral: the cross term's edge flux (_edge_flux) vs a brute-force line integral of a cuspy profile.
     test_parallel_deposit_chunks_never_share_pixels: checks the in-place deposit chunks run at once never share pixels.
+    test_invalid_halos_raise: checks halos with a non-finite property or at z = 0 raise a clear error.
 """
 
 import warnings
@@ -693,3 +694,14 @@ def test_parallel_deposit_chunks_never_share_pixels():
         chunks = _deposit_chunks(pix, NSIDE, np.linalg.norm(off, axis = 1).max(), cubic, min_size = 0)
         assert len(chunks) >= 3 and not shared(chunks, cubic)
         assert shared(np.array_split(pix, pix.size // (64 * NSIDE)), cubic)
+
+
+def test_invalid_halos_raise():
+    #A halo with a non-finite mass, or at the observer (z = 0: its cutout would be the whole sky), raises a clear error
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    shell  = bfg.LightconeShell(map=np.ones(hp.nside2npix(16)), cosmo=params.copy())
+    for M, z in ((np.nan, 0.3), (1e14, 0.0)):
+        cat = bfg.HaloLightConeCatalog([30.0], [10.0], [M], [z], params.copy())
+        with pytest.raises(ValueError, match = 'non-finite'):
+            bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=GaussianProfile(), verbose=False).process()

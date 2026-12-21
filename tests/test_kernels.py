@@ -130,3 +130,11 @@ def test_precompiled_signatures_are_current():
 
     for module in (K, _chunks, Tabulate):
         assert module._precompile() == [], module.__name__
+
+
+def test_edge_neighbours_exist():
+    """The neighbours across a pixel's edges (NW, SW, SE, NE; the cross term's) always exist: only corner ones can be -1."""
+
+    for nside in (1, 2, 4, 16, 64):
+        nb = _neighbours_many(nside, np.arange(hp.nside2npix(nside)))
+        assert np.all(nb[K._EDGE_NB] >= 0)

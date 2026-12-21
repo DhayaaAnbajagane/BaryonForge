@@ -8,9 +8,10 @@ from contextlib import contextmanager
 from scipy import interpolate
 from ..utils.Tabulate import _get_parameter, _set_parameter, _record_parameters, _restore_parameters
 from ..utils.misc import _default_mass_def, _runner_cosmology, _check_p_keys, _halo_radius, _batch_method
+from ..Profiles.BaryonCorrection import Baryonification2D
 from ._chunks import (_add_at, _adder, _row_adder, _bucket_entries, _bucket_rows, _bucket_bounds, _scatter_entries, _zeros,
                       _all_close_to_zero, _nonzero, _sum, _max_row_norm, _n_threads, _chunk_bounds, _run_chunks, _evaluate_pairs)
-from ._kernels import (_discs, _pix_vectors, _pair_vectors, _pair_geometry, _unit_vector_shift, _split_moved, regrid_pixels_hpix,
+from ._kernels import (_discs, _pix_vectors, _pair_vectors, _pair_distances, _unit_vector_shift, _split_moved, regrid_pixels_hpix,
                        _map_weights_cubic, _correction_pairs, _table_at_centres, _table_at_x, hp_ring_tables)
 
 
@@ -49,7 +50,7 @@ class DefaultRunner(object):
         A parameter specifying the maximum size, in units of halo radius, of cutouts made around
         each halo during painting/baryonification.
 
-    model : object, optional
+    model : object
         An object that generates profiles or displacements. For example, see `Baryonification2D` or `Pressure`
 
     use_ellipticity : bool, optional
@@ -61,6 +62,18 @@ class DefaultRunner(object):
         An instance of a mass definition object from the CCL (Core Cosmology Library), specifying
         the mass definition to be used. Default is None, in which case the mass definition of `model` is used (or 200c, if `model` has none).
 
+    include_pixel_size : bool, optional
+        Only used when painting, not baryonifying.
+        If True, then the returned map is multiplied by the area of the pixel.
+        Thus, painting with a surface density profile results in a Mass map.
+        Defaults to False.
+
+        Note that the pixel area is computed as `pixarea * D_A**2` with the *physical*
+        angular diameter distance, so this only gives the right answer for a profile
+        that has already been converted to physical units with
+        `ComovingToPhysical(..., factor = -3)`. Painting a raw comoving surface density
+        with this flag leaves the map a factor of `a**2` off.
+
     verbose : bool, optional
         A flag to enable verbose output for logging or debugging purposes. Default is True.
 
@@ -71,42 +84,11 @@ class DefaultRunner(object):
 
     Attributes
     ----------
-    HaloLightConeCatalog : object
-        The halo lightcone catalog instance.
-
-    LightconeShell : object
-        The lightcone shell instance.
+    HaloLightConeCatalog, LightconeShell, model, epsilon_max, mass_def, include_pixel_size, verbose, n_jobs, use_ellipticity
+        The inputs above.
 
     cosmo : object
         The cosmology object extracted from `HaloLightConeCatalog`.
-
-    model : object
-        The model used for baryonification or profile painting.
-
-    epsilon_max : float
-        The maximum radius, in halo radius units, of cutouts around halos.
-
-    mass_def : object
-        The mass definition object.
-
-    verbose : bool, optional
-        Whether verbose output is enabled. Defaults to True.
-
-    include_pixel_size : bool, optional
-        Only used when painting, not baryonifying.
-        If True, then the returned map is multiplied by the area/volume of the pixel.
-        Thus, painting with a density profile results in a Mass map.
-        Defaults to False.
-
-        Note that the pixel area is computed as `pixarea * D_A**2` with the *physical*
-        angular diameter distance, so this only gives the right answer for a profile
-        that has already been converted to physical units with
-        `ComovingToPhysical(..., factor = -3)`. Painting a raw comoving surface density
-        with this flag leaves the map a factor of `a**2` off.
-
-    use_ellipticity : bool, optional
-        Whether to use ellipticity in calculations. Defaults to False.
-
 
     Methods
     -------
@@ -199,7 +181,7 @@ class DefaultRunner(object):
         """
         Pixels within the cutout of every halo in `halos`. Returns the pixel indices of all (halo, pixel)
         pairs, and the chunk-local index of the halo of each pair. A halo with fewer than `min_pixels`
-        pixels in its cutout uses the 4 pixels nearest to its center instead.
+        pixels in its cutout uses the 4 pixels of HEALPix interpolation at its center instead.
         """
 
         #As hp.query_disc (inclusive = False) per halo, and hp.get_interp_weights at its centre for the small ones, in one kernel
@@ -207,16 +189,14 @@ class DefaultRunner(object):
                       np.asarray(halos, dtype = np.int64), min_pixels, *_ring_tables(NSIDE))
 
 
-    def _chunk_geometry(self, halos, hid, pix, H, NSIDE, full = False):
+    def _chunk_geometry(self, halos, hid, pix, H, NSIDE):
         """
         For every (halo, pixel) pair: the distance between pixel and halo (physical Mpc, at the halo's
-        distance; we assume flat cosmologies, where D_a is the right distance to use here). If `full`, also
-        the pixel's unit vector (x, y, z), its position and its separation vector from the halo.
+        distance; we assume flat cosmologies, where D_a is the right distance to use here).
         """
 
-        x, y, z          = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
-        r_sep, pos, diff = _pair_geometry(x, y, z, hid, np.ascontiguousarray(H['vec'][halos]), H['D'][halos], full)
-        return ((x, y, z), pos, diff, r_sep) if full else r_sep
+        x, y, z = [np.asarray(v, dtype = float) for v in hp.pix2vec(nside = NSIDE, ipix = pix)]
+        return _pair_distances(x, y, z, hid, np.ascontiguousarray(H['vec'][halos]), H['D'][halos])
 
 
     def _evaluate(self, model, method, cosmo, r, hid, halos, H):
@@ -330,8 +310,9 @@ class BaryonifyShell(DefaultRunner):
         deposited with cubic (Catmull-Rom) weights onto 16 pixels (bilinear near the poles). Validated against 3D
         baryonification of a simulation, the result converges with NSIDE at fixed ell. It costs about 5x (NSIDE 1024) to
         6x (NSIDE 4096) the time of the whole-pixel transport. The model must be a `Baryonification2D` whose DMO profile
-        has a one-halo `DarkMatter` component, and the `LightconeShell` must have its edges (`z_min`, `z_max`), which
-        convert model masses to map units.
+        has a one-halo `DarkMatter` component, and the `LightconeShell` must have its edges (`z_min`, `z_max`). The map
+        must cover the full sky: its total, as the shell's mean mass, converts model masses to map units, and its mean is
+        the uniform background.
 
     Attributes
     ----------
@@ -397,7 +378,7 @@ class BaryonifyShell(DefaultRunner):
             if getattr(LightconeShell, 'z_min', None) is None:
                 raise ValueError("use_corrections needs the shell edges (to convert model masses to map units). Pass z_min and z_max to the LightconeShell.")
 
-            if not (hasattr(model, 'DMO') and hasattr(model, 'DMB')):
+            if not isinstance(model, Baryonification2D):
                 raise ValueError("use_corrections needs a Baryonification2D model (with DMO and DMB profiles).")
 
             if not hasattr(model.DMO, 'DarkMatter'):
@@ -427,7 +408,8 @@ class BaryonifyShell(DefaultRunner):
         Notes
         -----
         - This method assumes flat cosmologies for distance calculations.
-        - A `ParamTabulatedProfile` model is required if any property keys (eg. `cdelta`) are used in the model.
+        - A model with extra halo properties (eg. `cdelta`) must be a `ParamTabulatedProfile` or a `BaryonificationClass`
+          tabulated with them (`other_params`), and the catalog must hold them as columns.
         - The method performs a quick check to ensure mass conservation by comparing the sum of the
           new map with the original map.
         """
@@ -461,6 +443,11 @@ class BaryonifyShell(DefaultRunner):
         keys = _check_p_keys(self.model) #Names of extra (tabulated) model parameters
         H    = self._halo_table(cosmo, D_a, keys)
 
+        #A halo with a non-finite property cannot be placed, and one at the observer (D = 0) would have the whole sky as cutout
+        bad = ~(np.isfinite(H['M']) & np.isfinite(H['ra']) & np.isfinite(H['dec']) & (H['D'] > 0))
+        if np.any(bad):
+            raise ValueError(f"{np.sum(bad)} halo(s) in the catalog have a non-finite mass, position or redshift, or z <= 0.")
+
 
         #Halos are projected as if at the center of the shell. Check the projection depth matches the shell
         self._check_projection_depth(cosmo)
@@ -473,11 +460,11 @@ class BaryonifyShell(DefaultRunner):
         def offsets(halos, hid, x, y, z):
             #Displacements of points with unit vectors (x, y, z), each paired with the chunk-local halo `hid`
             hvec, D     = np.ascontiguousarray(H['vec'][halos]), H['D'][halos]
-            r_sep, _, _ = _pair_geometry(x, y, z, hid, hvec, D, False)
+            r_sep       = _pair_distances(x, y, z, hid, hvec, D)
             a           = H['a'][halos][hid]
 
             #Compute the displacement needed. Convert input distance from physical --> comoving.
-            #Then convert the output from comoving --> physical since "pos" is in physical distance
+            #Then convert the output from comoving --> physical, since the pixel positions are physical
             if read_disp is not None: disp = read_disp(r_sep/a, hid, halos) * a
             else:                     disp = self._evaluate(self.model, 'displacement', cosmo, r_sep/a, hid, halos, H) * a
 
@@ -486,7 +473,7 @@ class BaryonifyShell(DefaultRunner):
             return _unit_vector_shift(x, y, z, hid, hvec, D, r_sep, np.asarray(disp, dtype = float))
 
         def chunk_offsets(halos):
-            #If there are less than 4 pixels in a cutout, use the 4 nearest pixels
+            #If there are less than 4 pixels in a cutout, use the 4 pixels around its centre
             pix, hid = self._chunk_pixels(halos, H, NSIDE, min_pixels = 4)
             x, y, z  = np.empty(pix.size), np.empty(pix.size), np.empty(pix.size)
             _pix_vectors(NSIDE, pix, x, y, z)
@@ -612,6 +599,13 @@ class BaryonifyShell(DefaultRunner):
 
         pixsize  = np.sqrt(area)
         polar    = R_ang < _POLAR_MAX_SIZE * pixsize
+
+        #The quadrature works in each halo's gnomonic plane, so its pixels (a polar halo's cutout, the others' core) must lie
+        #well within a hemisphere about the halo
+        if np.any(np.where(polar, H['radius'] + _PAIR_MARGIN * pixsize, x_core * R_ang) + 2 * pixsize > np.pi / 4):
+            raise ValueError("The corrections need each halo's cutout (halos below 4 pixels) or core (the others) within 45 deg of it "
+                             "on the sky. Some halo exceeds this: it is very near the observer, or NSIDE is very coarse.")
+
         cos_core = np.cos(x_core * R / chi)                                             #Cosines of the angular core and cutout radii
         cos_cut  = np.cos(H['radius'])
         hvec     = np.ascontiguousarray(H['vec'])
@@ -729,19 +723,18 @@ class BaryonifyShell(DefaultRunner):
                           f"the center of the shell, without double counting between adjacent shells.")
 
 
-    def _correction_tables(self, cosmo, H, n_x = None, n_M = None, n_z = None):
+    def _correction_tables(self, cosmo, H):
         """
         Profile tables of the corrections on a grid of (log M, z, log x = log r / R200c), with r comoving: the log of the
         projected DMO profile (comoving surface density, Msun/Mpc^2), of its exact transport by the applied displacement, of
         the projected one-halo DMO profile and of its exact transport. Returns the grids and the (4, M, z, x) tables.
         """
 
-        n_x, n_M, n_z = n_x or _TABLE_NX, n_M or _TABLE_NM, n_z or _TABLE_NZ
-        lnM           = np.log(H['M']); z = 1/H['a'] - 1
-        lnMg          = np.linspace(lnM.min(), lnM.max(), n_M) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
-        zg            = np.linspace(z.min(), z.max(), n_z) if z.max() > z.min() else z.min() + np.zeros(2)
-        lnxg          = np.linspace(np.log(1e-3), np.log(1.05 * self.epsilon_max), n_x)
-        x             = np.exp(lnxg)
+        lnM  = np.log(H['M']); z = 1/H['a'] - 1
+        lnMg = np.linspace(lnM.min(), lnM.max(), _TABLE_NM) if lnM.max() > lnM.min() else lnM.min() + np.zeros(2)
+        zg   = np.linspace(z.min(), z.max(), _TABLE_NZ) if z.max() > z.min() else z.min() + np.zeros(2)
+        lnxg = np.linspace(np.log(1e-3), np.log(1.05 * self.epsilon_max), _TABLE_NX)
+        x    = np.exp(lnxg)
 
         #Extra halo properties of the model (eg. concentration): the corrections are an average over the halos of each mass and
         #redshift, so the tables use, per (log M, z) node, the median of each property over the catalog's halos nearest the node
