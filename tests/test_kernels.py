@@ -120,3 +120,13 @@ def test_inline_elementary_functions():
     assert np.allclose(o[0], np.arccos(x), rtol = 0, atol = 1e-15)
     assert np.allclose(np.angle(np.exp(1j * (o[1] - np.arctan2(y, x)))), 0, atol = 1e-15)
     assert np.allclose(o[2], np.sin(7 * x), rtol = 0, atol = 1e-15) and np.allclose(o[3], np.cos(7 * x), rtol = 0, atol = 1e-15)
+
+
+def test_precompiled_signatures_are_current():
+    """Every kernel signature compiled at import still matches its kernel (a stale one only delays its compilation)."""
+
+    from BaryonForge.Runners import _chunks
+    from BaryonForge.utils import Tabulate
+
+    for module in (K, _chunks, Tabulate):
+        assert module._precompile() == [], module.__name__

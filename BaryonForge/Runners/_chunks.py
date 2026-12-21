@@ -75,7 +75,8 @@ def _bucket_bounds(n_buckets, size):
     the `np.linspace` bounds of `_adder`."""
 
     bounds = np.empty(n_buckets + 1, dtype = np.int64)
-    for b in range(n_buckets + 1): bounds[b] = np.int64(b * (size / n_buckets))
+    for b in range(n_buckets): bounds[b] = np.int64(b * (size / n_buckets))
+    bounds[n_buckets] = size
     return bounds
 
 
@@ -246,6 +247,29 @@ def _sum(values, n_threads):
         return sum(pool.map(np.sum, blocks))
 
 
+@njit(nogil = True, cache = True)
+def _max_norm_rows(values, lo, hi):
+    """The largest Euclidean norm of the rows values[lo:hi]."""
+
+    m2 = 0.0
+
+    for i in range(lo, hi):
+        s = 0.0
+        for k in range(values.shape[1]): s += values[i, k] * values[i, k]
+        if s > m2: m2 = s
+    return np.sqrt(m2)
+
+
+def _max_row_norm(values, n_threads):
+    """The largest Euclidean norm of the rows of a 2D array, in `n_threads` blocks at once."""
+
+    if n_threads == 1: return _max_norm_rows(values, 0, values.shape[0])
+    bounds = np.linspace(0, values.shape[0], n_threads + 1).astype(np.int64)
+
+    with ThreadPoolExecutor(max_workers = n_threads) as pool:
+        return max(pool.map(lambda t: _max_norm_rows(values, bounds[t], bounds[t + 1]), range(n_threads)))
+
+
 @contextmanager
 def _range_adder(n_threads, add_slice, add_range):
     """
@@ -387,7 +411,8 @@ def _evaluate_pairs(model, method, cosmo, r, hid, M, a, other):
 
 
 def _precompile():
-    """Compiles (or loads from numba's cache) the chunk kernels for the argument types the runners use, at import."""
+    """Compiles (or loads from numba's cache) the chunk kernels for the argument types the runners use, at import. Returns
+    the (kernel, signature) pairs that failed to compile (tests check there are none)."""
 
     from numba import types as T
     f1, i1, f2, i8 = T.float64[::1], T.int64[::1], T.float64[:, ::1], T.int64
@@ -404,11 +429,15 @@ def _precompile():
             (_fill_zeros,         (f1, i8, i8)),
             (_all_close_to_zero,  (f1,)),
             (_count_nonzero,      (f1, i8, i8)),
-            (_fill_nonzero,       (f1, i8, i8, i1, i8))]
+            (_fill_nonzero,       (f1, i8, i8, i1, i8)),
+            (_max_norm_rows,      (f2, i8, i8))]
+
+    failed = []
 
     for f, s in sigs:
         try: f.compile(s)
-        except Exception: pass #compiled lazily at the first call instead
+        except Exception: failed.append((f.__name__, s)) #compiled lazily at the first call instead
+    return failed
 
 
 _precompile()

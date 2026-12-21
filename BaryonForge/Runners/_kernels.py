@@ -1,12 +1,17 @@
 """
-Numba kernels of the HEALPix runners, in order: the kernels the runners call (the pairs' pixels and their displacement, the
-whole-pixel transport), the kernels of BaryonifyShell's model correction (the per-chunk correction `_correction_pairs`, the
-halos near each other in 3D, the background term) and their internals (the polar quadrature of the pixel masses, the divergence
-of u, the deposits), ports of the HEALPix (RING) geometry that healpy wraps, and elementary functions inlined in the
-correction's kernels. The kernels are compiled at import (`_precompile`), from numba's cache after the first time.
+Numba kernels of the HEALPix runners, in sections:
 
-The HEALPix ports follow healpix_cxx's T_Healpix_Base (pix2loc, ring2xyf, xyf2ring, xyf2loc, neighbors, boundaries,
-get_interpol, query_disc) line by line, and agree with healpy (tests/test_kernels.py).
+1. The runners' kernels: the pixels of each halo's cutout, their unit vectors and displacements, and the whole-pixel
+   transport (`regrid_pixels_hpix`, `_map_weights_cubic`).
+2. BaryonifyShell's corrections: the per-chunk kernel `_correction_pairs` and the profile-table readouts.
+3. Their internals: the polar quadrature of the pixel masses (`_polar_halo`), the cross term's edge fluxes (`_edge_flux`),
+   the deposit weights.
+4. Ports of the HEALPix (RING) geometry that healpy wraps, following healpix_cxx's T_Healpix_Base (pix2loc, ring2xyf,
+   xyf2ring, xyf2loc, neighbors, boundaries, get_interpol, query_disc) line by line; they agree with healpy
+   (tests/test_kernels.py). `hp_interp_cubic` is the cubic deposit, which healpix does not have.
+5. Elementary functions (Cephes) inlined in the corrections' kernels.
+
+The kernels are compiled at import (`_precompile`), from numba's cache after the first time.
 """
 
 import numpy as np
@@ -45,13 +50,14 @@ def _discs(nside, hvec, radius, halos, min_pixels, rt0, rt1, rt2, rt3):
     order; a halo with fewer than min_pixels uses the 4 pixels of HEALPix interpolation at its centre. Returns pixels and the
     chunk-local halo index of each (as DefaultRunner._chunk_pixels)."""
 
-    cnt = np.empty(halos.size, dtype = np.int64)
-    dum = np.empty(0, dtype = np.int64)
+    cnt   = np.empty(halos.size, dtype = np.int64)
+    small = np.zeros(halos.size, dtype = np.bool_)
+    dum   = np.empty(0, dtype = np.int64)
 
     for i in range(halos.size):
         h      = halos[i]
         cnt[i] = hp_query_disc(nside, hvec[h, 0], hvec[h, 1], hvec[h, 2], radius[h], dum, False)
-        if cnt[i] < min_pixels: cnt[i] = 4
+        if cnt[i] < min_pixels: cnt[i] = 4; small[i] = True
 
     pix = np.empty(cnt.sum(), dtype = np.int64)
     hid = np.empty(cnt.sum(), dtype = np.int64)
@@ -62,7 +68,7 @@ def _discs(nside, hvec, radius, halos, min_pixels, rt0, rt1, rt2, rt3):
     for i in range(halos.size):
         h = halos[i]
 
-        if cnt[i] == 4 and hp_query_disc(nside, hvec[h, 0], hvec[h, 1], hvec[h, 2], radius[h], dum, False) < min_pixels:
+        if small[i]:
             hp_interp_tab(nside, hvec[h, 0], hvec[h, 1], hvec[h, 2], rt0, rt1, rt2, rt3, tp, tw)
             for k in range(4): pix[a + k] = tp[k]
         else:
@@ -101,8 +107,7 @@ def _pair_geometry(x, y, z, hid, hvec, D, full):
     """
     For every (halo, pixel) pair, with (x, y, z) the pixel's unit vector and `hid` the index of its halo:
     the distance between the pixel and the halo (physical Mpc, at the halo's distance `D`), and, if `full`,
-    the pixel position `vec * D` and the separation `vec * D - vec_halo * D`. Same arithmetic, in the same
-    order, as the numpy expressions it replaces.
+    the pixel position `vec * D` and the separation `vec * D - vec_halo * D`.
     """
 
     P    = x.size
@@ -124,12 +129,12 @@ def _pair_geometry(x, y, z, hid, hvec, D, full):
     return r, pos, diff
 
 
-@njit(nogil = True, error_model = 'numpy', cache = True) #numpy semantics: 0/0 = nan for a pixel at the halo center, as before
+@njit(nogil = True, error_model = 'numpy', cache = True) #numpy semantics: 0/0 = nan for a pixel at the halo center
 def _unit_vector_shift(x, y, z, hid, hvec, D, r, disp):
     """
     Change of each pixel's unit vector when its position moves by `disp` along its separation from its halo (`hid`), with
     the position, the separation and its length `r` as in `_pair_geometry` (offsets that are not finite, eg. for a pixel at
-    the halo center, are set to zero). Same arithmetic, in the same order, as the numpy expressions it replaces.
+    the halo center, are set to zero).
     """
 
     P   = x.size
@@ -195,9 +200,9 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
 
     This function modifies a HEALPix map (`hmap`) by redistributing pixel values
     from displaced pixels (`parent_pix_vals`) to their corresponding positions
-    in the original grid. Each displaced pixel's value contributes to four
-    neighboring pixels, determined by `child_pix`, with contributions weighted
-    by `child_weights`.
+    in the original grid. Each displaced pixel's value contributes to the K
+    pixels in its row of `child_pix` (4 for the bilinear deposit, 16 for the
+    cubic one), with contributions weighted by `child_weights`.
 
     Parameters
     ----------
@@ -209,15 +214,11 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
         The array containing the values of displaced pixels. These are the values
         to be re-assigned to the original map grid.
 
-    child_pix : ndarray of shape (N, 4)
-        A 2D array where N is the number of displaced pixels. Each row contains the
-        indices of the four pixels in `hmap` to which the corresponding displaced
-        pixel contributes.
+    child_pix : ndarray of shape (N, K)
+        The indices of the K pixels in `hmap` to which each displaced pixel contributes.
 
-    child_weights : ndarray of shape (N, 4)
-        A 2D array where N is the number of displaced pixels. Each row contains the
-        weights of the contributions of the corresponding displaced pixel to the four
-        pixels in `hmap`. The weights should sum to 1 for each displaced pixel.
+    child_weights : ndarray of shape (N, K)
+        The weights of these contributions. They should sum to 1 for each displaced pixel.
 
     Returns
     -------
@@ -227,12 +228,8 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
 
     Notes
     -----
-    - This function utilizes Numba's `@njit` decorator for just-in-time compilation,
-      optimizing performance.
-    - The `child_pix` and `child_weights` arrays can be obtained using
-      `hp.interp_values()` from the HEALPix library.
-    - The code runs this function once before import so that it's already compiled and
-      ready for the njit speedup
+    The bilinear `child_pix` and `child_weights` are those of `hp.get_interp_weights()`
+    (transposed), and the cubic ones those of `_map_weights_cubic`.
     """
 
     for i in range(parent_pix_vals.size):
@@ -242,46 +239,53 @@ def regrid_pixels_hpix(hmap, parent_pix_vals, child_pix, child_weights):
 
 
 @njit(nogil = True, cache = True)
-def _moved_pixels(offsets):
-    """The rows of `offsets` (pixels) with a non-zero offset (as np.where(np.any(offsets != 0, axis = 1))[0])."""
+def _map_weights_cubic(nside, pix, offsets, rt0, rt1, rt2, rt3, c_pix, c_w):
+    """The map's transport with the cubic deposit: the 16 pixels and weights (c_pix, c_w of shape (n, 16)) of the moved pixels pix,
+    each at its centre displaced by offsets[pix]."""
 
-    m = 0
-
-    for p in range(offsets.shape[0]):
-        if offsets[p, 0] != 0.0 or offsets[p, 1] != 0.0 or offsets[p, 2] != 0.0: m += 1
-    out = np.empty(m, dtype = np.int64)
-    m   = 0
-
-    for p in range(offsets.shape[0]):
-        if offsets[p, 0] != 0.0 or offsets[p, 1] != 0.0 or offsets[p, 2] != 0.0: out[m] = p; m += 1
-    return out
+    for j in range(pix.size):
+        p       = pix[j]
+        x, y, z = hp_pix2vec(nside, p)
+        hp_interp_cubic(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, c_pix[j], c_w[j])
 
 
 #=======================================================================================================================
-#Kernels of BaryonifyShell's model correction: the per-chunk correction, 
-#the halos near each in 3D, the background term, tables
+#Kernels of BaryonifyShell's corrections: the per-chunk kernel, and the profile tables' readouts
 #=======================================================================================================================
 
 
 @njit(nogil = True, cache = True)
-def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, polar, quad, own, Pnp, cum,
+def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, bk, polar, quad, own, Pnp, cum,
                       lnMg, zg, lnxg, du, dln, c_bkg, q_unit, rt0, rt1, rt2, rt3, px, py, pz, idx, val, p1h, core, upush,
                       bounds, count, cubic):
     """
-    The model correction of BaryonifyShell for one chunk of (halo, pixel) pairs, sorted by halo and, within a halo, by pixel
-    (halo h: pairs hseg[h]..hseg[h + 1]). Per halo (unit vector hvec, log mass lnM, second table coordinate zc, angular R200c
-    R_ang, chi / R200c xr, R200c^2 R2, map units per table mass unit = pixel area chi^2 q_unit unit, background bk, polar flag):
-    the pixel masses (the polar quadrature `_polar_halo` of its pairs flagged `quad`, for the polar halos, else the given
-    Pnp = P0, Pb, P1 of the pair) and the deposits of each pair: its pixel (Pb - c_bkg), and the deposit of its pixel by its
-    own offset ((c_bkg - P0 + P1) times the nw weights, nw = 4 for the bilinear deposit, 16 with `cubic`, as the map's
-    transport), with the pixel term folded into the entry of its own pixel. The pair's one-halo pixel mass P1 is written to
-    p1h: its transport by the total offset (-W_tot[P1]) is done once for all halos, with the map's (BaryonifyShell). The cores'
-    motion by the other halos (the cross term), for the pairs core (sorted indices, all in the quadrature), with the other
-    halos' push upush of every pair: the own-moved one-halo mass crossing each edge of a core pixel (`_edge_flux`), moved by
-    the mean push of the pixels on either side, from the upwind pixel (none from a pixel outside the core, whose one-halo mass
-    the other halos do not push); each edge once. The non-zero deposits are written to idx, val (size 1 + nw per pair, 5 more
-    per core pair; combined per pixel for each halo), and counted in count[b + 1] for the range b of their pixel (`bounds`, the accumulating threads' ranges; not counted for a single range);
-    returns their number.
+    BaryonifyShell's corrections for one chunk of (halo, pixel) pairs (see its docstring). For each pair: the pixel term
+    P_T - b at its pixel, and the deposit of -(P_DMO - b - P_1) by the halo's own offset (the map's deposit: 4 bilinear or
+    16 `cubic` weights). For each core pair: the cross term, the one-halo mass crossing each edge of its pixel when the
+    other halos push it (`_edge_flux`), moved from the upwind pixel (none from outside the core), each edge once.
+
+    Inputs
+    ------
+    pix, hseg            : the pairs' pixels, sorted by halo then pixel (halo h: pairs hseg[h]..hseg[h + 1] - 1)
+    px, py, pz           : the pairs' pixel centres; own, upush: their own offset and the other halos' push (unit vectors)
+    quad, core           : the pairs in the polar quadrature (bool), and the sorted indices of the core pairs (all in it)
+    Pnp                  : (3, n) pixel masses P_DMO, P_T, P_1 of the pairs not in the quadrature (map units)
+    hvec, lnM, zc        : per halo: unit vector, log mass, redshift (table coordinates)
+    R_ang, xr, R2        : per halo: angular R200c, chi / R200c, R200c^2 (comoving)
+    bk, polar            : per halo: the tables' background per pixel, whether all its pairs are in the quadrature
+    cum, lnMg, zg, lnxg  : the tables' enclosed masses (4, M, z, x) and their grids
+    du, dln              : the quadrature rings: log-spaced by dln from 1e-3 R200c until du (radians) apart, then uniform
+    c_bkg, q_unit        : the map's mean per pixel, map units per Msun
+    rt0..rt3             : the HEALPix ring tables (hp_ring_tables)
+    bounds               : the accumulating threads' pixel ranges (`_bucket_bounds`)
+
+    Outputs
+    -------
+    idx, val             : the non-zero deposits (size >= (1 + nw) n + 5 len(core)), combined per pixel for each halo
+    p1h                  : each pair's one-halo pixel mass P_1 (summed per pixel by the caller, for S)
+    count                : count[b + 1] += the deposits into range b of `bounds` (with more than one range)
+
+    Returns the number of deposits.
     """
 
     n    = pix.size
@@ -290,37 +294,38 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     x0   = np.exp(lnxg[0])
     lnx0 = lnxg[0]
     dlx  = lnxg[1] - lnxg[0]
-    vec  = np.empty((n, 3))
-
-    res = np.empty(4)
-    nb  = np.empty(8, dtype = np.int64)
-    iv  = np.empty((8, 2))
-    cp  = np.empty(16, dtype = np.int64)
-
-    cw   = np.empty(16)
     nw   = 16 if cubic else 4
+    vec  = np.empty((n, 3))
+    res  = np.empty(4)
+    nb   = np.empty(8, dtype = np.int64)
+    iv   = np.empty((8, 2))
+    cp   = np.empty(16, dtype = np.int64)
+    cw   = np.empty(16)
     e1   = np.empty(3)
     e2   = np.empty(3)
     nmax = 0
     nd   = 0
 
+    #Work arrays of a halo's pairs in the quadrature (its polygons): corners in its gnomonic plane (PX, PY), the move of the
+    #matter at each edge (DX, DY), the mass crossing it (fl), the pixel across it (nbe) and whether that pixel is in the core
+    #(nbc); each polygon's pair in the halo (pair) and each pair's polygon (poly, -1 if none); pixel masses (P)
     for h in range(nh): nmax = max(nmax, hseg[h + 1] - hseg[h])
-    psn = np.empty((nmax, 4))
-    ddn = np.empty((nmax, 4))
-    rg  = np.empty((nmax, 3))
-    PX  = np.empty((nmax, 4))                                              #the polygons (a halo's pairs in the quadrature): corners in the
-    PY  = np.empty((nmax, 4))                                              #gnomonic plane, the move of the matter at each edge,
-    DX  = np.empty((nmax, 4))                                              #the mass crossing it, the pixel across it and if
-    DY  = np.empty((nmax, 4))                                              #that pixel is in the core
-    fl  = np.empty((nmax, 4))
-    nbe = np.empty((nmax, 4), dtype = np.int64)
-    nbc = np.empty((nmax, 4), dtype = np.bool_)
-    raw = np.empty((3, nmax))
-
+    psn  = np.empty((nmax, 4))
+    ddn  = np.empty((nmax, 4))
+    rg   = np.empty((nmax, 3))
+    PX   = np.empty((nmax, 4))
+    PY   = np.empty((nmax, 4))
+    DX   = np.empty((nmax, 4))
+    DY   = np.empty((nmax, 4))
+    fl   = np.empty((nmax, 4))
+    nbe  = np.empty((nmax, 4), dtype = np.int64)
+    nbc  = np.empty((nmax, 4), dtype = np.bool_)
+    raw  = np.empty((3, nmax))
     P    = np.empty((3, nmax))
-    pair = np.empty(nmax, dtype = np.int64)                                #each polygon's pair (in the halo), each pair's polygon
-    poly = np.empty(nmax, dtype = np.int64)                                #(-1: not in the quadrature)
-    isc  = np.zeros(n, dtype = np.bool_)
+    pair = np.empty(nmax, dtype = np.int64)
+    poly = np.empty(nmax, dtype = np.int64)
+
+    isc = np.zeros(n, dtype = np.bool_)
     for c in range(core.size): isc[core[c]] = True
     cseg = np.searchsorted(core, hseg)                                     #halo h's core pairs: core[cseg[h]:cseg[h + 1]]
 
@@ -328,7 +333,7 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
     hsz = 1
     while hsz < 2 * (1 + nw + 5) * nmax: hsz *= 2
     hk, hpos, hts = np.full(hsz, -1, dtype = np.int64), np.empty(hsz, dtype = np.int64), np.empty(hsz, dtype = np.int64)
-    hmask = hsz - 1
+    hmask         = hsz - 1
 
     #The corners of the quadrature's pixels, once per pixel (pairs of neighbouring halos share pixels): a hash of the pixels;
     #je counts the quadrature's pairs of the previous halos (their index in uid)
@@ -454,65 +459,15 @@ def _correction_pairs(nside, pix, hseg, hvec, lnM, zc, R_ang, xr, R2, unit, bk, 
 
 
 @njit(nogil = True, cache = True)
-def _cell_neighbours(pos, reach, order, cstart, cell, dims, j0, j1, count, out, ptr):
-    """
-    For halos j in [j0, j1): the halos k with |pos_k - pos_j| < reach_k (k != j), from the cells (side >= max reach) around j's
-    cell: halos sorted by cell (order), cell c holding order[cstart[c]:cstart[c + 1]], cell[j] = (ix, iy, iz) of halo j. With
-    count = True, ptr[j] = their number; else written to out[ptr[j]:ptr[j + 1]] in increasing k.
-    """
-
-    for j in range(j0, j1):
-        m = ptr[j] if not count else 0
-
-        for dx in range(-1, 2):
-            cx = cell[j, 0] + dx
-            if cx < 0 or cx >= dims[0]: continue
-
-            for dy in range(-1, 2):
-                cy = cell[j, 1] + dy
-                if cy < 0 or cy >= dims[1]: continue
-
-                for dz in range(-1, 2):
-                    cz = cell[j, 2] + dz
-                    if cz < 0 or cz >= dims[2]: continue
-                    c = (cx * dims[1] + cy) * dims[2] + cz
-
-                    for q in range(cstart[c], cstart[c + 1]):
-                        k = order[q]
-                        if k == j: continue
-                        d2 = (pos[k, 0] - pos[j, 0])**2 + (pos[k, 1] - pos[j, 1])**2 + (pos[k, 2] - pos[j, 2])**2
-
-                        if d2 < reach[k]**2:
-                            if not count: out[m] = k
-                            m += 1
-
-        if count: ptr[j] = m
-        else:
-            #increasing k (insertion sort; few neighbours)
-            for a in range(ptr[j] + 1, m):
-                v, b = out[a], a
-
-                while b > ptr[j] and out[b - 1] > v:
-                    out[b] = out[b - 1]; b -= 1
-                out[b] = v
-
-
-@njit(nogil = True, cache = True)
 def _table_at_centres(tab, lnMg, zg, lnxg, vec, lnM, zc, xr, unit, hidx, x, y, z, out):
     """exp of the log-profile table tab (on lnMg, zg, lnxg) at each pixel centre (x, y, z) of halo hidx (trilinear in
     (log M, z, log x) on the regular grids, clamped), times the halo's unit."""
 
     for n in range(x.size):
-        h  = hidx[n]
-        cg = min(max(x[n] * vec[h, 0] + y[n] * vec[h, 1] + z[n] * vec[h, 2], -1.0), 1.0)
-        lx = np.log(max(np.arccos(cg) * xr[h], 1e-3))
-
-        i0, i1, f0 = _axis_weight(lnMg, lnM[h])
-        j0, j1, f1 = _axis_weight(zg, zc[h])
-        k0, k1, f2 = _axis_weight(lnxg, lx)
-        v  = ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +
-              f0 * ((1 - f1) * ((1 - f2) * tab[i1, j0, k0] + f2 * tab[i1, j0, k1]) + f1 * ((1 - f2) * tab[i1, j1, k0] + f2 * tab[i1, j1, k1])))
-        out[n] = np.exp(v) * unit[h]
+        h      = hidx[n]
+        cg     = min(max(x[n] * vec[h, 0] + y[n] * vec[h, 1] + z[n] * vec[h, 2], -1.0), 1.0)
+        lx     = np.log(max(np.arccos(cg) * xr[h], 1e-3))
+        out[n] = np.exp(_trilinear(tab, _axis_weight(lnMg, lnM[h]), _axis_weight(zg, zc[h]), _axis_weight(lnxg, lx))) * unit[h]
 
 
 @njit(nogil = True, cache = True)
@@ -520,18 +475,12 @@ def _table_at_x(tab, lnMg, zg, lnxg, lnM, zc, lx, out):
     """exp of the log table tab (on lnMg, zg, lnxg) at (lnM[n], zc[n], lx) for every n (trilinear on the regular
     grids, clamped): eg. the background of each halo's tables (lx at the largest radius)."""
 
-    k0, k1, f2 = _axis_weight(lnxg, lx)
-
-    for n in range(lnM.size):
-        i0, i1, f0 = _axis_weight(lnMg, lnM[n])
-        j0, j1, f1 = _axis_weight(zg, zc[n])
-        v = ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +
-             f0 * ((1 - f1) * ((1 - f2) * tab[i1, j0, k0] + f2 * tab[i1, j0, k1]) + f1 * ((1 - f2) * tab[i1, j1, k0] + f2 * tab[i1, j1, k1])))
-        out[n] = np.exp(v)
+    wx = _axis_weight(lnxg, lx)
+    for n in range(lnM.size): out[n] = np.exp(_trilinear(tab, _axis_weight(lnMg, lnM[n]), _axis_weight(zg, zc[n]), wx))
 
 
 #=======================================================================================================================
-#The correction's internals: the polar quadrature (rings, arc fractions, pixel geometry), the divergence of u, deposits
+#The corrections' internals: the polar quadrature (rings, arc fractions, pixel geometry), the edge fluxes, the deposits
 #=======================================================================================================================
 
 
@@ -546,7 +495,7 @@ def _polar_halo(du, dln, R_ang, rmax, cum, wM, wz, x0, lnx0, dlx, xr, R2, PX, PY
     arrays.
     """
 
-    #Ring edges: log-spaced from 1e-3 R200c until a quarter pixel apart (by multiplication), then uniform
+    #Ring edges: log-spaced from 1e-3 R200c until du apart (by multiplication), then uniform
     r0   = 1e-3 * R_ang
     top  = min(max(du / dln, r0), rmax)
     nlog = np.int64(np.ceil((np.log(top) - np.log(r0)) / dln)) if top > r0 else 0
@@ -833,17 +782,6 @@ def _deposit_weights(nside, pix, x, y, z, off, rt0, rt1, rt2, rt3, cp, cw, cubic
 
 
 @njit(nogil = True, cache = True)
-def _map_weights_cubic(nside, pix, offsets, rt0, rt1, rt2, rt3, c_pix, c_w):
-    """The map's transport with the cubic deposit: the 16 pixels and weights (c_pix, c_w of shape (n, 16)) of the moved pixels pix,
-    each at its centre displaced by offsets[pix]."""
-
-    for j in range(pix.size):
-        p       = pix[j]
-        x, y, z = hp_pix2vec(nside, p)
-        hp_interp_cubic(nside, x + offsets[p, 0], y + offsets[p, 1], z + offsets[p, 2], rt0, rt1, rt2, rt3, c_pix[j], c_w[j])
-
-
-@njit(nogil = True, cache = True)
 def _chunk_corners(nside, pix):
     """The corners (hp_corners, inline sin and cos) of the distinct pixels among pix, and the index of each pixel's corners."""
 
@@ -886,6 +824,17 @@ def _axis_weight(g, x):
     t    = 0.0 if step == 0 else min(max((x - g[0]) / step, 0.0), g.size - 1 - 1e-9)
     i    = np.int64(t)
     return i, min(i + 1, g.size - 1), t - i
+
+
+@njit(nogil = True, cache = True, inline = 'always')
+def _trilinear(tab, wi, wj, wk):
+    """The 3D table tab, trilinear with the weights wi, wj, wk of its three axes (lower node, upper node, fraction; `_axis_weight`)."""
+
+    i0, i1, f0 = wi
+    j0, j1, f1 = wj
+    k0, k1, f2 = wk
+    return ((1 - f0) * ((1 - f1) * ((1 - f2) * tab[i0, j0, k0] + f2 * tab[i0, j0, k1]) + f1 * ((1 - f2) * tab[i0, j1, k0] + f2 * tab[i0, j1, k1])) +
+            f0 * ((1 - f1) * ((1 - f2) * tab[i1, j0, k0] + f2 * tab[i1, j0, k1]) + f1 * ((1 - f2) * tab[i1, j1, k0] + f2 * tab[i1, j1, k1])))
 
 
 #=======================================================================================================================
@@ -1497,16 +1446,17 @@ def _tan_small(x):
 def _precompile():
     """
     Compiles (or loads from numba's cache) the runners' kernels at import, for the argument types the runners call them
-    with, so that no run pays for it: the transport kernels (both array orders of regrid_pixels_hpix), and the model
-    correction's kernels.
+    with, so that no run pays for it: the transport kernels (both array orders of regrid_pixels_hpix), and the corrections'
+    kernels. Returns the (kernel, signature) pairs that failed to compile (tests check there are none): a signature that
+    no longer matches its kernel only delays the compilation to the first call.
     """
 
     from numba import types as T
     f, i8, b            = T.float64, T.int64, T.boolean
     f1, f2, f3, f4, f2F = T.float64[::1], T.float64[:, ::1], T.float64[:, :, ::1], T.float64[:, :, :, ::1], T.float64[::1, :]
+    i1, i2, i2F         = T.int64[::1], T.int64[:, ::1], T.int64[::1, :]
+    b1                  = T.boolean[::1]
 
-    i1, i2, i2F = T.int64[::1], T.int64[:, ::1], T.int64[::1, :]
-    b1          = T.boolean[::1]
     sigs = [(_pair_geometry,     (f1, f1, f1, i1, f2, f1, b)),
             (_unit_vector_shift, (f1, f1, f1, i1, f2, f1, f1, f1)),
             (_split_moved,       (i1, f2, f1)),
@@ -1519,15 +1469,16 @@ def _precompile():
             (_pair_vectors,      (i8, i1, i1, f2, f1, f1, f1, f1)),
             (_pix_vectors,       (i8, i1, f1, f1, f1)),
             (_map_weights_cubic, (i8, i1, f2, i1, i1, f1, i1, i2, f2)),
-            (_moved_pixels,      (f2,)),
             (_table_at_x,        (f3, f1, f1, f1, f1, f1, f, f1)),
-            (_cell_neighbours,   (f2, f1, i1, i1, i2, i1, i8, i8, b, i1, i1)),
-            (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, f1, b1, b1, f2, f2, f4, f1, f1, f1, f, f, f, f,
+            (_correction_pairs,  (i8, i1, i1, f2, f1, f1, f1, f1, f1, f1, b1, b1, f2, f2, f4, f1, f1, f1, f, f, f, f,
                                   i1, i1, f1, i1, f1, f1, f1, i1, f1, f1, i1, f2, i1, i1, b))]
+
+    failed = []
 
     for fn, s in sigs:
         try: fn.compile(s)
-        except Exception: pass #compiled lazily at the first call instead
+        except Exception: failed.append((fn.__name__, s)) #compiled lazily at the first call instead
+    return failed
 
 
 _precompile()

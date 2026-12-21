@@ -1506,7 +1506,8 @@ class TabulatedCorrelation3D(object):
 
 def _precompile():
     """Compiles (or loads from numba's cache) the interpolation kernels for the argument types `_interpolate` and
-    `_interpolate_curves` call them with, at import, so that no first call pays for it."""
+    `_interpolate_curves` call them with, at import, so that no first call pays for it. Returns the (kernel, signature)
+    pairs that failed to compile (tests check there are none)."""
 
     from numba import types as T
     f1, i1, f2 = T.float64[::1], T.int64[::1], T.float64[:, ::1]
@@ -1516,8 +1517,11 @@ def _precompile():
             (_linear_curves,          (f1, i1, i1, f1, i1, f2, T.int64, T.float64, T.boolean, f2)),
             (_linear_pairs_3d,        (f1, i1, i1, f1, i1, T.float64, T.boolean, f1, f1, i1, f1, f1, f1, f1)),
             (_nonzero_range,          (f1,))]
+    failed = []
+
     for f, s in sigs:
         try: f.compile(s)
-        except Exception: pass #compiled lazily at the first call instead
+        except Exception: failed.append((f.__name__, s)) #compiled lazily at the first call instead
+    return failed
 
 _precompile()

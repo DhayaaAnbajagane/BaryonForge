@@ -20,6 +20,7 @@ Test index:
     test_cubic_deposit_keeps_small_scale_power: checks the bilinear deposit smooths a rotated field and the cubic one does not.
     test_option_validation: checks the deposit tied to use_corrections, and removed options.
     test_edge_flux_line_integral: the cross term's edge flux (_edge_flux) vs a brute-force line integral of a cuspy profile.
+    test_parallel_deposit_chunks_never_share_pixels: checks the in-place deposit chunks run at once never share pixels.
 """
 
 import warnings
@@ -656,3 +657,39 @@ def test_displacement_pairs_match_batch():
             return runner.process()
 
     np.testing.assert_array_equal(run(True), run(False))
+
+
+def test_parallel_deposit_chunks_never_share_pixels():
+    #A halo on the equator pulling the pixels within 0.6 rad towards it by up to ~10 pixels (more than the rings that a fixed
+    #chunk of 64 NSIDE pixels spans): the deposit chunks (_deposit_chunks) k and k + 2, which run at once, never deposit into
+    #the same pixel (a zero weight still adds), for both deposits, while the fixed chunks would
+    from BaryonForge.Runners.HealpixRunner import _deposit_chunks
+    NSIDE = 64
+    pix   = np.arange(hp.nside2npix(NSIDE))
+    v     = np.stack(hp.pix2vec(NSIDE, pix), axis = 1)
+    c     = np.array([1.0, 0.0, 0.0])
+    th    = np.arccos(np.clip(v @ c, -1, 1))
+    t     = c[None, :] - (v @ c)[:, None] * v                              #towards the halo, along the sphere
+    t    /= np.maximum(np.linalg.norm(t, axis = 1), 1e-300)[:, None]
+    move  = np.where(th < 0.6, np.minimum(10 * hp.nside2resol(NSIDE), 0.9 * th), 0.0)
+    new   = v + move[:, None] * t
+    off   = np.ascontiguousarray(new / np.linalg.norm(new, axis = 1)[:, None] - v)
+    rt    = _kernels.hp_ring_tables(NSIDE)
+
+    def targets(chunk, cubic):
+        if cubic:
+            cp, cw = np.empty((chunk.size, 16), np.int64), np.empty((chunk.size, 16))
+            _kernels._map_weights_cubic(NSIDE, chunk, off, *rt, cp, cw)
+        else:
+            th, ph = hp.vec2ang(v[chunk] + off[chunk])
+            cp     = hp.get_interp_weights(NSIDE, th, ph)[0].T
+        return set(cp.ravel())
+
+    def shared(chunks, cubic):
+        t = [targets(c, cubic) for c in chunks]
+        return any(t[k] & t[k + 2] for k in range(len(t) - 2))
+
+    for cubic in (False, True):
+        chunks = _deposit_chunks(pix, NSIDE, np.linalg.norm(off, axis = 1).max(), cubic, min_size = 0)
+        assert len(chunks) >= 3 and not shared(chunks, cubic)
+        assert shared(np.array_split(pix, pix.size // (64 * NSIDE)), cubic)
