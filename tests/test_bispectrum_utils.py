@@ -26,7 +26,9 @@ Test index:
     test_angular_bispectrum_cov_NG: checks the non-Gaussian terms for six different legs against a direct calculation.
     test_angular_bispectrum_cov_NG_sampling: checks the sampled bin averages, and the positivity of the six-point term.
     test_halomod_bispectrum_response: checks the response against a separate universe and finite differences.
+    test_halomod_bispectrum_response_number_counts: checks the legs with number counts are relative to the mean of the survey.
     test_angular_bispectrum_cov_SSC: checks the super-sample covariance against pyccl's angular_cl_cov_SSC.
+    test_covariance_with_baryonforge_profiles: checks the full covariance runs for matter and pressure with WL and tSZ tracers.
 """
 
 import itertools
@@ -35,9 +37,9 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from BaryonForge.utils.bispectrum import _ShellSampler, _FKEMBispectrum, _wigner3j_000_sq, _angular_triplets, _tree_trispectrum_kernels
+from BaryonForge.utils.bispectrum import _ShellSampler, _FKEMBispectrum, _wigner3j_000_sq, _angular_triplets, _tree_trispectrum_kernels, _BispectrumCovNG
 from scipy.integrate import quad, simpson
-from defaults import ccl_dict
+from defaults import ccl_dict, bpar_S19
 
 
 @pytest.fixture(scope="module")
@@ -639,7 +641,7 @@ def test_angular_bispectrum_cov_NG(cosmo, two_fields):
         bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T[0], p[0], None, *b)
 
 
-def test_angular_bispectrum_cov_NG_sampling(cosmo, two_fields):
+def test_angular_bispectrum_cov_NG_sampling(cosmo, two_fields, monkeypatch):
     hmc, T, p = two_fields
     ell = np.arange(400)
     cls = np.broadcast_to(1e-10 / (ell + 10), (3, 3, ell.size))
@@ -650,10 +652,20 @@ def test_angular_bispectrum_cov_NG_sampling(cosmo, two_fields):
     cov, other = f(), f(seed = 1, fsky = 0.1)
     np.testing.assert_allclose(cov, cov.T, rtol = 1e-12)
     np.testing.assert_allclose(cov, 0.1 * other, rtol = 0.05)
+    #The mean over several samples is the exact average, which uses all of the triplets
+    b2   = bfg.utils.triangle_bins([20, 26, 34], multipoles = True)
+    g    = lambda n, seed : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T[0], p[0], cls, *b2, n_chi = 4, max_triplets = n,
+                                                                max_triplets_mixed = n, seed = seed)
+    np.testing.assert_allclose(np.mean([g(40, i) for i in range(8)], axis = 0), g(None, 0), rtol = 0.06)
+
     #The six-point term is positive semi-definite (for the average over all triplets, up to the noise of the samples)
     P6 = f(get_BB = False, get_CT = False)
     s  = np.sqrt(np.diag(P6))
     assert np.linalg.eigvalsh(P6 / np.outer(s, s)).min() > -1e-3
+
+    #Grouping nearby multipoles in the six-point term, as is done when there are many, does not change it
+    monkeypatch.setattr(_BispectrumCovNG, 'N_GROUP', 20)
+    np.testing.assert_allclose(f(get_BB = False, get_CT = False), P6, rtol = 1e-3)
 
 
 def test_halomod_bispectrum_response(cosmo, two_fields):
@@ -699,6 +711,30 @@ def test_halomod_bispectrum_response(cosmo, two_fields):
     np.testing.assert_allclose(f1(halo_bias_2 = b2) - zero + dB1h, (B[0] - B[1]) / 2e-3, rtol = 1e-3)
 
 
+def test_halomod_bispectrum_response_number_counts(cosmo, two_fields):
+    class Counts(ccl.halos.HaloProfileNFW):
+        is_number_counts = True
+
+    hmc, _, p = two_fields
+    k   = np.array([[0.1, 0.2, 0.25], [0.5, 0.6, 1.0]]).T
+    con = ccl.halos.ConcentrationDuffy08(mass_def = ccl.halos.MassDef200c)
+    n   = Counts(mass_def = ccl.halos.MassDef200c, concentration = con, fourier_analytic = True)
+    R   = lambda *q : bfg.utils.halomod_bispectrum_response(cosmo, hmc, *k, 0.7, q[0], prof2 = q[1], prof3 = q[2])
+    B   = bfg.utils.halomod_bispectrum(cosmo, hmc, *k, 0.7, p[0])
+    b   = bfg.utils.halomod_large_scale_bias(cosmo, hmc, 0.7, p[0])
+
+    #The same profile as for matter, so each leg with number counts subtracts its large-scale bias times B
+    np.testing.assert_allclose(R(n, p[0], p[0]), R(p[0], p[0], p[0]) - b * B, rtol = 1e-10)
+    np.testing.assert_allclose(R(n, p[0], n), R(p[0], p[0], p[0]) - 2 * b * B, rtol = 1e-10)
+
+    #The analogous power spectrum response in pyccl uses the same convention
+    kp, a = np.geomspace(0.1, 1, 8), np.linspace(0.5, 1, 6)
+    tk  = [ccl.halos.halomod_Tk3D_SSC(cosmo, hmc, q, lk_arr = np.log(kp), a_arr = a)(kp, a[2]) for q in (p[0], n)]
+    Pk  = ccl.halos.halomod_power_spectrum(cosmo, hmc, kp, a[2], p[0])
+    dP  = np.sqrt(np.diag(tk[0]))
+    np.testing.assert_allclose(np.diag(tk[1]), (dP - 2 * b * Pk)**2, rtol = 0.01, atol = 1e-4 * dP.max()**2)
+
+
 def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
     #With a third leg that does not depend on k and has a kernel chi^2, the bispectrum is a power spectrum, and the
     #covariance is the one of pyccl
@@ -725,3 +761,47 @@ def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
                                  l1_bins_b = bins[2], l3_bins_b = bins[0]), 2 * cov, rtol = 1e-10)
     with pytest.raises(ValueError):
         f(sigma2_B = (a[-3:], np.ones(3)))
+
+
+def test_covariance_with_baryonforge_profiles(cosmo):
+    #A run of the three covariances as they would be used: BaryonForge profiles that extend past R200c, a mix of fields and
+    #tracers, damped large-scale terms, and bins that share one, several or no multipoles
+    par  = {**bpar_S19, 'r_steps' : 64}
+    DMO  = bfg.Profiles.Schneider19.DarkMatter(**par)
+    DMB  = bfg.Profiles.Schneider19.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par)
+    PRS  = bfg.Profiles.Pressure(gas = bfg.Profiles.Schneider19.Gas(**par), darkmatterbaryon = DMB, **par)
+    for q in (DMO, PRS): q.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 200)
+    Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(DMO, r_min = 1e-6, r_max = 1e2, N_int = 200)
+    hmc  = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', halo_m_to_mtot = Mtot,
+                                          mass_def = ccl.halos.massdef.MassDef200c, log10M_min = 11, log10M_max = 16, nM = 24)
+    m, y = bfg.utils.CachedProfile(DMO / ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)), bfg.utils.CachedProfile(PRS)
+    WL, _, tSZ = _wl_nc_tsz(cosmo)
+    trs, profs = [WL, WL, tSZ], [m, m, y]
+
+    #Spectra of the order of the halo model ones, for a positive-definite Gaussian covariance
+    ell   = np.arange(1, 121)
+    kw    = dict(chi_min = 300, chi_max = 3000, n_chi = 6)
+    Pk    = {}
+    for i, j in itertools.combinations_with_replacement(range(2), 2):
+        k, a = np.geomspace(1e-4, 1e2, 200), np.linspace(0.3, 1, 8)
+        P    = ccl.halos.halomod_Pk2D(cosmo, hmc, [m, y][i], prof2 = [m, y][j], lk_arr = np.log(k), a_arr = a)
+        Pk[i, j] = Pk[j, i] = ccl.angular_cl(cosmo, [WL, tSZ][i], [WL, tSZ][j], ell, p_of_k_a = P)
+    cls   = np.array([[np.r_[0, Pk[i // 2, j // 2]] for j in range(3)] for i in range(3)])
+
+    bins  = bfg.utils.triangle_bins([20, 40, 100], ordered = False, multipoles = True)
+    G     = bfg.utils.angular_bispectrum_cov_G(cls, *bins, fsky = 0.3)
+    NG    = bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, fsky = 0.3, max_triplets = 100, max_triplets_mixed = 30,
+                                                suppress_1h = lambda a : 0.03, suppress_2h = lambda a : 0.03, **kw)
+    dB    = lambda k1, k2, k3, a : bfg.utils.halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, m, prof2 = m, prof3 = y)
+    SSC   = bfg.utils.angular_bispectrum_cov_SSC(cosmo, trs, *bins, dB, fsky = 0.3, max_triplets = 50, **kw)
+
+    n = bins[0].shape[0]
+    for C in (G, NG, SSC):
+        assert C.shape == (n, n) and np.all(np.isfinite(C)) and np.all(np.diag(C) > 0)
+        np.testing.assert_allclose(C, C.T, rtol = 1e-10)
+    #The first two legs have the same field, so exchanging them only repeats some of the bins. The covariance of the rest
+    #should be positive-definite
+    keep  = bins[0][:, 0] <= bins[1][:, 0]
+    total = (G + NG + SSC)[np.ix_(keep, keep)]
+    s     = np.sqrt(np.diag(total))
+    assert np.linalg.eigvalsh(total / np.outer(s, s)).min() > 0

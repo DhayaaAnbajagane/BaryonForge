@@ -153,6 +153,26 @@ def _Btree(k1, k2, k3, P1, P2, P3):
     return 2 * (_F2(k1, k2, k3) * P1 * P2 + _F2(k2, k3, k1) * P2 * P3 + _F2(k3, k1, k2) * P3 * P1)
 
 
+def _fourier_profiles(cosmo, hmc, profs, k, a):
+    #Normalized Fourier profiles on a sorted array of unique wavenumbers, with shape (N_k, N_M) for each profile.
+    #Identical profile objects are only evaluated once. The array should include _K_ANCHORS (see halomod_bispectrum).
+    out = {}
+    for p in profs:
+        if id(p) not in out:
+            norm = p.get_normalization(cosmo, a, hmc = hmc)
+            out[id(p)] = np.reshape(p.fourier(cosmo, k, hmc._mass, a) / norm, (hmc._mass.size, k.size)).T
+    return [out[id(p)] for p in profs]
+
+
+def _integrator_b2(cosmo, hmc, halo_bias_2, a):
+    #The mass integral with weight n(M) b_2(M), for arrays whose last axis is the mass. The counterterm makes
+    #int dM n b2 M_tot = 0, using the same low-mass lumping as the mf0/mbf0 terms of the calculator.
+    b2    = halo_bias_2(cosmo, hmc._mass, a)
+    mtot  = getattr(hmc, '_mtot', hmc._mass)
+    mb2f0 = -hmc._integrator(hmc._mf * b2 * mtot, hmc._lmass) / mtot[0]
+    return lambda f : hmc._integrator(hmc._mf * b2 * f, hmc._lmass) + mb2f0 * f[..., 0]
+
+
 def bispectrum_tree(cosmo, k1, k2, k3, a, p_of_k_a = 'linear', extrap_pk = False):
 
     """Tree-level perturbation-theory matter bispectrum,
@@ -363,16 +383,8 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
 
         hmc._get_ingredients(cosmo, aa, get_bf = True)
 
-        #Fourier profiles (normalized) for each leg, shape (N_triangles, N_M).
-        #Identical profile objects are only evaluated once.
-        cache = {}
-        u     = []
-        for i, p in enumerate(profs):
-            if id(p) not in cache:
-                norm = p.get_normalization(cosmo, aa, hmc = hmc)
-                uk   = p.fourier(cosmo, k_unique, hmc._mass, aa) / norm
-                cache[id(p)] = np.reshape(uk, (hmc._mass.size, k_unique.size))
-            u.append(cache[id(p)][:, inv[i]].T)
+        #Fourier profiles (normalized) for each leg, shape (N_triangles, N_M)
+        u = [uk[i] for uk, i in zip(_fourier_profiles(cosmo, hmc, profs, k_unique, aa), inv)]
 
         if get_1h:
             B1h = hmc._integrate_over_mf(u[0] * u[1] * u[2])
@@ -405,13 +417,8 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
             B3h = I1[0] * I1[1] * I1[2] * _Btree(K1, K2, K3, *P)
 
             if halo_bias_2 is not None:
-                #Counterterm so that int dM n b2 M_tot = 0, using the same low-mass
-                #lumping as the mf0/mbf0 terms of the calculator.
-                b2    = halo_bias_2(cosmo, hmc._mass, aa)
-                mtot  = getattr(hmc, '_mtot', hmc._mass)
-                mb2f0 = -hmc._integrator(hmc._mf * b2 * mtot, hmc._lmass) / mtot[0]
-                I2    = [hmc._integrator(hmc._mf * b2 * ui, hmc._lmass) + mb2f0 * ui[..., 0] for ui in u]
-
+                integrate_b2 = _integrator_b2(cosmo, hmc, halo_bias_2, aa)
+                I2    = [integrate_b2(ui) for ui in u]
                 B3h  += (I2[0] * I1[1] * I1[2] * P[1] * P[2] +
                          I1[0] * I2[1] * I1[2] * P[0] * P[2] +
                          I1[0] * I1[1] * I2[2] * P[0] * P[1])
@@ -466,10 +473,8 @@ def halomod_large_scale_bias(cosmo, hmc, a, prof):
     out   = np.zeros(a_use.size)
     for ia, aa in enumerate(a_use):
         hmc._get_ingredients(cosmo, aa, get_bf = True)
-        norm    = prof.get_normalization(cosmo, aa, hmc = hmc)
-        u       = prof.fourier(cosmo, _K_ANCHORS, hmc._mass, aa) / norm
-        u       = np.reshape(u, (hmc._mass.size, _K_ANCHORS.size))
-        out[ia] = hmc._integrate_over_mbf(u.T)[0]
+        u, = _fourier_profiles(cosmo, hmc, [prof], _K_ANCHORS, aa)
+        out[ia] = hmc._integrate_over_mbf(u)[0]
 
     return out[0] if np.ndim(a) == 0 else out
 
