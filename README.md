@@ -10,7 +10,7 @@
 
 ## Overview
 
-A pipeline for *Baryonifying* N-body simulations, by adding baryon-induced corrections to the density field and/or adding thermodynamic fields such as the gas pressure, temperature etc. The entire modelling pipeline is built out of the Core Cosmology Library (CCL). The profile classes can also be used with CCL tools to compute analytic, halo model-based predictions for different power spectra, and with `BaryonForge.utils.halomod_bispectrum` for the corresponding bispectra, which `BaryonForge.utils.bin_averaged_bispectrum` averages over triangle bins and `BaryonForge.utils.angular_bispectrum` projects onto CCL tracers (see `examples/14_HaloModel_Pk.ipynb` and `examples/23_HaloModel_Bispectrum.ipynb`).
+A pipeline for *Baryonifying* N-body simulations, by adding baryon-induced corrections to the density field and/or adding thermodynamic fields such as the gas pressure, temperature etc. The entire modelling pipeline is built out of the Core Cosmology Library (CCL). The profile classes can also be used with CCL tools to compute analytic, halo model-based predictions for different power spectra, and with `BaryonForge.utils.halomod_bispectrum` for the corresponding bispectra, which `BaryonForge.utils.bin_averaged_bispectrum` averages over triangle bins and `BaryonForge.utils.angular_bispectrum` projects onto CCL tracers (see `examples/14_HaloModel_Pk.ipynb` and `examples/24_HaloModel_Bispectrum.ipynb`).
 
 ## Features
 
