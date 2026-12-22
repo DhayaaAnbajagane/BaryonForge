@@ -691,7 +691,7 @@ class BaryonificationClass(object):
 
 
 class Baryonification3D(BaryonificationClass):
-    """
+    r"""
     Class implementing a 3D baryonification model. It extends 
     `BaryonificationClass` to provide the displacement function 
     in three dimensions.
@@ -708,7 +708,7 @@ class Baryonification3D(BaryonificationClass):
 
     .. math::
 
-        M_{\\text{enc}}(r) = 4\\pi \\int_0^r \\rho(r') r'^2 \\, dr'
+        M_{\text{enc}}(r) = 4\pi \int_0^r \rho(r') r'^2 \, dr'
 
     the displacement function is then,
 

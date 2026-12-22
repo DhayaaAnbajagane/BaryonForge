@@ -209,6 +209,9 @@ class SplitJoinParallel(object):
         njobs : int, optional
             The number of jobs (processes) to run in parallel. If set to -1, the number of jobs is set to the number
             of CPUs available. Default is -1.
+
+        seed : int, optional
+            The seed used to shuffle the halo catalog before splitting it. Default is 42.
         """
         
         #The SplitJoin runner only works when the final output can be linearly summed across different batches of halos.

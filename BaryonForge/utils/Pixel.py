@@ -488,7 +488,7 @@ class GridPixelApprox(object):
             
 
 class HealPixel(object):
-    """
+    r"""
     A class for approximating the window function of a HEALPix pixel using a Gaussian beam.
 
     The `HealPixel` class provides methods to approximate the window function of a HEALPix pixel. Instead of
@@ -500,13 +500,13 @@ class HealPixel(object):
 
     .. math::
 
-        B(k) = \exp\left(-\\frac{k(k+1)\sigma^2}{2}\\right)
+        B(k) = \exp\left(-\frac{k(k+1)\sigma^2}{2}\right)
 
     where \( \sigma \) is the standard deviation of the Gaussian beam, calculated as:
 
     .. math::
 
-        \sigma = \\frac{\\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
+        \sigma = \frac{\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
 
     Attributes
     ----------
@@ -587,7 +587,7 @@ class HealPixel(object):
         
     
     def projected(self, k):
-        """
+        r"""
         Computes the projected-space approximation of the HEALPix pixel window function.
 
         This method uses a Gaussian beam to approximate the pixel window function in harmonic space.
@@ -598,13 +598,13 @@ class HealPixel(object):
 
         .. math::
 
-            B(k) = \exp\left(-\\frac{k(k+1)\sigma^2}{2}\\right)
+            B(k) = \exp\left(-\frac{k(k+1)\sigma^2}{2}\right)
 
         where \( \sigma \) is the standard deviation of the Gaussian beam, given by:
 
         .. math::
 
-            \sigma = \\frac{\\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
+            \sigma = \frac{\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
 
         Parameters
         ----------

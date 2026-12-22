@@ -583,7 +583,7 @@ def test_option_validation():
 def test_edge_flux_line_integral():
     #The cross term's mass crossing a pixel edge (_edge_flux: ring-mean densities times the edge's exact length in each ring, along
     #the edge shifted by half the move) vs a brute-force line integral, for a cuspy profile exp(-r/2)/r and pixels of side 1
-    #within 4 of its centre: within a few percent per edge and one percent in total
+    #within 4 of its centre: within one percent, for the median edge and in total
     du, dln, r0 = 0.5, 0.1, 1e-3
     nlog  = int(np.ceil(np.log(du / dln / r0) / dln))
     edges = np.concatenate([[0.0], r0 * np.exp(dln * np.arange(nlog + 1))])

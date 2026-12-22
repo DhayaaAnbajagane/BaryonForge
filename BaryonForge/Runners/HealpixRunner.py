@@ -715,7 +715,7 @@ class BaryonifyShell(DefaultRunner):
         one_halo   = _zeros(npix, n_threads)
 
         #The chunks' deposits are accumulated by threads (each a range of pixels), in chunk order. Chunks of a quarter of
-        #the pairs: a pair of the correction costs ~8x one of the transport, and smaller chunks shorten the wait for the last
+        #the pairs: a pair of the correction costs several times one of the transport, and smaller chunks shorten the wait for the last
         with _adder(n_threads) as add:
             for c_idx, c_val, c_st, s_idx, s_val, s_st in self._run_chunks(chunk_correction, self._halo_chunks(H, NSIDE, self._max_pairs_per_chunk // 4),
                                                                           'Model correction'):
