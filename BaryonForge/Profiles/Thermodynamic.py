@@ -586,7 +586,7 @@ class Temperature(BaseThermodynamicProfile):
     
     
     def projected(self, cosmo, r, M, a):
-        """
+        r"""
         Compute the projected temperature profile along the line of sight.
 
         This method calculates the "average temperature" along the line of sight, 
@@ -616,7 +616,7 @@ class Temperature(BaseThermodynamicProfile):
 
         .. math::
 
-            T_{\text{proj}}(r) = \\frac{P_{\text{proj}}(r)}{n_{\text{proj}}(r) \\cdot k_B}
+            T_{\text{proj}}(r) = \frac{P_{\text{proj}}(r)}{n_{\text{proj}}(r) \cdot k_B}
 
         where:
             - \( P_{\text{proj}}(r) \) is the projected thermal pressure profile.

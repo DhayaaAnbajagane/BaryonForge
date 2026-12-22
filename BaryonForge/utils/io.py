@@ -342,7 +342,7 @@ Cosmology set to {self.cosmo}.
 
 class LightconeShell(object):
 
-    """
+    r"""
     A class to read and store a lightcone shell (HEALPix map) along with cosmological parameters.
 
     The `LightconeShell` class is used in the pipeline to manage data related to a lightcone shell,
@@ -364,7 +364,13 @@ class LightconeShell(object):
         'Omega_b', 'n_s', and 'w0'.
 
     redshift : float
-        The redshift value associated with the map.
+        The redshift value associated with the map. If not provided but `z_min` and `z_max` are,
+        it defaults to their mean.
+
+    z_min, z_max : float, optional
+        The redshift edges of the shell, i.e. the map contains matter with comoving distances
+        :math:`\chi(z_{\rm min}) \leq \chi < \chi(z_{\rm max})`. They are needed by runners that
+        account for the finite thickness of the shell (eg. `BaryonifyShell` with `use_corrections = True`).
 
     Attributes
     ----------
@@ -373,6 +379,12 @@ class LightconeShell(object):
 
     NSIDE : int
         The NSIDE parameter of the HEALPix map, calculated from the map size.
+
+    redshift : float
+        The redshift of the map (the mean of `z_min` and `z_max` if only those are provided).
+
+    z_min, z_max : float
+        The redshift edges of the shell, or None if not provided.
 
     cosmo : dict
         The cosmological parameters provided at initialization.
@@ -389,9 +401,10 @@ class LightconeShell(object):
     ------
     ValueError
         If neither `map` nor `path` is provided, or if the required cosmological parameters are not included.
+        Also if the map is not 1D, if only one of `z_min` and `z_max` is provided, or if they do not satisfy 0 <= z_min < z_max.
     """
 
-    def __init__(self, map = None, path = None, cosmo = None, redshift = None):
+    def __init__(self, map = None, path = None, cosmo = None, redshift = None, z_min = None, z_max = None):
 
         if (path is None) & (map is None):
             raise ValueError("Need to provide either path to map, or provide map values in healpix ring configuration")
@@ -405,8 +418,15 @@ class LightconeShell(object):
                 raise ValueError(f"The HEALPix map must be a 1D array, but has shape {self.map.shape}.")
 
 
+        if (z_min is None) != (z_max is None):
+            raise ValueError("Provide both z_min and z_max for the shell edges, or neither.")
+        if (z_min is not None) and not (0 <= z_min < z_max):
+            raise ValueError(f"The shell edges must satisfy 0 <= z_min < z_max, but got z_min = {z_min}, z_max = {z_max}.")
+
         self.NSIDE    = hp.npix2nside(self.map.size)
-        self.redshift = redshift
+        self.z_min    = z_min
+        self.z_max    = z_max
+        self.redshift = redshift if (redshift is not None) or (z_min is None) else (z_min + z_max)/2
 
         
         self.cosmo = _check_cosmology(cosmo)

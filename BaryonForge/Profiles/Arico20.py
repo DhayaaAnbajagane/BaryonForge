@@ -94,10 +94,10 @@ class AricoProfiles(Base.BaseBFGProfiles):
     
 
     def _get_star_frac(self, M, a, cosmo, satellite = False):
-        """
+        r"""
         Compute the stellar fraction as a function of halo mass and redshift.
 
-        This method calculates the stellar fraction, \( f_{\\text{CG}} \), using a parametric model 
+        This method calculates the stellar fraction, \( f_{\text{CG}} \), using a parametric model 
         based on fitting functions from Behroozi et al. (2013) and param values from Kravtsov et al. (2018). 
         The model accounts for redshift evolution and includes an optional modification for satellite galaxies.
 
@@ -127,8 +127,8 @@ class AricoProfiles(Base.BaseBFGProfiles):
 
         .. math::
 
-            f_{\\text{CG}} = \epsilon \\cdot \frac{M_1}{M} 
-            \\cdot 10^{g(x) - g(0)}
+            f_{\text{CG}} = \epsilon \cdot \frac{M_1}{M} 
+            \cdot 10^{g(x) - g(0)}
 
         where:
         - \( x = \log_{10}(M / M_1) \)
@@ -678,7 +678,7 @@ class Gas(WrappedProfile, AricoProfiles):
 
 
 class ModifiedDarkMatter(AricoProfiles):
-    """
+    r"""
     Class for modeling the modified dark matter density profile in halos.
 
     This class extends `AricoProfiles` to compute a dark matter profile modified by baryonic effects, 
@@ -710,15 +710,15 @@ class ModifiedDarkMatter(AricoProfiles):
 
     .. math::
 
-        \\rho_{\\text{DM}}(r) = 
-        \\begin{cases} 
-        \\frac{\\rho_c}{(r/r_s)(1 + r/r_s)^2}, & r < r_p \\\\ 
-        p_{\\text{Gro}} - p_{\\text{BG}}, & r \\geq r_p, r \\leq R \\\\ 
+        \rho_{\text{DM}}(r) = 
+        \begin{cases} 
+        \frac{\rho_c}{(r/r_s)(1 + r/r_s)^2}, & r < r_p \\ 
+        p_{\text{Gro}} - p_{\text{BG}}, & r \geq r_p, r \leq R \\ 
         0, & r > R
-        \\end{cases}
+        \end{cases}
 
     where:
-    - \( \\rho_c \) is the characteristic density derived from the gravitational and gas components.
+    - \( \rho_c \) is the characteristic density derived from the gravitational and gas components.
     - \( r_s = R / c \) is the scale radius.
     - \( r_p \) is the radius obtained by solving the balance equation for dark matter and gas.
     - \( p_{\text{Gro}} \) and \( p_{\text{BG}} \) are the gravity-only dark-matter and bound-gas densities, respectively, evaluated just inside the halo radius.

@@ -74,7 +74,10 @@ cosmo_dict = bfg.utils.build_cosmodict(cosmo)
 # Replace these valid Python placeholders with your map and catalog arrays.
 HealpixMap = ...
 ra = dec = M200c = z = c200c = ...
-Shell = bfg.utils.LightconeShell(map=HealpixMap, cosmo=cosmo_dict)
+z_min, z_max = 0.30, 0.35  # The redshift edges of your shell
+Shell = bfg.utils.LightconeShell(
+    map=HealpixMap, cosmo=cosmo_dict, z_min=z_min, z_max=z_max,
+)
 Catalog = bfg.utils.HaloLightConeCatalog(
     ra=ra, dec=dec, M=M200c, z=z, cosmo=cosmo_dict, cdelta=c200c,
 )
@@ -82,7 +85,10 @@ Catalog = bfg.utils.HaloLightConeCatalog(
 # Load the source-tree example's Schneider19 parameter dictionary.
 profile_params = np.load("examples/default_config.npy", allow_pickle=True)[()]
 profile_params["M_c"] = 1e14
-profile_params["proj_cutoff"] = 100
+
+# Project the profiles over the shell: proj_cutoff is half of its comoving thickness.
+chi_min, chi_max = ccl.comoving_radial_distance(cosmo, [1/(1 + z_min), 1/(1 + z_max)])
+profile_params["proj_cutoff"] = (chi_max - chi_min) / 2
 
 DMO = bfg.Profiles.DarkMatterOnly(**profile_params)
 DMB = bfg.Profiles.DarkMatterBaryon(**profile_params)
@@ -112,8 +118,9 @@ profile.setup_interpolator(
     R_min=1e-3, R_max=3e2, N_samples_R=500,
 )
 
+# The corrections account for how matter is distributed inside the pixels.
 baryonified_map = bfg.Runners.BaryonifyShell(
-    Catalog, Shell, model=model, epsilon_max=20,
+    Catalog, Shell, model=model, epsilon_max=20, use_corrections=True,
 ).process()
 painted_map = bfg.Runners.PaintProfilesShell(
     Catalog, Shell, model=profile, epsilon_max=20,

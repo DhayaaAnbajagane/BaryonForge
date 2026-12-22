@@ -27,6 +27,14 @@ class ConvolvedProfile(BaseBFGProfiles):
         to return the window function in real space and harmonic space, respectively. It must also have an `isHarmonic` attribute,
         to specify where the pixel scale is defined in angular space or physical space.
 
+    fft_precision : dict, optional
+        Minimum FFTLog range and sampling of the convolutions (`padding_lo_fftlog`, `padding_hi_fftlog`, `n_per_decade`).
+        The convolutions use the wider range and the finer sampling of these values and those of the input `Profile`.
+        The default is the choice used for the P(k) calculations in the examples, `padding_lo_fftlog = 1e-8`,
+        `padding_hi_fftlog = 1e8`, `n_per_decade = 100`. A narrower range (eg. CCL's default) aliases compact, cuspy
+        components (eg. central galaxies) and profiles that are flat out to their cutoff (eg. the mean density in
+        two-halo terms) into a spurious constant at large radii. Pass `{}` to use the `Profile`'s precision unchanged.
+
     Attributes
     ----------
     Profile : object
@@ -36,7 +44,8 @@ class ConvolvedProfile(BaseBFGProfiles):
         The pixel window function object used to convolve the profile.
     
     fft_par : dict
-        A dictionary of FFT log parameters used for Fourier transforms, derived from the `Profile` object.
+        A dictionary of FFT log parameters used for Fourier transforms: for each, the more stringent of the input
+        `Profile`'s value and that of `fft_precision` (the wider range, the finer sampling).
     
     isHarmonic : bool
         A boolean indicating whether the pixel window function is defined in harmonic space.
@@ -66,11 +75,10 @@ class ConvolvedProfile(BaseBFGProfiles):
     """
 
     
-    def __init__(self, Profile, Pixel):
+    def __init__(self, Profile, Pixel, fft_precision = dict(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 100)):
 
         self.Profile    = Profile
         self.Pixel      = Pixel
-        self.fft_par    = Profile.precision_fftlog
         
         self.isHarmonic = Pixel.isHarmonic
 
@@ -79,7 +87,13 @@ class ConvolvedProfile(BaseBFGProfiles):
         cutoffs = {k : v for k, v in cutoffs.items() if v is not None}
         BaseBFGProfiles.__init__(self, mass_def = Profile.mass_def, **cutoffs)
 
-        self.update_precision_fftlog(**self.Profile.precision_fftlog.to_dict())
+        #Use the profile's FFTLog settings, but with at least the range and sampling of fft_precision. Only this
+        #wrapper's settings are changed (CCL's non-recursive update), so the wrapped profile is left untouched.
+        precision = self.Profile.precision_fftlog.to_dict()
+        for key, choose in [('padding_lo_fftlog', min), ('padding_hi_fftlog', max), ('n_per_decade', max)]:
+            if key in fft_precision: precision[key] = choose(precision[key], fft_precision[key])
+        ccl.halos.profiles.HaloProfile.update_precision_fftlog(self, **precision)
+        self.fft_par    = self.precision_fftlog
 
 
     def __str_prf__(self):
@@ -474,7 +488,7 @@ class GridPixelApprox(object):
             
 
 class HealPixel(object):
-    """
+    r"""
     A class for approximating the window function of a HEALPix pixel using a Gaussian beam.
 
     The `HealPixel` class provides methods to approximate the window function of a HEALPix pixel. Instead of
@@ -486,13 +500,13 @@ class HealPixel(object):
 
     .. math::
 
-        B(k) = \exp\left(-\\frac{k(k+1)\sigma^2}{2}\\right)
+        B(k) = \exp\left(-\frac{k(k+1)\sigma^2}{2}\right)
 
     where \( \sigma \) is the standard deviation of the Gaussian beam, calculated as:
 
     .. math::
 
-        \sigma = \\frac{\\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
+        \sigma = \frac{\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
 
     Attributes
     ----------
@@ -573,7 +587,7 @@ class HealPixel(object):
         
     
     def projected(self, k):
-        """
+        r"""
         Computes the projected-space approximation of the HEALPix pixel window function.
 
         This method uses a Gaussian beam to approximate the pixel window function in harmonic space.
@@ -584,13 +598,13 @@ class HealPixel(object):
 
         .. math::
 
-            B(k) = \exp\left(-\\frac{k(k+1)\sigma^2}{2}\\right)
+            B(k) = \exp\left(-\frac{k(k+1)\sigma^2}{2}\right)
 
         where \( \sigma \) is the standard deviation of the Gaussian beam, given by:
 
         .. math::
 
-            \sigma = \\frac{\\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
+            \sigma = \frac{\text{size}}{\sqrt{8 \log(2)} \cdot \sqrt{2}}
 
         Parameters
         ----------
