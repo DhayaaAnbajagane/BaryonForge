@@ -12,6 +12,7 @@ Test index:
     test_map_scans_match_numpy: checks the compiled zero-map check, non-zero pixel search and moved-pixel split.
     test_shell_projection_depth_warning: checks the warning when proj_cutoff is not half the shell thickness.
     test_corrections_recover_exact_model_halo: checks the corrections remove whole-pixel transport errors.
+    test_corrections_recover_overlapping_halos: checks the corrected map of two overlapping halos vs a brute-force transport.
     test_cross_term_conserves_mass: checks the cross term adds no net mass, for 3D and projected-only pairs.
     test_core_radii_crossover: checks the halos' core radius (one-halo / two-halo-excess crossover) on analytic tables.
     test_corrections_extra_properties: checks the corrections with extra halo properties (warning, median per table node).
@@ -407,8 +408,63 @@ def test_corrections_recover_exact_model_halo():
         corr  = err(run(use_corrections=True))                             #cubic deposit
         bil   = err(run(use_corrections=True, deposit='bilinear'))         #the correction uses the map's deposit
         print('z', z_h, 'plain', plain, 'corrected', corr, 'corrected (bilinear deposit)', bil)
-        assert corr < 0.1 * plain
-        assert bil < 0.1 * plain
+        assert corr < 0.03 * plain                                         #about 0.018 (z = 0.3) and 0.004 (z = 0.05)
+        assert bil < 0.03 * plain
+
+
+def test_corrections_recover_overlapping_halos():
+    #Two halos 3 Mpc apart on the sky (about a pixel). The exact map: every pixel is split into 4^5 sub-pixels, each is moved by
+    #the sum of the two halos' displacements, and they are binned back into pixels. The cross term is needed to recover it: about
+    #0.15 of the whole-pixel transport's error is left with it, and 0.46 without it. The push is gentle (1.5 -> 1.7 Mpc), as the
+    #cross term is approximate for strong, overlapping ones
+    cosmo  = _cosmology()
+    params = bfg.utils.build_cosmodict(cosmo)
+    NSIDE, M, z_h, level   = 512, 1e15, 0.3, 5
+    a, z_lo, z_hi          = 1/(1 + z_h), 0.28, 0.32
+    chi_lo, chi_hi, chi_h  = ccl.comoving_radial_distance(cosmo, 1/(1 + np.array([z_lo, z_hi, z_h])))
+    rho_m  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    floor  = (rho_m * 4*np.pi/3 * (chi_hi**3 - chi_lo**3) - 2*M) / (4*np.pi*chi_h**2)
+    DMO, DMB = FloorGaussian(1.5, floor), FloorGaussian(1.7, floor)
+    DMO.DarkMatter = FloorGaussian(1.5, 0.0)                               #the one-halo part used by the cross term
+    for P in (DMO, DMB, DMO.DarkMatter): P.set_parameter('proj_cutoff', (chi_hi - chi_lo)/2)
+    Disp = bfg.Baryonification2D(DMO, DMB, cosmo=cosmo, epsilon_max=4)
+    Disp.setup_interpolator(z_min=0.25, z_max=0.35, N_samples_z=3, M_min=M/1.2, M_max=M*1.2, N_samples_Mass=3,
+                            R_min=1e-3, R_max=60, N_samples_R=600, verbose=False)
+
+    ras   = [30.0, 30.0 + np.degrees(3.0 / chi_h)]
+    hvec  = [hp.ang2vec(ra, 10.0, lonlat=True) for ra in ras]
+    cut   = 4 * ccl.halos.massdef.MassDef200c.get_radius(cosmo, M, a) / a  #the runner's cutout, comoving
+    pix   = hp.query_disc(NSIDE, hvec[0], (cut + 15.0) / chi_h)
+    n     = 4**level
+    child = (hp.ring2nest(NSIDE, pix)[:, None] * n + np.arange(n)[None, :]).ravel()
+    vec   = np.stack(hp.pix2vec(NSIDE * 2**level, child, nest=True), axis=1)
+    area  = 4*np.pi/hp.nside2npix(NSIDE) * chi_h**2
+    mass, moved = np.full(child.size, floor * area / n), vec.copy()
+    for h in hvec:
+        theta  = np.arccos(np.clip(vec @ h, -1, 1))
+        R      = theta * chi_h
+        mass  += DMO.DarkMatter.projected(cosmo, R, M, a) * area / n
+        away   = vec * np.cos(theta)[:, None] - h                          #the direction on the sky away from the halo
+        push   = np.where(R < cut, Disp.displacement(np.maximum(R, 1e-3), M, a), 0) / chi_h
+        moved += push[:, None] * away / np.linalg.norm(away, axis=1)[:, None]
+    original      = np.full(hp.nside2npix(NSIDE), floor * area)
+    original[pix] = mass.reshape(pix.size, n).sum(axis=1)
+    exact         = original.copy()
+    exact[pix]    = 0
+    exact        += np.bincount(hp.vec2pix(NSIDE, *moved.T), mass, exact.size)
+
+    def run(**kw):
+        cat   = bfg.HaloLightConeCatalog(ras, [10.0, 10.0], [M, M], [z_h, z_h], params.copy())
+        shell = bfg.LightconeShell(map=original, cosmo=params.copy(), z_min=z_lo, z_max=z_hi)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return bfg.BaryonifyShell(cat, shell, epsilon_max=4, model=Disp, verbose=False, **kw).process()
+
+    near  = hp.query_disc(NSIDE, hvec[0] + hvec[1], 9.5 / chi_h)
+    err   = lambda m: np.abs(m[near] - exact[near]).sum()
+    plain, corr = err(run()), err(run(use_corrections=True))
+    print('plain', plain, 'corrected', corr, 'ratio', corr / plain)
+    assert corr < 0.2 * plain
 
 
 def test_cross_term_conserves_mass():
