@@ -2,6 +2,7 @@ import numpy as np
 import pyccl as ccl
 from operator import add, mul, sub, truediv, pow, neg, pos, abs
 import warnings
+from scipy import integrate
 from ..utils.Tabulate import _set_parameter
 
 __all__ = ['BaseBFGProfiles', 'hyper_params']
@@ -376,7 +377,7 @@ class BaseBFGProfiles(ccl.halos.profiles.HaloProfile):
                     loglog = positive[upper] & positive[upper - 1] & (r_los > 0)
                     integrand[loglog] = np.exp(np.interp(np.log(r_los[loglog]), ln_r_integral, ln_prof))
 
-                proj_prof[i, rows] = 2*np.trapz(integrand, l_los, axis = 1)
+                proj_prof[i, rows] = 2*integrate.trapezoid(integrand, l_los, axis = 1)
 
         #Handle dimensions so input dimensions are mirrored in the output
         if np.ndim(r) == 0:
@@ -462,7 +463,7 @@ class BaseBFGProfiles(ccl.halos.profiles.HaloProfile):
         for i in range(M_use.size):
             for j in range(r_use.size):
 
-                proj_prof[i, j] = 2*np.trapz(np.interp(np.sqrt(r_proj**2 + r_use[j]**2), r_integral, prof[i]), r_proj)
+                proj_prof[i, j] = 2*integrate.trapezoid(np.interp(np.sqrt(r_proj**2 + r_use[j]**2), r_integral, prof[i]), r_proj)
 
         #Handle dimensions so input dimensions are mirrored in the output
         if np.ndim(r) == 0:

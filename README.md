@@ -5,7 +5,7 @@
 </picture>
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python Version](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Documentation Status](https://img.shields.io/readthedocs/baryonforge?color=blue)](https://baryonforge.readthedocs.io/en/latest)
 
 ## Overview
@@ -27,7 +27,7 @@ A detailed documentation is available at [readthedocs](https://baryonforge.readt
 
 ## Environment
 
-The ```BaryonForge``` pipeline is designed to have minimal dependencies on external packages. The ```environment.yaml``` file can be used to create an environment that contains all necessary packages prior to your installation. We only specify three hard version requirements, which is ```pyccl>=3.1.2``` and ```numpy==1.*```, to avoid API-breaking changes, and ```scipy>=1.12``` for a cumulative simpson integration routine.
+The ```BaryonForge``` pipeline is designed to have minimal dependencies on external packages. The ```environment.yaml``` file can be used to create an environment that contains all necessary packages prior to your installation. We only specify two hard version requirements: ```pyccl>=3.1.2```, to avoid API-breaking changes, and ```scipy>=1.12``` for a cumulative simpson integration routine. Both ```numpy``` 1 and 2 are supported.
 
 
 ## Installation

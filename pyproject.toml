@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "BaryonForge"
 description = "A pipeline for adding baryonic imprints and thermodynamic maps to N-body simulations"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 authors = [{ name = "Dhayaa Anbajagane", email = "dhayaa@uchicago.edu" }]
 license = { text = "MIT" }
 classifiers = [
@@ -19,7 +19,7 @@ dependencies = [
   "tqdm",
   "healpy",
   "scipy>=1.12",
-  "numpy==1.*",
+  "numpy>=1.22,<3",
   "numba",
   "pyccl>=3.1.2",
 ]

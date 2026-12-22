@@ -19,6 +19,7 @@ import warnings
 import numpy as np
 import pyccl as ccl
 import pytest
+from scipy import integrate
 
 import BaryonForge as bfg
 
@@ -55,12 +56,12 @@ def test_schneider25_normalization_follows_mass_definition(cosmo):
     radii = np.geomspace(1e-6, 10, 4000)
 
     hot_gas = bfg.Profiles.Schneider25.HotGas(**parameters)
-    gas_mass = np.trapz(4 * np.pi * radii**2 * hot_gas.real(cosmo, radii, masses, scale_factor), radii)
+    gas_mass = integrate.trapezoid(4 * np.pi * radii**2 * hot_gas.real(cosmo, radii, masses, scale_factor), radii)
     f_hga, _ = hot_gas._get_gas_frac(masses, scale_factor, cosmo)
 
     dark_matter = bfg.Profiles.Schneider25.DarkMatter(**{**parameters, "r_steps": 500})
     dark_matter.cutoff = 1e3
-    total_mass = np.trapz(4 * np.pi * radii**2 * dark_matter.real(cosmo, radii, masses, scale_factor), radii)
+    total_mass = integrate.trapezoid(4 * np.pi * radii**2 * dark_matter.real(cosmo, radii, masses, scale_factor), radii)
 
     np.testing.assert_allclose(gas_mass, f_hga * total_mass, rtol=2e-2)
 
@@ -81,11 +82,11 @@ def test_schneider25_follows_the_validated_model(cosmo):
     # The inner gas contains exactly f_iga times the total mass over the integration range
     inner_gas = bfg.Profiles.Schneider25.InnerGas(**{**_fast(bpar_S25), "r_steps": 4000})
     radii = np.geomspace(inner_gas.r_min_int, inner_gas.r_max_int, 4000)
-    gas_mass = np.trapz(4 * np.pi * radii**2 * inner_gas.real(cosmo, radii, masses, 0.8), radii)
+    gas_mass = integrate.trapezoid(4 * np.pi * radii**2 * inner_gas.real(cosmo, radii, masses, 0.8), radii)
     _, f_iga = inner_gas._get_gas_frac(masses, 0.8, cosmo)
     dark_matter = bfg.Profiles.Schneider25.DarkMatter(**_fast(bpar_S25))
     dark_matter.cutoff = 1e3
-    total_mass = np.trapz(4 * np.pi * radii**2 * dark_matter.real(cosmo, radii, masses, 0.8), radii)
+    total_mass = integrate.trapezoid(4 * np.pi * radii**2 * dark_matter.real(cosmo, radii, masses, 0.8), radii)
     np.testing.assert_allclose(gas_mass, f_iga * total_mass, rtol=2e-2)
 
 

@@ -12,12 +12,16 @@ on:
 jobs:
   build:
 
-    # Python 3.9 is not available on the Ubuntu 26.04 hosted image.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        numpy-version: ["2"]
+        include:
+          # Keep at least one configuration on numpy 1
+          - python-version: "3.11"
+            numpy-version: "1"
 
     steps:
     - uses: actions/checkout@v4
@@ -42,6 +46,7 @@ jobs:
         cache-downloads: true
         create-args: >-
           python=${{ matrix.python-version }}
+          numpy=${{ matrix.numpy-version }}
           
     - name: Install dependencies
       shell: micromamba-shell {0}
@@ -65,5 +70,7 @@ jobs:
     - name: Test with pytest
       shell: micromamba-shell {0}
       run: |
+        # Installing the package must not have changed the numpy version
+        python -c "import numpy; print(numpy.__version__); assert numpy.__version__.split('.')[0] == '${{ matrix.numpy-version }}'"
         cd tests
         pytest
