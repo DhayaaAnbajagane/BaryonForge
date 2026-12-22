@@ -1292,7 +1292,7 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
     This model was compared to the covariance measured in 2700 simulations of the matter field, for a wide shell at
     :math:`z < 0.2` and :math:`\\ell < 1000`. The variance is accurate to :math:`\\sim 10\\%` on the resolved scales, including
     where it is much larger than the Gaussian one, but a few combinations of bins are wrong by more than a factor of 2.
-    The variance is overestimated by 5-25% for a thinner shell. Other fields have not been compared to simulations.
+    The variance is overestimated by 5-30% for a thinner shell. Other fields have not been compared to simulations.
 
     Parameters
     ----------
