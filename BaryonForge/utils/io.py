@@ -380,6 +380,12 @@ class LightconeShell(object):
     NSIDE : int
         The NSIDE parameter of the HEALPix map, calculated from the map size.
 
+    redshift : float
+        The redshift of the map (the mean of `z_min` and `z_max` if only those are provided).
+
+    z_min, z_max : float
+        The redshift edges of the shell, or None if not provided.
+
     cosmo : dict
         The cosmological parameters provided at initialization.
 
@@ -395,6 +401,7 @@ class LightconeShell(object):
     ------
     ValueError
         If neither `map` nor `path` is provided, or if the required cosmological parameters are not included.
+        Also if the map is not 1D, if only one of `z_min` and `z_max` is provided, or if they do not satisfy 0 <= z_min < z_max.
     """
 
     def __init__(self, map = None, path = None, cosmo = None, redshift = None, z_min = None, z_max = None):

@@ -31,7 +31,6 @@ import warnings
 
 import numpy as np
 from BaryonForge.Runners import _kernels
-from numba import njit
 import healpy as hp
 import pyccl as ccl
 import pytest

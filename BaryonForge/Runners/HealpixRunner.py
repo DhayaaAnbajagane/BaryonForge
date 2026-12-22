@@ -308,13 +308,12 @@ class BaryonifyShell(DefaultRunner):
         cutouts cover it, and its mass is deposited onto the 4 pixels around its new centre (HEALPix bilinear weights).
         It is fast, but loses power towards the pixel scale (see Notes). Its model's profiles should include the pixel window,
         ConvolvedProfile(<profile>, HealPixel(NSIDE)) (a warning is raised otherwise). With the corrections, the profiles
-        must not include it: they are integrated over the pixels exactly (an error is raised for ConvolvedProfile).
+        must not include it: they are integrated over the pixels (an error is raised for ConvolvedProfile).
 
         If True, the transport's discretization error is removed halo by halo with the model's profiles, and the map is
         deposited with cubic (Catmull-Rom) weights onto 16 pixels (bilinear near the poles). Validated against 3D
-        baryonification of a simulation, the result converges with NSIDE at fixed ell. It costs about 5x (NSIDE 1024) to
-        6x (NSIDE 4096) the time of the whole-pixel transport. The model must be a `Baryonification2D` whose DMO profile
-        has a one-halo `DarkMatter` component, and the `LightconeShell` must have its edges (`z_min`, `z_max`). The map
+        baryonification of a simulation, the result converges with NSIDE at fixed ell. It costs about 5x the time of
+        the whole-pixel transport. The model must be a `Baryonification2D` whose DMO profile has a one-halo `DarkMatter` component, and the `LightconeShell` must have its edges (`z_min`, `z_max`). The map
         must cover the full sky: its total, as the shell's mean mass, converts model masses to map units, and its mean is
         the uniform background.
 
@@ -322,7 +321,7 @@ class BaryonifyShell(DefaultRunner):
     ----------
     correction_net_mass : float
         Set by `process()` with `use_corrections = True`: the net mass (map units) added by the corrections, the model's
-        DMB - DMO mass within the correction radii (~0).
+        DMB - DMO mass within the correction radii (~0). It is 0 for an empty catalog or map.
 
     Methods
     -------
@@ -445,6 +444,7 @@ class BaryonifyShell(DefaultRunner):
         NSIDE     = self.LightconeShell.NSIDE
         n_threads = self._n_threads()
         cubic     = self._deposit == 'cubic' #The map's deposit: cubic (16 pixels) or bilinear (4 pixels)
+        if self.use_corrections: self.correction_net_mass = 0.0 #Until the corrections are added (none for an empty map or catalog)
 
 
         #If somehow the map is just zeros, then we don't need to

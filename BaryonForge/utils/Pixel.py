@@ -44,7 +44,8 @@ class ConvolvedProfile(BaseBFGProfiles):
         The pixel window function object used to convolve the profile.
     
     fft_par : dict
-        A dictionary of FFT log parameters used for Fourier transforms, derived from the `Profile` object.
+        A dictionary of FFT log parameters used for Fourier transforms: for each, the more stringent of the input
+        `Profile`'s value and that of `fft_precision` (the wider range, the finer sampling).
     
     isHarmonic : bool
         A boolean indicating whether the pixel window function is defined in harmonic space.
