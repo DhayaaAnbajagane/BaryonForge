@@ -6,11 +6,13 @@ from scipy.fft import fht
 from scipy.signal import lfilter
 from scipy.integrate import simpson
 from scipy.interpolate import CubicSpline
+from scipy.sparse import csr_matrix, diags
 from scipy.special import gammaln
-from .halomodel import _check_triangles, _Btree
+from .halomodel import _check_triangles, _squeeze_output, _Btree, _K_ANCHORS, halomod_bispectrum, halomod_large_scale_bias
 
 __all__ = ['triangle_bins', 'bin_averaged_bispectrum', 'angular_bispectrum',
-           'bin_averaged_angular_bispectrum', 'angular_bispectrum_cov_G']
+           'bin_averaged_angular_bispectrum', 'angular_bispectrum_cov_G', 'angular_bispectrum_cov_NG',
+           'halomod_bispectrum_response', 'angular_bispectrum_cov_SSC']
 
 #Default largest wavenumber [1/Mpc] of the Limber integral at the smallest multipole (sets the default chi_min)
 _K_MAX_LIMBER = 1e2
@@ -292,6 +294,23 @@ def _limber_weight(tracer, ell, chi, a):
         g   = 1 / L**2 if der[c] == -1 else 1
         out = out + K[c] * f[c] * T[c] * g
     return out
+
+
+def _limber_range(tracers, ell_min, chi_min, chi_max):
+    #The default integration range of the Limber integrals, for the product of the kernels of all tracers
+    if chi_min is None:
+        #Kernels vanish below their chi_min, but the tracer's chi_min can be large for kernels
+        #that are small (yet non-zero) at low chi. So use the smallest one, which is always safe.
+        chis    = [t.chi_min for t in tracers if t.chi_min is not None]
+        chi_min = max([min(chis + [np.inf]), (ell_min + 0.5) / _K_MAX_LIMBER])
+    if chi_max is None:
+        chis    = [t.chi_max for t in tracers if t.chi_max is not None]
+        if len(chis) == 0:
+            raise ValueError("chi_max must be provided if none of the tracers have a finite kernel range.")
+        chi_max = min(chis)
+    if chi_max <= chi_min:
+        raise ValueError(f"chi_max = {chi_max} must be larger than chi_min = {chi_min}.")
+    return chi_min, chi_max
 
 
 class _FKEMBispectrum(object):
@@ -644,18 +663,7 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     if (len(b_lin) != 3) or any((b is not None) and (not callable(b)) for b in b_lin):
         raise ValueError("b_lin must be None, a callable, or a list of three callables (or None).")
 
-    if chi_min is None:
-        #Kernels vanish below their chi_min, but the tracer's chi_min can be large for kernels
-        #that are small (yet non-zero) at low chi. So use the smallest one, which is always safe.
-        chis    = [t.chi_min for t in tracers if t.chi_min is not None]
-        chi_min = max([min(chis + [np.inf]), (np.min(ells) + 0.5) / _K_MAX_LIMBER])
-    if chi_max is None:
-        chis    = [t.chi_max for t in tracers if t.chi_max is not None]
-        if len(chis) == 0:
-            raise ValueError("chi_max must be provided if none of the tracers have a finite kernel range.")
-        chi_max = min(chis)
-    if chi_max <= chi_min:
-        raise ValueError(f"chi_max = {chi_max} must be larger than chi_min = {chi_min}.")
+    chi_min, chi_max = _limber_range(tracers, np.min(ells), chi_min, chi_max)
 
     chi = np.geomspace(chi_min, chi_max, n_chi)
     a   = ccl.scale_factor_of_chi(cosmo, chi)
@@ -708,11 +716,12 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
 def _wigner3j_000_sq(l1, l2, l3):
     #The squared Wigner 3j symbol (l1 l2 l3; 0 0 0) for integer multipoles, which vanishes unless
     #l1 + l2 + l3 is even and the multipoles close a triangle (e.g. Edmonds 1957, eq. 3.7.17).
-    l1, l2, l3 = [np.asarray(l, dtype = float) for l in (l1, l2, l3)]
+    l1, l2, l3 = [np.asarray(l, dtype = int) for l in (l1, l2, l3)]
     L  = l1 + l2 + l3
-    g  = L / 2
+    g  = L // 2
     ok = (L % 2 == 0) & (l3 >= np.abs(l1 - l2)) & (l3 <= l1 + l2)
-    lf = lambda n : gammaln(np.where(ok, n, 0) + 1)
+    tab = gammaln(np.arange(np.max(L, initial = 0) + 2) + 1.0)    #ln(n!)
+    lf  = lambda n : tab[np.where(ok, n, 0)]
     out = (lf(L - 2 * l1) + lf(L - 2 * l2) + lf(L - 2 * l3) - lf(L + 1)
            + 2 * (lf(g) - lf(g - l1) - lf(g - l2) - lf(g - l3)))
     return np.where(ok, np.exp(out), 0.0)
@@ -721,11 +730,12 @@ def _wigner3j_000_sq(l1, l2, l3):
 def _angular_triplets(b1, b2, b3):
     #The integer triplets (l1, l2, l3) in a bin (each with lo <= l < hi) that close and have an even sum,
     #and their number of full-sky modes N = (2 l1 + 1)(2 l2 + 1)(2 l3 + 1)/(4 pi) (l1 l2 l3; 0 0 0)^2
-    L  = np.meshgrid(*[np.arange(np.ceil(b[0]), np.ceil(b[1])) for b in (b1, b2, b3)], indexing = 'ij')
-    L  = [l.ravel() for l in L]
-    N  = (2 * L[0] + 1) * (2 * L[1] + 1) * (2 * L[2] + 1) / (4 * np.pi) * _wigner3j_000_sq(*L)
-    ok = N > 0
-    return np.stack([l[ok] for l in L], axis = -1).astype(int), N[ok]
+    ax = [np.arange(int(np.ceil(b[0])), int(np.ceil(b[1]))) for b in (b1, b2, b3)]
+    L  = np.meshgrid(*ax, indexing = 'ij', sparse = True)
+    ok = ((L[0] + L[1] + L[2]) % 2 == 0) & (L[2] >= np.abs(L[0] - L[1])) & (L[2] <= L[0] + L[1])
+    t  = np.stack([a[n] for a, n in zip(ax, np.nonzero(ok))], axis = -1)
+    N  = np.prod(2.0 * t + 1, axis = -1) / (4 * np.pi) * _wigner3j_000_sq(*t.T)
+    return t, N
 
 
 def _check_angular_bins(l1_bins, l2_bins, l3_bins):
@@ -806,6 +816,25 @@ def bin_averaged_angular_bispectrum(b_of_ell, l1_bins, l2_bins, l3_bins, *, max_
     return out
 
 
+def _covariance_bins(l1_bins, l2_bins, l3_bins, l1_bins_b, l2_bins_b, l3_bins_b):
+    #The multipole bins of the two bispectra, and whether the second set defaults to the first
+    binsA = _check_angular_bins(l1_bins, l2_bins, l3_bins)
+    if (l1_bins_b is None) and (l2_bins_b is None) and (l3_bins_b is None):
+        return binsA, binsA, True
+    binsB = [a if b is None else b for a, b in zip([l1_bins, l2_bins, l3_bins], [l1_bins_b, l2_bins_b, l3_bins_b])]
+    return binsA, _check_angular_bins(*binsB), False
+
+
+def _check_cls(cls, lmax):
+    #Power spectra between the legs of the two bispectra, up to the largest multipole in the bins
+    cls = np.asarray(cls, dtype = float)
+    if (cls.ndim != 3) or (cls.shape[:2] != (3, 3)):
+        raise ValueError("cls must have shape (3, 3, ell_max + 1).")
+    if cls.shape[-1] <= lmax:
+        raise ValueError(f"cls must extend to ell = {lmax}, the largest multipole in the bins.")
+    return cls
+
+
 def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None, l2_bins_b = None, l3_bins_b = None,
                              fsky = 1.0):
 
@@ -823,7 +852,8 @@ def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None
     power spectra :math:`C^{ij}` between the paired legs. For an auto-bispectrum and a single triplet, this is
     :math:`\\Delta\\,C_{\\ell_1}C_{\\ell_2}C_{\\ell_3}/(f_{\\rm sky} N_{\\ell_1\\ell_2\\ell_3})`, with :math:`\\Delta = 1, 2, 6` for
     scalene, isosceles and equilateral triangles. The power spectra should include noise. This is the
-    disconnected (Gaussian) part of the covariance, with the usual :math:`1/f_{\\rm sky}` scaling for partial skies.
+    disconnected (Gaussian) part of the covariance, with the usual :math:`1/f_{\\rm sky}` scaling for partial skies. The
+    other parts are given by :func:`angular_bispectrum_cov_NG` and :func:`angular_bispectrum_cov_SSC`.
 
     Parameters
     ----------
@@ -846,15 +876,7 @@ def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None
         the covariance of the bin-averaged reduced bispectra, with shape ``(N_bins, N_bins_b)``.
     """
 
-    cls = np.asarray(cls, dtype = float)
-    if (cls.ndim != 3) or (cls.shape[:2] != (3, 3)):
-        raise ValueError("cls must have shape (3, 3, ell_max + 1).")
-
-    binsA = _check_angular_bins(l1_bins, l2_bins, l3_bins)
-    if (l1_bins_b is None) and (l2_bins_b is None) and (l3_bins_b is None):
-        binsB = binsA
-    else:
-        binsB = _check_angular_bins(*[a if b is None else b for a, b in zip([l1_bins, l2_bins, l3_bins], [l1_bins_b, l2_bins_b, l3_bins_b])])
+    binsA, binsB, _ = _covariance_bins(l1_bins, l2_bins, l3_bins, l1_bins_b, l2_bins_b, l3_bins_b)
 
     tripA = [_angular_triplets(binsA[0][i], binsA[1][i], binsA[2][i]) for i in range(binsA[0].shape[0])]
     tripB = tripA if binsB is binsA else [_angular_triplets(binsB[0][i], binsB[1][i], binsB[2][i]) for i in range(binsB[0].shape[0])]
@@ -862,9 +884,7 @@ def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None
     if np.any(WA == 0) or np.any(WB == 0):
         raise ValueError("Every bin must contain closed multipole triangles with an even sum.")
 
-    lmax = max(np.max(t) for t, _ in tripA + tripB)
-    if cls.shape[-1] <= lmax:
-        raise ValueError(f"cls must extend to ell = {lmax}, the largest multipole in the bins.")
+    cls = _check_cls(cls, max(np.max(t) for t, _ in tripA + tripB))
 
     loB = np.stack([b[:, 0] for b in binsB], axis = 1)
     hiB = np.stack([b[:, 1] for b in binsB], axis = 1)
@@ -884,3 +904,691 @@ def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None
                 cov[a, b] += np.sum(w[m])
 
     return cov / np.outer(WA, WB) / fsky
+
+
+def _per_leg(x, name):
+    #One object for all three legs, or one per leg
+    x = list(x) if isinstance(x, (list, tuple)) else [x] * 3
+    if len(x) != 3:
+        raise ValueError(f"{name} must be a single object, or a list of three (one per leg).")
+    return x
+
+
+def _sample_triplets(triplets, max_triplets, rng):
+    #Flattens the triplets of all bins, as (triplets, bin index, weight), with weights that sum to 1 in each bin.
+    #Bins with more than max_triplets triplets are replaced by that many mode-weighted random draws.
+    t, w = [], []
+    for ti, N in triplets:
+        if (max_triplets is not None) and (N.size > max_triplets):
+            ti = ti[rng.choice(N.size, size = max_triplets, p = N / N.sum())]
+            N  = np.ones(max_triplets)
+        t.append(ti)
+        w.append(N / N.sum())
+    ind = np.repeat(np.arange(len(t)), [wi.size for wi in w])
+    return np.concatenate(t), ind, np.concatenate(w)
+
+
+def _tree_trispectrum_kernels(kx, ky):
+    """The kernels of the tree-level trispectrum for four 2D vectors that sum to zero,
+
+        T = sum_{pairs q} P(q) sum_{c, d} K2[c, d] P(k_c) P(k_d) + sum_n K3[n] prod_{m != n} P(k_m),
+
+    with q = k_0 + k_1, k_0 + k_2, k_0 + k_3, and c, d one vector from each of the two pairs. Here K2 = 4 F_2 F_2 and
+    K3 = 6 F_3, with the kernels of standard perturbation theory (e.g. Bernardeau+2002, Eqs. 43-45). They do not depend on the
+    overall scale of the vectors. Returns a list of (|q|, {(c, d) : K2}) for the three q, and the list of K3."""
+
+    dot  = lambda i, j : kx[i] * kx[j] + ky[i] * ky[j]
+    D    = {(i, j) : dot(i, j) for i, j in itertools.combinations_with_replacement(range(4), 2)}
+    D.update({(j, i) : D[(i, j)] for i, j in list(D)})
+    F2   = lambda mu, a, b : 5/7 + mu * (1 / a + 1 / b) / 2 + 2/7 * mu**2 / (a * b)
+    G2   = lambda mu, a, b : 3/7 + mu * (1 / a + 1 / b) / 2 + 4/7 * mu**2 / (a * b)
+
+    #Everything depends on q^2 = |k_i + k_j|^2, which is the same for a pair and for the other two vectors. For collapsed
+    #configurations (q = 0) all of the terms with 1/q^2 vanish: F_2(k, -k) = 0, or P(q) vanishes faster in the F_2 F_2 terms
+    pairs = [((0, 1), (2, 3)), ((0, 2), (1, 3)), ((0, 3), (1, 2))]
+    q2, zero = {}, {}
+    for p, r in pairs:
+        q  = (kx[p[0]] + kx[p[1]])**2 + (ky[p[0]] + ky[p[1]])**2
+        z  = q < 1e-20 * D[(p[0], p[0])]
+        for pair in (p, r, p[::-1], r[::-1]): q2[pair], zero[pair] = np.where(z, 1.0, q), z
+
+    K2 = []
+    for p, r in pairs:
+        #F_2(-k_c, q) with q = k_c + k_e, for each vector c of a pair and the other one, e
+        f = {c : F2(-(D[(c, c)] + D[(c, e)]), D[(c, c)], q2[(c, e)]) for c, e in (p, p[::-1], r, r[::-1])}
+        K2.append((np.sqrt(np.where(zero[p], 0.0, q2[p])), {(c, d) : np.where(zero[p], 0.0, 4 * f[c] * f[d]) for c in p for d in r}))
+
+    K3 = []
+    for n in range(4):
+        #F_3 is a sum over which vector, a, couples to the other two, whose sum is q = k_b + k_c. The total is a + q = -k_n
+        out = 0
+        for a in [i for i in range(4) if i != n]:
+            b, c  = [i for i in range(4) if i not in (n, a)]
+            q     = q2[(b, c)]
+            args  = (D[(b, c)], D[(b, b)], D[(c, c)])
+            aq    = D[(a, b)] + D[(a, c)]
+            alpha = -D[(n, a)] / D[(a, a)]
+            alphq = -(D[(n, b)] + D[(n, c)]) / q
+            beta  = D[(n, n)] * aq / (2 * D[(a, a)] * q)
+            out   = out + np.where(zero[(b, c)], 0.0, 7 * alpha * F2(*args) + G2(*args) * (7 * alphq + 4 * beta))
+        K3.append(6 * out / 54)
+    return K2, K3
+
+
+class _BispectrumCovNG(object):
+    """The halo model ingredients and the terms of :func:`angular_bispectrum_cov_NG`.
+
+    Every leg appears exactly once in each term, so its Fourier profile is multiplied by the factor of its tracer in the
+    Limber integrand. The terms are then those of the 3D fields, for any combination of tracers.
+
+    fields : list of the six (tracer, profile) pairs, the legs of the first bispectrum followed by those of the second.
+    ells   : sorted multipoles at which the profiles are needed.
+    """
+
+    #The angular grid for the average over the orientation of the triangles, and number of multipole groups, in the
+    #six-point term where the halos share a pair with one leg from each triangle
+    N_PHI, N_GROUP = 129, 128
+
+    #Approximate number of elements in the internal arrays
+    SIZE = 4_000_000
+
+    def __init__(self, cosmo, hmc, fields, ells, chi, p_of_k_a):
+
+        self.chi  = chi
+        self.ells = ells
+        self.a    = ccl.scale_factor_of_chi(cosmo, chi)
+        self.wchi = simpson(np.eye(chi.size), x = np.log(chi), axis = 0) * chi     #weights of int dchi
+
+        #Fourier profiles times the tracer's kernels, (N_chi, N_ell, N_M), for each distinct pair of tracer and profile.
+        #As in halomod_bispectrum, the anchors keep the grid of CCL's FFTLog wide.
+        keys = [(id(t), id(p)) for t, p in fields]
+        self.v, uniq = {}, dict(zip(keys, fields))
+        self.wf, self.wb, self.b1 = [], [], []                                     #mass weights for int dM n (b1), and b1(M)
+        for key in uniq: self.v[key] = []
+        for x, a in zip(chi, self.a):
+            hmc._get_ingredients(cosmo, a, get_bf = True)
+            nM = hmc._mass.size
+            self.wf.append(hmc._integrate_over_mf(np.eye(nM)))
+            self.wb.append(hmc._integrate_over_mbf(np.eye(nM)))
+            self.b1.append(np.array(hmc._bf))
+            k, inv = np.unique(np.concatenate([(ells + 0.5) / x, _K_ANCHORS]), return_inverse = True)
+            inv, u = np.ravel(inv)[:ells.size], {}
+            for key, (t, p) in uniq.items():
+                if key[1] not in u:
+                    norm = p.get_normalization(cosmo, a, hmc = hmc)
+                    u[key[1]] = np.reshape(p.fourier(cosmo, k, hmc._mass, a) / norm, (nM, k.size))[:, inv].T
+                self.v[key].append(u[key[1]] * _limber_weight(t, ells, x, a)[:, None])
+        self.wf, self.wb = np.array(self.wf), np.array(self.wb)
+        self.v   = {key : np.array(v) for key, v in self.v.items()}
+        self.leg = [self.v[key] for key in keys]
+        self.I1  = [np.einsum('jlm,jm->jl', v, self.wb) for v in self.leg]
+
+        #The power spectrum on a uniform grid of ln(k), which allows for a fast interpolation
+        self.lnk = np.linspace(np.log(1e-5), np.log(1e2), 4096)
+        pk2d     = cosmo.parse_pk(p_of_k_a)
+        self.Pk  = np.array([pk2d(np.exp(self.lnk), a, cosmo = cosmo) for a in self.a])
+        self.P   = self.power(ells + 0.5)
+
+    def power(self, L):
+        #P(L/chi) for every chi, with shape (N_chi,) + L.shape
+        L   = np.asarray(L)
+        out = np.zeros((self.chi.size,) + L.shape)
+        dx  = self.lnk[1] - self.lnk[0]
+        y   = (np.log(np.maximum(L, 1e-10)) - self.lnk[0]) / dx
+        for j, x in enumerate(np.log(self.chi) / dx):
+            f      = np.clip(y - x, 0, self.lnk.size - 1.001)
+            i      = f.astype(int)
+            f      = f - i
+            P0     = self.Pk[j][i]
+            out[j] = P0 + f * (self.Pk[j][i + 1] - P0)
+        return out
+
+    def cov_CT(self, sampA, sampB, cls, shape):
+        #Power spectrum of one leg of each bispectrum, times the terms of the trispectrum of the other four in which the
+        #legs of the two triangles do not mix (1-halo, 2-halo with (1, 3) and (2, 2) splits). These factorize in the mass.
+        cov = np.zeros(shape)
+        gA, gB = [[self._groups(s, i, n) for i in range(3)] for s, n in zip([sampA, sampB], shape)]
+        common = {(i, m) : [(cls[i, m, self.ells[l]] / (2 * self.ells[l] + 1), sA, sB, np.ix_(gA[i][1][sA], gB[m][1][sB]))
+                            for l, sA, sB in _shared(gA[i][0], gB[m][0])] for i, m in itertools.product(range(3), range(3))}
+        for j in range(self.chi.size):
+            QA = [self._pair_profiles(j, sampA, g, i, 0) for i, g in enumerate(gA)]
+            QB = [self._pair_profiles(j, sampB, g, i, 3) for i, g in enumerate(gB)]
+            wf, wb = self.wf[j], self.wb[j]
+            for i, m in itertools.product(range(3), range(3)):
+                left  = np.concatenate([QA[i][0] * wf + QA[i][1] * wb, QA[i][0] * wb, (self.P[j][gA[i][0]] * (QA[i][0] @ wb))[:, None]], axis = 1)
+                right = np.concatenate([QB[m][0], QB[m][1], (QB[m][0] @ wb)[:, None]], axis = 1)
+                left *= self.wchi[j] / self.chi[j]**6
+                for c, sA, sB, ix in common[(i, m)]:
+                    cov[ix] += c * left[sA] @ right[sB].T
+        return cov
+
+    def _groups(self, samp, i, Nbin):
+        #Sums over the triplets of each bin with the same multipole for leg i: the multipole (index) and bin of every group,
+        #sorted by multipole, and the sparse matrix that does the sum
+        t, ind, w  = samp
+        g, inv = np.unique(t[:, i] * Nbin + ind, return_inverse = True)
+        return g // Nbin, g % Nbin, csr_matrix((w, (np.ravel(inv), np.arange(w.size))), shape = (g.size, w.size))
+
+    def _chunks(self, samp):
+        n = max(1, self.SIZE // self.wf.shape[1])
+        return [slice(s, s + n) for s in range(0, samp[2].size, n)]
+
+    def _pair_profiles(self, j, samp, group, i, first):
+        #The two legs other than i in the same halo, and one of them alone in a halo with the other one in the second halo
+        t = samp[0]
+        x, y = [n for n in range(3) if n != i]
+        vx, vy, Px, Py = self.leg[first + x][j], self.leg[first + y][j], self.P[j] * self.I1[first + x][j], self.P[j] * self.I1[first + y][j]
+        Q, Q1 = 0, 0
+        for s in self._chunks(samp):
+            tx, ty, R = t[s, x], t[s, y], group[2][:, s]
+            Q  = Q  + R @ (vx[tx] * vy[ty])
+            Q1 = Q1 + R @ (Px[tx][:, None] * vy[ty] + Py[ty][:, None] * vx[tx])
+        return Q, Q1
+
+    def cov_CT_mixed(self, sampA, sampB, cls, shape):
+        #As cov_CT, for the terms of the trispectrum that depend on the relative orientation of the triangles: the 4-halo
+        #(tree-level) term, and the 2-halo term with one leg of each triangle in each halo. The shared side is along the x
+        #axis, and the two mirror images of the second triangle are averaged.
+        cov = np.zeros(shape)
+        sA, sB = [[self._sorted(s, i) for i in range(3)] for s in (sampA, sampB)]
+        for i, m in itertools.product(range(3), range(3)):
+            (tA, indA, wA), (tB, indB, wB) = sA[i], sB[m]
+            a, b = [n for n in range(3) if n != i]
+            c, d = [n for n in range(3) if n != m]
+            for l, rA, rB in _shared(tA[:, i], tB[:, m]):
+                L    = self.ells[l]
+                n    = max(1, self.SIZE // self.chi.size // (rB.stop - rB.start))
+                for start in range(rA.start, rA.stop, n):
+                    r = slice(start, min(start + n, rA.stop))
+                    T = self._mixed_trispectrum(L, tA[r, a], tA[r, b], tB[rB, c], tB[rB, d], (a, b, 3 + c, 3 + d))
+                    T = T * wA[r][:, None] * wB[rB][None, :] * cls[i, m, L] / (2 * L + 1)
+                    #Sum over the triplets of each bin, which are contiguous
+                    (bA, eA), (bB, eB) = [np.unique(q, return_index = True) for q in (indA[r], indB[rB])]
+                    cov[np.ix_(bA, bB)] += np.add.reduceat(np.add.reduceat(T, eA, axis = 0), eB, axis = 1)
+        return cov
+
+    def _sorted(self, samp, i):
+        o = np.lexsort([samp[1], samp[0][:, i]])
+        return [s[o] for s in samp]
+
+    def _mixed_trispectrum(self, L, a, b, c, d, legs):
+        #int dchi/chi^6 of the trispectrum for all pairs of the triangles (L, a, b) and (L, c, d), given as indices of ells
+        la, lb = [self.ells[i][:, None] + 0.5 for i in (a, b)]
+        lc, ld = [self.ells[i][None, :] + 0.5 for i in (c, d)]
+        L  = L + 0.5
+        xA = (lb**2 - L**2 - la**2) / (2 * L)
+        xB = (L**2 + lc**2 - ld**2) / (2 * L)
+        yA, yB = [np.sqrt(np.clip(l**2 - x**2, 0, None)) for l, x in [(la, xA), (lc, xB)]]
+
+        #The arrays of the first (second) triangle have shape (N_chi, N_a) and (N_chi, N_c)
+        P      = [self.P[:, i] for i in (a, b, c, d)]
+        I1     = [self.I1[f][:, i] for f, i in zip(legs, (a, b, c, d))]
+        v      = [self.leg[f][:, i] for f, i in zip(legs, (a, b, c, d))]
+        w      = self.wchi / self.chi**6 / 2
+        pair   = lambda x, y : (v[x] * self.wb[:, None, :]) @ np.swapaxes(v[y], 1, 2)
+        I2     = [w[:, None, None] * pair(0, 2) * pair(1, 3), w[:, None, None] * pair(0, 3) * pair(1, 2)]
+        IA, IB = w[:, None] * I1[0] * I1[1], I1[2] * I1[3]
+        PL     = self.power(np.array(L))[:, None]
+
+        def split(n):
+            #The product of the bias integrals and of the power spectra of some of the legs, for each triangle
+            A, B = IA, IB
+            for i in n:
+                if i < 2: A = A * P[i]
+                else:     B = B * P[i]
+            return A, B
+
+        triples = [split([i for i in range(4) if i != n]) for n in range(4)]
+        triples = [A.T @ B for A, B in triples]
+        out = 0
+        for sign in (1, -1):
+            K2, K3 = _tree_trispectrum_kernels([xA, -L - xA, xB, L - xB], [yA, -yA, sign * yB, -sign * yB])
+            for K, A in zip(K3, triples): out = out + K * A
+            for (q, K), I in zip(K2, [None] + I2):
+                if I is None:
+                    for n in K:
+                        A, B = split(n)
+                        out  = out + K[n] * ((A * PL).T @ B)
+                else:
+                    Pq  = self.power(q)
+                    out = out + np.einsum('jac,jac->ac', Pq, I)
+                    for n in K: out = out + K[n] * np.einsum('jac,ja,jc->ac', Pq, *split(n))
+        return out
+
+    def cov_P6(self, sampA, sampB, shape):
+        #The connected six-point function. The halos of each triangle are "dressed" with the other halos correlated with them,
+        #which makes this term positive semi-definite, and the second part has one leg of each triangle in another halo.
+        cov  = np.zeros(shape)
+        phi  = np.pi * np.linspace(0, 1, self.N_PHI)**3                      #more samples near |l - l'|
+        gmax = self.ells[-1] + 1
+        edge = np.unique(np.geomspace(self.ells[0], gmax, self.N_GROUP).astype(int)) if self.ells.size > self.N_GROUP else np.append(self.ells, gmax)
+        grp  = np.unique(np.searchsorted(edge, self.ells, side = 'right'), return_inverse = True)[1]
+        Ng   = grp.max() + 1
+        rep  = np.searchsorted(self.ells, np.bincount(grp, weights = self.ells) / np.bincount(grp) - 1e-8)   #multipole closest above the mean
+        lg   = self.ells[rep] + 0.5
+        q    = np.sqrt(np.clip((lg[:, None] - lg[None, :])**2 + 2 * np.multiply.outer(np.outer(lg, lg), 1 - np.cos(phi)).transpose(2, 0, 1), 0, None))
+        dphi = simpson(np.eye(phi.size), x = phi, axis = 0) / np.pi
+        for j in range(self.chi.size):
+            pre  = self.wchi[j] / self.chi[j]**10 / (4 * np.pi)
+            wf, wb = self.wf[j], self.wb[j]
+            UA, ZA = self._triangle_profiles(j, sampA, 0, grp, Ng, shape[0])
+            UB, ZB = self._triangle_profiles(j, sampB, 3, grp, Ng, shape[1])
+            cov   += pre * (UA * wf) @ UB.T
+
+            #Average of P(|l + l'|/chi) over the angle between the legs
+            y  = np.log(np.maximum(q, 1e-10) / self.chi[j])
+            Pb = np.tensordot(dphi, np.interp(y, self.lnk, self.Pk[j]), axes = 1)
+            for x, y in itertools.product(range(3), range(3)):
+                I2 = (self.leg[x][j][rep] * wb) @ self.leg[3 + y][j][rep].T
+                KZ = np.einsum('gh,bhm->bgm', Pb * I2, ZB[y] * wb, optimize = True)
+                cov += pre * ZA[x].reshape(shape[0], -1) @ KZ.reshape(shape[1], -1).T
+        return cov
+
+    def _triangle_profiles(self, j, samp, first, grp, Ng, Nbin):
+        #The bin-averaged profile of the dressed halos, (N_bins, N_M), and the one of the pairs of legs, for every leg that
+        #is left out and group of multipoles of that leg, (3, N_bins, N_groups, N_M)
+        t, ind, w = samp
+        P, wb, b1 = self.P[j], self.wb[j], self.b1[j]
+        U, Z = np.zeros([Nbin, wb.size]), np.zeros([3, Nbin * Ng, wb.size])
+        for s in self._chunks(samp):
+            n   = np.arange(w[s].size)
+            R   = csr_matrix((w[s], (ind[s], n)), shape = (Nbin, n.size))
+            v   = [self.leg[first + x][j][t[s, x]] for x in range(3)]
+            I1  = [self.I1[first + x][j][t[s, x]] for x in range(3)]
+            p   = [P[t[s, x]] for x in range(3)]
+            Bt  = _Btree(*[self.ells[t[s, x]] + 0.5 for x in range(3)], *p)
+            U  += R @ (v[0] * v[1] * v[2])
+            for x, y, z in [(0, 1, 2), (1, 0, 2), (2, 0, 1)]:
+                vyz = v[y] * v[z]
+                U  += (R @ ((p[x] * I1[x])[:, None] * vyz + (p[x] * (vyz @ wb) + I1[y] * I1[z] * Bt)[:, None] * v[x])) * b1
+                Rz  = csr_matrix((w[s], (ind[s] * Ng + grp[t[s, x]], n)), shape = (Nbin * Ng, n.size))
+                Z[x] += Rz @ vyz
+        return U, Z.reshape(3, Nbin, Ng, -1)
+
+
+def _shared(LA, LB):
+    #For two sorted arrays, the values that appear in both, and the slices where they do
+    out = np.intersect1d(LA, LB)
+    lo, hi = [[np.searchsorted(L, out, side = s) for L in (LA, LB)] for s in ('left', 'right')]
+    return [(v, slice(lo[0][n], hi[0][n]), slice(lo[1][n], hi[1][n])) for n, v in enumerate(out)]
+
+
+def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins, l3_bins, *,
+                              tracers_b = None, profs_b = None, l1_bins_b = None, l2_bins_b = None, l3_bins_b = None,
+                              fsky = 1.0, get_BB = True, get_CT = True, get_P6 = True,
+                              p_of_k_a = 'linear', suppress_1h = None, suppress_2h = None,
+                              chi_min = None, chi_max = None, n_chi = 32,
+                              max_triplets = 1000, max_triplets_mixed = 200, seed = 0):
+
+    """Non-Gaussian covariance of binned angular bispectra in the halo model and the Limber approximation. It contains
+    everything other than the Gaussian part (:func:`angular_bispectrum_cov_G`) and the super-sample covariance
+    (:func:`angular_bispectrum_cov_SSC`), and all three should be summed.
+
+    Label the legs of the first bispectrum :math:`a_1 a_2 a_3` and those of the second :math:`b_1 b_2 b_3`. For the
+    triplets :math:`t = (\\ell_1\\ell_2\\ell_3)` in bin :math:`A` and :math:`t' = (\\ell'_1\\ell'_2\\ell'_3)` in bin
+    :math:`B`, weighted by their number of modes as in :func:`bin_averaged_angular_bispectrum`, there are three terms,
+
+    .. math::
+       {\\rm Cov}_{BB} = \\frac{1}{f_{\\rm sky}} \\left\\langle \\sum_{ij} \\frac{\\delta_{\\ell_i\\ell'_j}}{2\\ell_i + 1}
+       b^{(a_i \\rightarrow b_j)}_t\\; b^{(b_j \\rightarrow a_i)}_{t'} \\right\\rangle
+
+    .. math::
+       {\\rm Cov}_{CT} = \\frac{1}{f_{\\rm sky}} \\left\\langle \\sum_{ij} \\frac{\\delta_{\\ell_i\\ell'_j}}{2\\ell_i + 1}
+       C^{a_i b_j}_{\\ell_i}\\; T^{a_k a_l b_m b_n} \\right\\rangle
+
+    .. math::
+       {\\rm Cov}_{P_6} = \\frac{1}{4\\pi f_{\\rm sky}} \\left\\langle \\int \\frac{d\\chi}{\\chi^{10}}
+       \\prod_{i = 1}^{3} W_{a_i} W_{b_i}\\; P_6(t, t') \\right\\rangle
+
+    where :math:`a_i \\rightarrow b_j` replaces the field of leg :math:`i`, the trispectrum :math:`T` is that of the
+    four legs other than :math:`a_i` and :math:`b_j`, and :math:`W` are the kernels of the tracers (see
+    :func:`angular_bispectrum`). The first two require a multipole that is common to the two triangles, but the last one
+    correlates all of the bins. The 3D spectra are:
+
+    - the bispectrum of :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`, with all of its terms (without
+      second-order bias).
+    - the trispectrum with its 1-halo term, 2-halo terms (three legs in a halo and one in another, or two in each), and
+      the 4-halo term with the tree-level matter trispectrum. The 3-halo term is not included.
+    - the six-point function in a "dressed halo" form,
+      :math:`P_6 = \\int dM\\,n(M)\\,\\tilde{U}_t(M)\\,\\tilde{U}_{t'}(M)`, with
+
+      .. math::
+         \\tilde{U}_t = u_1 u_2 u_3 + b_1(M) \\sum_{x \\in t} \\left[P(k_x)\\left(I^x_1 u_y u_z + I^{yz}_1 u_x\\right)
+         + I^y_1 I^z_1 B_{\\rm tree}(k_x, k_y, k_z)\\,u_x\\right],
+
+      where :math:`y, z` are the other two legs of the triangle, and :math:`I_1` are the bias-weighted mass integrals of
+      :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`. This has the 1-halo term, and those where halos of the same
+      triangle are correlated with the one that the two triangles share. It is positive semi-definite by construction,
+      which is not the case for a sum of the individual terms. The 2-halo term where the second halo has one leg from each
+      triangle is added to it.
+
+    The terms where the two triangles are only connected by a large-scale mode are the super-sample covariance.
+
+    This model was compared to the covariance measured in 2700 simulations of the matter field, for a wide shell at
+    :math:`z < 0.2` and :math:`\\ell < 1000`. The variance is accurate to :math:`\\sim 15\\%` on the resolved scales, including
+    where it is much larger than the Gaussian one, but a few combinations of bins are wrong by more than a factor of 2.
+    The variance is overestimated by 15-35% for a thinner shell. Other fields have not been compared to simulations.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
+        a halo model calculator (e.g. :class:`~BaryonForge.utils.halomodel.FlexibleHMCalculator`).
+    tracers : :class:`~pyccl.tracers.Tracer` or list
+        the tracers of the three legs of the first bispectrum, or a single one for all legs.
+    profs : :class:`~pyccl.halos.profiles.profile_base.HaloProfile` or list
+        the halo profiles of the three legs, or a single one for all legs. See
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization and numerical precision. The
+        products of profiles in a halo use the mean profiles, so this is not adequate for discrete tracers such as HOD
+        galaxies.
+    cls : array_like
+        the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
+        ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second, as in
+        :func:`angular_bispectrum_cov_G`. Only used if ``get_CT`` is ``True``, and can be ``None`` otherwise.
+    l1_bins, l2_bins, l3_bins : array_like
+        the multipole bins of the first bispectrum, with shape ``(N_bins, 2)`` (see :func:`triangle_bins` with
+        ``multipoles = True``).
+    tracers_b, profs_b : object, list or None
+        the tracers and profiles of the second bispectrum. Default to those of the first.
+    l1_bins_b, l2_bins_b, l3_bins_b : array_like or None
+        the multipole bins of the second bispectrum. Default to those of the first.
+    fsky : float
+        sky fraction. Default is 1.
+    get_BB, get_CT, get_P6 : bool
+        whether to include each of the three terms.
+    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
+        power spectrum used in the terms with two or more halos. Default is ``'linear'``.
+    suppress_1h, suppress_2h : callable or None
+        damping of the large-scale 1-halo and 2-halo terms of the bispectra in ``get_BB``, see
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`.
+    chi_min, chi_max : float or None
+        integration range of the Limber integrals in comoving Mpc, see :func:`angular_bispectrum`.
+    n_chi : int
+        number of samples of the integrals, which use Simpson's rule on a logarithmic grid in :math:`\\chi`.
+        Default is 32.
+    max_triplets : int or None
+        bins with more triplets than this are represented by ``max_triplets`` random ones, drawn with probability
+        proportional to their number of modes. The result is exact for bins with fewer triplets (e.g. for individual
+        triplets of multipoles). If ``None``, all triplets are used.
+    max_triplets_mixed : int or None
+        same as ``max_triplets``, for the terms of ``get_CT`` that depend on the relative orientation of the two triangles
+        (4-halo, and 2-halo with a leg of each triangle in each halo). These need every pair of triplets with a common
+        multipole, so they are the slowest ones to compute for many wide bins.
+    seed : int or None
+        seed of the random number generator, for ``max_triplets`` and ``max_triplets_mixed``.
+
+    Returns
+    -------
+    cov : ndarray
+        the covariance of the bin-averaged reduced bispectra, with shape ``(N_bins, N_bins_b)``.
+    """
+
+    binsA, binsB, same = _covariance_bins(l1_bins, l2_bins, l3_bins, l1_bins_b, l2_bins_b, l3_bins_b)
+    tracers, profs = _per_leg(tracers, 'tracers'), _per_leg(profs, 'profs')
+    tracers_b = tracers if tracers_b is None else _per_leg(tracers_b, 'tracers_b')
+    profs_b   = profs   if profs_b   is None else _per_leg(profs_b, 'profs_b')
+    fields    = list(zip(tracers + tracers_b, profs + profs_b))
+    same      = same and all((tracers[i] is tracers_b[i]) and (profs[i] is profs_b[i]) for i in range(3))
+    hmc._check_mass_def(*profs, *profs_b)
+
+    tripA = [_angular_triplets(*[b[i] for b in binsA]) for i in range(binsA[0].shape[0])]
+    tripB = tripA if binsB is binsA else [_angular_triplets(*[b[i] for b in binsB]) for i in range(binsB[0].shape[0])]
+    if any(N.size == 0 for _, N in tripA + tripB):
+        raise ValueError("Every bin must contain closed multipole triangles with an even sum.")
+    shape = (len(tripA), len(tripB))
+
+    #The samples of the two bispectra are independent, otherwise a triplet would be paired with itself too often
+    rng    = np.random.default_rng(seed)
+    sA, sB = [_sample_triplets(t, max_triplets, rng) for t in (tripA, tripB)]
+    mA, mB = [_sample_triplets(t, max_triplets_mixed, rng) for t in (tripA, tripB)]
+    ells   = np.unique(np.concatenate([s[0].ravel() for s in (sA, sB, mA, mB)]))
+
+    if get_CT:
+        if cls is None:
+            raise ValueError("cls must be provided if get_CT is True.")
+        cls = _check_cls(cls, max(np.max(t) for t, _ in tripA + tripB))
+
+    chi_min, chi_max = _limber_range(tracers + tracers_b, ells[0], chi_min, chi_max)
+    cov = np.zeros(shape)
+
+    if get_BB:
+        #Bispectra where one leg of a triangle has the field of a leg from the other one, for the triplets of a sample
+        cache = {}
+        def b_ell(n, samp, f):
+            key = (n,) + tuple((id(t), id(p)) for t, p in f)
+            if key not in cache:
+                (t1, p1), (t2, p2), (t3, p3) = f
+                B = lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, p1, prof2 = p2, prof3 = p3, p_of_k_a = p_of_k_a,
+                                                              suppress_1h = suppress_1h, suppress_2h = suppress_2h, low_mem = True)
+                cache[key] = angular_bispectrum(cosmo, t1, t2, t3, *samp[0].T, B, chi_min = chi_min, chi_max = chi_max, n_chi = n_chi)
+            return cache[key]
+
+        def project(samp, b, i, N):
+            #Sum over the triplets of each bin, for every multipole of leg i
+            t, ind, w = samp
+            return csr_matrix((w * b, (ind, t[:, i])), shape = (N, ells[-1] + 1))
+
+        inv = diags(1 / (2 * np.arange(ells[-1] + 1) + 1))
+        for i, j in itertools.product(range(3), range(3)):
+            fA, fB = fields[:3], fields[3:]
+            fA[i], fB[j] = fields[3 + j], fields[i]
+            HA, HB = project(sA, b_ell(0, sA, fA), i, shape[0]), project(sB, b_ell(1, sB, fB), j, shape[1])
+            cov   += (HA @ inv @ HB.T).toarray()
+
+    if get_CT or get_P6:
+        model = _BispectrumCovNG(cosmo, hmc, fields, ells, np.geomspace(chi_min, chi_max, n_chi), p_of_k_a)
+        #The multipoles of the samples as indices of ells
+        sA, sB, mA, mB = [(np.searchsorted(ells, s[0]),) + s[1:] for s in (sA, sB, mA, mB)]
+        if get_CT:
+            cov += model.cov_CT(sA, sB, cls, shape) + model.cov_CT_mixed(mA, mB, cls, shape)
+        if get_P6:
+            cov += model.cov_P6(sA, sB, shape)
+
+    if same: cov = (cov + cov.T) / 2
+    return cov / fsky
+
+
+def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 = None,
+                                p_of_k_a = 'linear', halo_bias_2 = None):
+
+    """Response of the halo model bispectrum to a long-wavelength density mode,
+    :math:`\\partial B(k_1, k_2, k_3) / \\partial \\delta_L`, for the super-sample covariance
+    (:func:`angular_bispectrum_cov_SSC`). This is the equivalent for the bispectrum of the power spectrum response in
+    :func:`pyccl.halos.halomod_Tk3D_SSC`. In the notation of :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`,
+
+    .. math::
+       \\frac{\\partial B_{\\rm 1h}}{\\partial \\delta_L} = \\int dM\\,n(M)\\,b_1(M)\\,u_1 u_2 u_3
+
+    .. math::
+       \\frac{\\partial B_{\\rm 2h}}{\\partial \\delta_L} = \\left(\\frac{47}{21} - \\frac{1}{3}
+       \\frac{d\\ln P}{d\\ln k_1}\\right) P(k_1)\\,I^{1}_{1}(k_1)\\,I^{23}_{1}(k_2, k_3)
+       + P(k_1) \\left[I^{1}_{2}(k_1)\\,I^{23}_{1}(k_2, k_3) + I^{1}_{1}(k_1)\\,I^{23}_{2}(k_2, k_3)\\right] + {\\rm 2\\ perm.}
+
+    .. math::
+       \\frac{\\partial B_{\\rm 3h}}{\\partial \\delta_L} = \\left(\\frac{73}{21} - \\frac{1}{3}
+       \\frac{d\\ln B_{\\rm tree}}{d\\ln k}\\right) B_{\\rm tree}\\,I^{1}_{1} I^{2}_{1} I^{3}_{1}
+       + B_{\\rm tree} \\left[I^{1}_{2} I^{2}_{1} I^{3}_{1} + {\\rm 2\\ perm.}\\right]
+
+    where :math:`d\\ln B_{\\rm tree}/d\\ln k` is for a change of the size of the triangle at fixed shape. The number of
+    halos and their bias change with :math:`\\delta_L`, the large-scale structure grows faster in overdense regions
+    (:math:`26/21` for the power spectrum and :math:`52/21` for the bispectrum), is relative to a different mean density
+    (:math:`1`), and scales are dilated (derivatives). As in pyccl, the profiles of the halos do not change. The terms with
+    :math:`I_2` (second-order bias) are not included by default. If a profile describes number counts (its
+    ``is_number_counts`` is ``True``), its overdensity is relative to the mean in the survey, and
+    :math:`-b_i B` is added for each of these legs, where :math:`b_i` is its large-scale bias.
+
+    Compared to simulations of the matter field at :math:`z < 0.2`, this response is typically 5-15% too low without the
+    second-order bias, and 5-20% too high with it.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
+        a halo model calculator.
+    k1, k2, k3 : float or array_like
+        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`, one entry per triangle.
+    a : float or array_like
+        scale factor(s).
+    prof, prof2, prof3 : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
+        profiles of the three legs. ``prof2`` and ``prof3`` default to ``prof``. See
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization and numerical precision.
+    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
+        power spectrum used in the 2-halo and 3-halo terms. Default is ``'linear'``.
+    halo_bias_2 : callable or None
+        second-order halo bias :math:`b_2(M)`, with signature ``(cosmo, M, a)``, e.g.
+        :class:`~BaryonForge.utils.halomodel.HaloBias2Lazeyras16`. If ``None`` (default), the terms with :math:`I_2` are
+        not included.
+
+    Returns
+    -------
+    dB : float or ndarray
+        the response, with shape ``(N_a, N_triangles)``. Scalar inputs squeeze the corresponding dimension.
+    """
+
+    K     = _check_triangles(k1, k2, k3)
+    a_use = np.atleast_1d(a).astype(float)
+    profs = [prof, prof if prof2 is None else prof2, prof if prof3 is None else prof3]
+    hmc._check_mass_def(*profs)
+    pk2d  = cosmo.parse_pk(p_of_k_a)
+
+    k_unique, inv = np.unique(np.concatenate([*K, _K_ANCHORS]), return_inverse = True)
+    inv = np.ravel(inv)[:3 * K[0].size].reshape(3, -1)
+    perms = [(0, 1, 2), (1, 0, 2), (2, 0, 1)]
+
+    out = np.zeros([a_use.size, K[0].size])
+    for ia, aa in enumerate(a_use):
+
+        hmc._get_ingredients(cosmo, aa, get_bf = True)
+        nM    = hmc._mass.size
+        cache = {id(p) : np.reshape(p.fourier(cosmo, k_unique, hmc._mass, aa) / p.get_normalization(cosmo, aa, hmc = hmc), (nM, -1)) for p in profs}
+        u     = [cache[id(p)][:, i].T for p, i in zip(profs, inv)]
+
+        #The integrals I_1 for the legs (key i) and pairs of legs (key (j, l)), and I_2, with the counterterm of halomod_bispectrum
+        prod  = {**{i : u[i] for i in range(3)}, **{(j, l) : u[j] * u[l] for _, j, l in perms}}
+        I1    = {n : hmc._integrate_over_mbf(p) for n, p in prod.items()}
+        if halo_bias_2 is None:
+            I2 = {n : 0 for n in prod}
+        else:
+            b2    = halo_bias_2(cosmo, hmc._mass, aa)
+            mtot  = getattr(hmc, '_mtot', hmc._mass)
+            mb2f0 = -hmc._integrator(hmc._mf * b2 * mtot, hmc._lmass) / mtot[0]
+            I2    = {n : hmc._integrator(hmc._mf * b2 * p, hmc._lmass) + mb2f0 * p[..., 0] for n, p in prod.items()}
+
+        #Logarithmic derivatives with respect to the size of the triangle, from a small dilation of all sides
+        eps    = 1e-3
+        P      = [pk2d(k, aa, cosmo = cosmo) for k in K]
+        Pp, Pm = [[pk2d(k * np.exp(s * eps), aa, cosmo = cosmo) for k in K] for s in (1, -1)]
+        dP     = [(p - m) / (2 * eps) for p, m in zip(Pp, Pm)]
+        Bt     = _Btree(*K, *P)
+        dBt    = (_Btree(*K, *Pp) - _Btree(*K, *Pm)) / (2 * eps)
+
+        B1h = hmc._integrate_over_mf(u[0] * u[1] * u[2])
+        dB  = hmc._integrate_over_mbf(u[0] * u[1] * u[2])
+        B2h = 0
+        for i, j, l in perms:
+            B2h = B2h + P[i] * I1[i] * I1[(j, l)]
+            dB  = dB  + (47/21 * P[i] - dP[i] / 3) * I1[i] * I1[(j, l)] + P[i] * (I2[i] * I1[(j, l)] + I1[i] * I2[(j, l)])
+        B3h = Bt * I1[0] * I1[1] * I1[2]
+        dB  = dB + (73/21 * Bt - dBt / 3) * I1[0] * I1[1] * I1[2]
+        dB  = dB + Bt * (I2[0] * I1[1] * I1[2] + I1[0] * I2[1] * I1[2] + I1[0] * I1[1] * I2[2])
+
+        for p in profs:
+            if getattr(p, 'is_number_counts', False):
+                dB = dB - halomod_large_scale_bias(cosmo, hmc, aa, p) * (B1h + B2h + B3h)
+        out[ia] = dB
+
+    return _squeeze_output(out, a, k1, k2, k3)
+
+
+def angular_bispectrum_cov_SSC(cosmo, tracers, l1_bins, l2_bins, l3_bins, db_of_k_a, *,
+                               tracers_b = None, l1_bins_b = None, l2_bins_b = None, l3_bins_b = None, db_of_k_a_b = None,
+                               sigma2_B = None, fsky = 1.0, chi_min = None, chi_max = None, n_chi = 64,
+                               max_triplets = 300, seed = 0):
+
+    """Super-sample covariance of binned angular bispectra, from density modes larger than the survey, in the Limber
+    approximation. This follows :func:`pyccl.covariances.angular_cl_cov_SSC`,
+
+    .. math::
+       {\\rm Cov}_{\\rm SSC} = \\int \\frac{d\\chi}{\\chi^8}\\,\\sigma^2_B(\\chi)
+       \\left\\langle W_1 W_2 W_3\\,\\frac{\\partial B}{\\partial \\delta_L} \\right\\rangle_A
+       \\left\\langle W'_1 W'_2 W'_3\\,\\frac{\\partial B'}{\\partial \\delta_L} \\right\\rangle_B,
+
+    where :math:`W_i` are the kernels of the tracers (see :func:`angular_bispectrum`), and the averages are over the triplets
+    of multipoles in each bin, weighted by their number of modes as in :func:`bin_averaged_angular_bispectrum`. It should be
+    summed to the other parts of the covariance, :func:`angular_bispectrum_cov_G` and :func:`angular_bispectrum_cov_NG`.
+
+    Simulations with a periodic box do not have modes larger than the box, so this part of the covariance has only been
+    tested against simulations through the response to the (small) density fluctuations of a shell.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    tracers : :class:`~pyccl.tracers.Tracer` or list
+        the tracers of the three legs of the first bispectrum, or a single one for all legs.
+    l1_bins, l2_bins, l3_bins : array_like
+        the multipole bins of the first bispectrum, with shape ``(N_bins, 2)`` (see :func:`triangle_bins` with
+        ``multipoles = True``).
+    db_of_k_a : callable
+        the response of the 3D bispectrum to a long-wavelength density mode, with signature ``db_of_k_a(k1, k2, k3, a)``
+        as for ``b_of_k_a`` in :func:`angular_bispectrum`, e.g.
+        ``lambda k1, k2, k3, a : halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof)``.
+    tracers_b, l1_bins_b, l2_bins_b, l3_bins_b, db_of_k_a_b : object or None
+        the tracers, bins and response of the second bispectrum. Default to those of the first.
+    sigma2_B : tuple of arrays or None
+        ``(a, sigma2_B(a))``, the variance of the projected density in the footprint as a function of the scale factor (in
+        increasing order), e.g. from :func:`pyccl.covariances.sigma2_B_from_mask`. If ``None``, a circular footprint with a sky
+        fraction ``fsky`` is assumed (:func:`pyccl.covariances.sigma2_B_disc`).
+    fsky : float
+        sky fraction. Only used if ``sigma2_B`` is ``None``. Default is 1.
+    chi_min, chi_max : float or None
+        integration range of the Limber integral in comoving Mpc, see :func:`angular_bispectrum`.
+    n_chi : int
+        number of samples of the integral, which uses Simpson's rule on a logarithmic grid in :math:`\\chi`.
+        Default is 64.
+    max_triplets, seed : int or None
+        maximum number of triplets for the average of the response in each bin, and the seed of their random selection, see
+        :func:`bin_averaged_angular_bispectrum`.
+
+    Returns
+    -------
+    cov : ndarray
+        the covariance of the bin-averaged reduced bispectra, with shape ``(N_bins, N_bins_b)``.
+    """
+
+    binsA, binsB, same = _covariance_bins(l1_bins, l2_bins, l3_bins, l1_bins_b, l2_bins_b, l3_bins_b)
+    tracers     = _per_leg(tracers, 'tracers')
+    same        = same and (tracers_b is None) and (db_of_k_a_b is None)
+    tracers_b   = tracers if tracers_b is None else _per_leg(tracers_b, 'tracers_b')
+    db_of_k_a_b = db_of_k_a if db_of_k_a_b is None else db_of_k_a_b
+
+    lmin = min(np.min(np.ceil(b[:, 0])) for b in (*binsA, *binsB))
+    chi_min, chi_max = _limber_range(tracers + tracers_b, lmin, chi_min, chi_max)
+    chi  = np.geomspace(chi_min, chi_max, n_chi)
+    a    = ccl.scale_factor_of_chi(cosmo, chi)
+
+    if sigma2_B is None:
+        s2B = ccl.sigma2_B_disc(cosmo, a_arr = a[::-1], fsky = fsky)[::-1]
+    else:
+        a_B, s2B = [np.asarray(x, dtype = float) for x in sigma2_B]
+        if (a_B.ndim != 1) or (a_B.shape != s2B.shape) or np.any(np.diff(a_B) <= 0) or np.any(s2B <= 0):
+            raise ValueError("sigma2_B must be a tuple of two 1D arrays (a, sigma2_B(a)), with increasing a and positive sigma2_B.")
+        if (a.min() < a_B[0] * (1 - 1e-6)) or (a.max() > a_B[-1] * (1 + 1e-6)):
+            raise ValueError(f"sigma2_B must cover the range of the Limber integral, a = {a.min():.4f} - {a.max():.4f}.")
+        s2B = np.exp(CubicSpline(a_B, np.log(s2B))(a))
+
+    def response(tracers, bins, db):
+        def integrand(l1, l2, l3):
+            L, out = [l1, l2, l3], np.zeros([n_chi, l1.size])
+            for j in range(n_chi):
+                W      = [_limber_weight(t, l, chi[j], a[j]) for t, l in zip(tracers, L)]
+                out[j] = W[0] * W[1] * W[2] * np.reshape(db(*[(l + 0.5) / chi[j] for l in L], a[j]), l1.size)
+            return out
+        return bin_averaged_angular_bispectrum(integrand, *bins, max_triplets = max_triplets, seed = seed)
+
+    RA  = response(tracers, binsA, db_of_k_a)
+    RB  = RA if same else response(tracers_b, binsB, db_of_k_a_b)
+    w   = simpson(np.eye(n_chi), x = np.log(chi), axis = 0) * chi
+    return (RA.T * (w * s2B / chi**8)) @ RB
