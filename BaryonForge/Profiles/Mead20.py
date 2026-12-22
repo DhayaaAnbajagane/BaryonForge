@@ -2,7 +2,7 @@ import numpy as np
 import pyccl as ccl
 import warnings
 
-from scipy import interpolate, special
+from scipy import interpolate, special, integrate
 from ..utils import safe_Pchip_minimize
 from .misc import Zeros, WrappedProfile
 from . import Schneider19 as S19, Arico20 as A20, Base
@@ -447,7 +447,7 @@ class BoundGas(MeadProfiles):
                 out=np.ones_like(x_integral, dtype=float), where=x_integral != 0,
             )
             prof_integral = np.power(shape_integral, 1/(Geff - 1))
-            Normalization[m_i] = np.trapz(4 * np.pi * r_integral**2 * prof_integral, r_integral)
+            Normalization[m_i] = integrate.trapezoid(4 * np.pi * r_integral**2 * prof_integral, r_integral)
         Normalization = Normalization[:, None]
         
         del prof_integral, x_integral

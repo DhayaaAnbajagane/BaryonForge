@@ -380,7 +380,7 @@ class Stars(AricoProfiles):
         #There's no way the profile has any support than 5Mpc. So use a narrower range.
         r_integral    = np.geomspace(self.r_min_int, self.r_max_int, self.r_steps)
         prof_integral = 1 / R_h / np.power(r_integral, self.alpha_g) * np.exp(-np.power(r_integral/2/R_h, 2))
-        Normalization = np.trapz(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
+        Normalization = integrate.trapezoid(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
         
         #Final profile. No truncation needed since exponential cutoff already does that for us
         prof = f_cga*M_use[:, None] / R_h / np.power(r_use, self.alpha_g) * np.exp(-np.power(r_use/2/R_h, 2)) / Normalization
@@ -471,7 +471,7 @@ class BoundGasUntruncated(AricoProfiles):
 
             prof_integral = 1/(1 + u_integral)**beta[m_i] / (1 + v_integral**2)**2
             prof_integral = np.where(r_integral <= R[m_i], prof_integral, 0)
-            Normalization[m_i] = np.trapz(4 * np.pi * r_integral**2 * prof_integral, r_integral)
+            Normalization[m_i] = integrate.trapezoid(4 * np.pi * r_integral**2 * prof_integral, r_integral)
 
         Normalization = Normalization[:, None]
 
@@ -1461,7 +1461,7 @@ class BoundGasDeprecated(AricoProfiles):
             r_integral[None, :] < (R/eps)[:, None], u_integral, v_integral
         )
         y_integral = np.where(r_integral[None, :] > R[:, None], 0, y_integral)
-        Norm       = np.trapz(4 * np.pi * r_integral**2 * y_integral, r_integral, axis = -1)[:, None]
+        Norm       = integrate.trapezoid(4 * np.pi * r_integral**2 * y_integral, r_integral, axis = -1)[:, None]
 
         del r_integral, x_integral, u_integral, v_integral, y_integral
 

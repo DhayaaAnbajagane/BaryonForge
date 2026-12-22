@@ -285,7 +285,7 @@ class DarkMatter(SchneiderProfiles):
         for m_i in range(M_use.size):
             r_integral     = np.geomspace(self.r_min_int, R[m_i], self.r_steps)
             prof_integral  = 1/(r_integral/r_s[m_i] * (1 + r_integral/r_s[m_i])**2) * 1/(1 + (r_integral/r_t[m_i])**2)**2
-            Normalization[m_i] = np.trapz(4*np.pi*r_integral**2 * prof_integral, r_integral)
+            Normalization[m_i] = integrate.trapezoid(4*np.pi*r_integral**2 * prof_integral, r_integral)
         
         rho_c = M_use/Normalization
         rho_c = rho_c[:, None]
@@ -471,7 +471,7 @@ class Stars(SchneiderProfiles):
         r_integral = np.geomspace(self.r_min_int, self.r_max_int, self.r_steps)
         DM    = DarkMatter(**self.model_params, **self.hyper_params); setattr(DM, 'cutoff', 1e3) #Set large cutoff just for normalization calculation
         rho   = DM.real(cosmo, r_integral, M_use, a)
-        M_tot = np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
+        M_tot = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
         M_tot = np.atleast_1d(M_tot)[:, None]
         
         kfac = self._soft_cutoff(r_use[None, :]) #Extra exponential cutoff
@@ -571,13 +571,13 @@ class Gas(SchneiderProfiles):
         
 
         prof_integral = 1/(1 + u_integral)**beta / (1 + v_integral**gamma)**( (delta - beta)/gamma )
-        Normalization = np.trapz(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
+        Normalization = integrate.trapezoid(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
 
         del u_integral, v_integral, prof_integral
 
         DM    = DarkMatter(**self.model_params, **self.hyper_params); setattr(DM, 'cutoff', 1e3) #Set large cutoff just for normalization calculation
         rho   = DM.real(cosmo, r_integral, M_use, a)
-        M_tot = np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
+        M_tot = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
         M_tot = np.atleast_1d(M_tot)[:, None]
         
         kfac = self._soft_cutoff(r_use[None, :]) #Extra exponential cutoff
@@ -1121,13 +1121,13 @@ class DarkMatterBaryon(SchneiderProfiles):
         r_integral = np.geomspace(self.r_min_int, self.r_max_int, self.r_steps)
 
         rho   = self.DarkMatter.real(cosmo, r_integral, M, a)
-        M_tot = np.trapz(4*np.pi*r_integral**2 * rho, r_integral)
+        M_tot = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral)
 
         rho   = (self.CollisionlessMatter.real(cosmo, r_integral, M, a) +
                  self.Stars.real(cosmo, r_integral, M, a) +
                  self.Gas.real(cosmo, r_integral, M, a))
 
-        M_tot_dmb = np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
+        M_tot_dmb = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
 
         Factor = M_tot/M_tot_dmb
         

@@ -1,4 +1,5 @@
 import numpy as np
+from scipy import integrate
 
 from .Base import BaseBFGProfiles, hyper_params
 
@@ -206,7 +207,7 @@ class HyDifProfiles(BaseBFGProfiles):
         finally:
             self.darkmatter.set_parameter('cutoff', old_cutoff)
 
-        M_tot = np.atleast_1d(np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1))[:, None]
+        M_tot = np.atleast_1d(integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1))[:, None]
         return M_tot
 
 
@@ -254,7 +255,7 @@ class HydrostaticGas(HyDifProfiles):
         #Integrate over wider region in radii to get normalization of the profile
         r_integral    = np.geomspace(self.r_min_int, self.r_max_int, self.r_steps)
         prof_integral = self._gnfw(r_integral[None, :], R_c, R_h, self.beta_h, self.gamma, self.delta_h)
-        Normalization = np.trapz(4*np.pi*r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
+        Normalization = integrate.trapezoid(4*np.pi*r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
 
         M_tot = self._get_M_tot(cosmo, r_integral, M_use, a)
 
@@ -318,7 +319,7 @@ class DiffuseGas(HyDifProfiles):
         #Integrate over wider region in radii to get normalization of the profile
         r_integral    = np.geomspace(self.r_min_int, self.r_max_int, self.r_steps)
         prof_integral = self._gnfw(r_integral[None, :], R_c, R_d, beta_d, self.gamma, self.delta_d)
-        Normalization = np.trapz(4*np.pi*r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
+        Normalization = integrate.trapezoid(4*np.pi*r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
 
         M_tot = self._get_M_tot(cosmo, r_integral, M_use, a)
 

@@ -1468,7 +1468,7 @@ class TabulatedCorrelation3D(object):
         r    = np.geomspace(self.R_range[0], self.R_range[1], self.N_samples)
         z_range  = np.linspace(z_min, z_max, N_samples_z)
         
-        interp3D = np.zeros([z_range.size, r.size]) + np.NaN
+        interp3D = np.zeros([z_range.size, r.size]) + np.nan
         
         #Loop over params to build table
         with tqdm(total = z_range.size, desc = 'Building Table', disable = not verbose) as pbar:
