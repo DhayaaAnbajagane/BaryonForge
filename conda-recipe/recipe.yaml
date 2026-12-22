@@ -1,0 +1,58 @@
+# Recipe for conda-forge. To submit: copy into recipes/baryonforge/ of a fork of conda-forge/staged-recipes, with
+# the version of the PyPI release and the sha256 of its .tar.gz file (listed on PyPI under "Download files").
+schema_version: 1
+
+context:
+  version: "2.0.0"
+  python_min: "3.11"
+
+package:
+  name: baryonforge
+  version: ${{ version }}
+
+source:
+  url: https://pypi.org/packages/source/b/baryonforge/baryonforge-${{ version }}.tar.gz
+  sha256: REPLACE_WITH_THE_SHA256_OF_THE_PYPI_FILE
+
+build:
+  number: 0
+  noarch: python
+  script: ${{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+
+requirements:
+  host:
+    - python ${{ python_min }}.*
+    - pip
+    - setuptools >=77
+    - setuptools-scm >=8
+  run:
+    - python >=${{ python_min }}
+    - healpy
+    - joblib
+    - numba
+    - numpy >=1.22,<3
+    - pyccl >=3.1.2
+    - scipy >=1.12
+    - tqdm
+
+tests:
+  - python:
+      imports:
+        - BaryonForge
+        - BaryonForge.Profiles
+        - BaryonForge.Runners
+        - BaryonForge.utils
+      pip_check: true
+      python_version: ${{ python_min }}.*
+
+about:
+  homepage: https://github.com/DhayaaAnbajagane/BaryonForge
+  repository: https://github.com/DhayaaAnbajagane/BaryonForge
+  documentation: https://baryonforge.readthedocs.io/en/latest
+  summary: A pipeline for adding baryonic imprints and thermodynamic maps to N-body simulations
+  license: MIT
+  license_file: LICENSE
+
+extra:
+  recipe-maintainers:
+    - DhayaaAnbajagane
