@@ -1174,7 +1174,7 @@ class _BispectrumCovNG(object):
 
     def cov_P6(self, sampA, sampB, shape):
         #The connected six-point function. The halos of each triangle are "dressed" with the other halos correlated with them,
-        #which makes this term positive semi-definite, and the second part has one leg of each triangle in another halo.
+        #which makes this term positive semi-definite. The second part has two halos that both host legs of the two triangles.
         cov  = np.zeros(shape)
 
         #Groups of nearby multipoles for the second part, represented by the multipole just above their mean
@@ -1203,9 +1203,17 @@ class _BispectrumCovNG(object):
             y  = np.log(np.maximum(q, 1e-10) / self.chi[j])
             Pb = np.tensordot(dphi, np.interp(y, self.lnk, self.Pk[j]), axes = 1)
             for x, y in itertools.product(range(3), range(3)):
-                I2 = (self.leg[x][j][rep] * wb) @ self.leg[3 + y][j][rep].T
+                LA, LB = self.leg[x][j][rep] * wb, self.leg[3 + y][j][rep] * wb
+
+                #Legs x and y in one halo, and the other four in another
+                I2 = LA @ self.leg[3 + y][j][rep].T
                 KZ = np.einsum('gh,bhm->bgm', Pb * I2, ZB[y] * wb, optimize = True)
                 cov += pre * ZA[x].reshape(shape[0], -1) @ KZ.reshape(shape[1], -1).T
+
+                #Three legs in each halo: y with the two legs of A other than x, and x with the two legs of B other than y
+                IA = (ZA[x] @ LB.T) * Pb
+                IB = np.swapaxes(ZB[y] @ LA.T, 1, 2)
+                cov += pre * IA.reshape(shape[0], -1) @ IB.reshape(shape[1], -1).T
         return cov
 
 
@@ -1246,8 +1254,9 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
                               max_triplets = 1000, max_triplets_mixed = 200, seed = 0):
 
     """Non-Gaussian covariance of binned angular bispectra in the halo model and the Limber approximation. It contains
-    everything other than the Gaussian part (:func:`angular_bispectrum_cov_G`) and the super-sample covariance
-    (:func:`angular_bispectrum_cov_SSC`), and all three should be summed.
+    the leading halo model terms other than the Gaussian part (:func:`angular_bispectrum_cov_G`) and the super-sample
+    covariance (:func:`angular_bispectrum_cov_SSC`), and all three should be summed. The terms that are left out are listed
+    below.
 
     Label the legs of the first bispectrum :math:`a_1 a_2 a_3` and those of the second :math:`b_1 b_2 b_3`. For the
     triplets :math:`t = (\\ell_1\\ell_2\\ell_3)` in bin :math:`A` and :math:`t' = (\\ell'_1\\ell'_2\\ell'_3)` in bin
@@ -1284,10 +1293,21 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
       where :math:`y, z` are the other two legs of the triangle, and :math:`I_1` are the bias-weighted mass integrals of
       :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`. This has the 1-halo term, and those where halos of the same
       triangle are correlated with the one that the two triangles share. It is positive semi-definite by construction,
-      which is not the case for a sum of the individual terms. The 2-halo term where the second halo has one leg from each
-      triangle is added to it.
+      which is not the case for a sum of the individual terms. The 2-halo terms where both halos have legs from the two
+      triangles are added to it. For a leg :math:`x` of :math:`t` and :math:`x'` of :math:`t'`, with :math:`y, z` and
+      :math:`y', z'` the other legs, these are
 
-    The terms where the two triangles are only connected by a large-scale mode are the super-sample covariance.
+      .. math::
+         \\sum_{x \\in t,\\, x' \\in t'} \\left\\langle P(|{\\bf k}_x + {\\bf k}_{x'}|) \\right\\rangle_{\\rm angle}
+         \\left[I^{x x'}_1 I^{y z y' z'}_1 + I^{y z x'}_1 I^{x y' z'}_1\\right].
+
+    The following terms of the six-point function are not included:
+
+    - the 2-halo term with one triangle in each halo. The halos are only connected by a large-scale mode, so this is part of
+      the super-sample covariance.
+    - the 3-halo terms other than those in the square of :math:`\\tilde{U}` (which are approximate), and the terms with four
+      or more halos that are not in it. These are expected to matter only on large scales, where the Gaussian, BB and CT
+      terms dominate, but their size has not been computed.
 
     This model was compared to the covariance measured in 2700 simulations of the matter field, for a wide shell at
     :math:`z < 0.2` and :math:`\\ell < 1000`. The variance is accurate to :math:`\\sim 10\\%` on the resolved scales, including

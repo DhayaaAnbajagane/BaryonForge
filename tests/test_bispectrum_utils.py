@@ -593,7 +593,8 @@ def _cov_NG_reference(cosmo, hmc, fields, cls, tA, tB, chi):
         phi = (np.arange(20000) + 0.5) / 20000 * np.pi
         for x, y in itertools.product(range(3), range(3, 6)):
             Pm = np.mean(P(np.sqrt(k[x]**2 + k[y]**2 + 2 * k[x] * k[y] * np.cos(phi))))
-            S += Pm * In(x, y) * In(*[n for n in range(6) if n not in (x, y)])
+            q, r = [[n for n in t if n not in (x, y)] for t in (range(3), range(3, 6))]
+            S += Pm * (In(x, y) * In(*q, *r) + In(*q, y) * In(x, *r))
         P6 += wc[j] * np.prod(W[:, j]) / chi[j]**10 * S / (4 * np.pi)
 
     for i, m in itertools.product(range(3), range(3)):
