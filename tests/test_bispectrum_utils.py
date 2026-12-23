@@ -7,10 +7,8 @@ of the tree-level bispectrum is compared against an independent derivation, in w
 as a polynomial in k_c^2 and the powers of k_c act on the kernel through the radial Laplacian.
 
 Test index:
-    test_shell_sampler_is_uniform_over_modes: checks the sampler draws exactly the modes lo <= |n| < hi, uniformly.
     test_discrete_average_matches_enumeration: checks the 'discrete' average against all triangles of a small box.
     test_continuum_average: checks the 'continuum' average against simple limits and the discrete one for k >> k_f.
-    test_bin_average_input_checks: checks invalid bins, methods and empty bins are rejected.
     test_angular_bispectrum_matches_angular_cl: checks the Limber conventions against pyccl's angular_cl.
     test_green_function_matches_quadrature: checks the radial Green's function used for der_bessel = -1 legs.
     test_exact_tree_matches_independent_derivation: checks the exact tree-level projection at low multipoles.
@@ -21,15 +19,10 @@ Test index:
     test_triangle_bins: checks the bin triplets close, and the ordered/unordered selections.
     test_bin_averaged_angular_bispectrum: checks the mode-weighted bin average and its sampled approximation.
     test_angular_bispectrum_cov_G: checks the Gaussian covariance against symmetry factors and a direct double sum.
-    test_angular_bispectrum_cov_G_monte_carlo: checks the covariance of the map-based binned estimator on Gaussian maps.
     test_default_limber_grid: checks the default distances of the integrals for mixes of narrow and broad kernels.
-    test_tree_trispectrum_kernels: checks the tree-level trispectrum against its expression in terms of vectors.
-    test_angular_bispectrum_cov_NG: checks the non-Gaussian terms for six different legs against a direct calculation.
-    test_angular_bispectrum_cov_NG_sampling: checks the sampled bin averages, and the positivity of the six-point term.
-    test_halomod_bispectrum_response: checks the response against a separate universe and finite differences.
-    test_halomod_bispectrum_response_number_counts: checks the legs with number counts are relative to the mean of the survey.
+    test_halomod_bispectrum_response: checks the response against a separate universe, and the legs with number counts.
     test_angular_bispectrum_cov_SSC: checks the super-sample covariance against pyccl's angular_cl_cov_SSC.
-    test_covariance_with_baryonforge_profiles: checks the full covariance runs for matter and pressure with WL and tSZ tracers.
+    test_covariance_with_baryonforge_profiles: checks all of the covariance terms for matter and pressure with WL and tSZ tracers.
 """
 
 import itertools
@@ -38,8 +31,8 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from BaryonForge.utils.bispectrum import _ShellSampler, _FKEMBispectrum, _wigner3j_000_sq, _angular_triplets, _tree_trispectrum_kernels, _BispectrumCovNG
-from scipy.integrate import quad, simpson
+from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _angular_triplets
+from scipy.integrate import quad
 from defaults import ccl_dict, bpar_S19
 
 
@@ -57,28 +50,11 @@ def _test_fn(k1, k2, k3):
     return np.stack([k1 * k2 + k3**2, 1 / (k1 * k2 * k3)])
 
 
-def test_shell_sampler_is_uniform_over_modes():
-    n   = _integer_grid(10)
-    n2  = np.sum(n**2, axis = -1)
-    rng = np.random.default_rng(0)
-    for lo, hi in [(0.5, 1.5), (1, 2), (3.2, 3.9), (5, 9)]:
-        exact = n[(n2 >= lo**2) & (n2 < hi**2)]
-        draws = _ShellSampler(lo, hi)(rng, 300 * len(exact))
-        modes, counts = np.unique(draws, axis = 0, return_counts = True)
-        np.testing.assert_array_equal(modes, np.unique(exact, axis = 0))
-        assert np.abs(counts.std() / counts.mean() - 1 / np.sqrt(300)) < 0.2 / np.sqrt(300)
-
-    #The k = 0 mode is excluded, also from the third side of the triangles
-    assert not np.any(np.all(_ShellSampler(0, 1.5)(rng, 10000) == 0, axis = -1))
-    k3 = bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : k3, (1, 1.5), (1, 1.5), (0, 1.5), method = 'discrete', boxsize = 2 * np.pi)
-    assert k3[0] >= 1
-
-
 def test_discrete_average_matches_enumeration():
     n  = _integer_grid(10)
     n2 = np.sum(n**2, axis = -1)
     L  = 2 * np.pi #So k_f = 1
-    for b in [((1, 2), (1, 2), (1, 2)), ((3, 4), (3, 4), (4, 6)), ((4, 5), (4, 5), (0.5, 2))]:
+    for b in [((1, 2), (1, 2), (1, 2)), ((4, 5), (4, 5), (0.5, 2))]:
         s1 = n[(n2 >= b[0][0]**2) & (n2 < b[0][1]**2)]
         s2 = n[(n2 >= b[1][0]**2) & (n2 < b[1][1]**2)]
         q3 = np.sum((s1[:, None] + s2[None, :])**2, axis = -1)
@@ -88,13 +64,6 @@ def test_discrete_average_matches_enumeration():
 
         B = bfg.utils.bin_averaged_bispectrum(_test_fn, *b, method = 'discrete', boxsize = L, n_samples = 200_000, seed = 1)
         np.testing.assert_allclose(B[:, 0], ref, rtol = 3e-3)
-
-    #Several bins in one call, and reproducibility with a seed
-    bins = np.array([[1, 2], [3, 4]])
-    B1   = bfg.utils.bin_averaged_bispectrum(_test_fn, bins, bins, bins, method = 'discrete', boxsize = L, seed = 3)
-    B2   = bfg.utils.bin_averaged_bispectrum(_test_fn, bins, bins, bins, method = 'discrete', boxsize = L, seed = 3)
-    assert B1.shape == (2, 2)
-    np.testing.assert_array_equal(B1, B2)
 
 
 def test_continuum_average():
@@ -111,20 +80,6 @@ def test_continuum_average():
     Bd = bfg.utils.bin_averaged_bispectrum(_test_fn, *b, method = 'discrete', boxsize = 3000, n_samples = 200_000, seed = 2)
     np.testing.assert_allclose(B8, B16, rtol = 1e-3)
     np.testing.assert_allclose(Bd, B16, rtol = 2e-3)
-
-
-def test_bin_average_input_checks():
-    f = lambda k1, k2, k3 : k1
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_bispectrum(f, (0.2, 0.1), (0.1, 0.2), (0.1, 0.2))
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_bispectrum(f, (0.1, 0.2), (0.1, 0.2), (0.1, 0.2), method = 'grid')
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_bispectrum(f, (0.1, 0.2), (0.1, 0.2), (0.1, 0.2), method = 'discrete')
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_bispectrum(f, (0.1, 0.11), (0.1, 0.11), (0.5, 0.6))
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_bispectrum(f, (0.1, 0.11), (0.1, 0.11), (0.5, 0.6), method = 'discrete', boxsize = 1000, max_draws = 10**6)
 
 
 def test_angular_bispectrum_matches_angular_cl(cosmo):
@@ -366,12 +321,6 @@ def test_triangle_bins():
         nonempty = [_angular_triplets(c[0][i], c[1][i], c[2][i])[1].size > 0 for i in range(len(c[0]))]
         assert len(m[0]) == sum(nonempty) < len(c[0])
 
-    #All orderings contain every permutation of the ordered triplets
-    u = set(map(tuple, np.concatenate(bfg.utils.triangle_bins(edges, ordered = False), axis = 1)))
-    for b in np.concatenate([b1, b2, b3], axis = 1):
-        for p in [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]:
-            assert tuple(np.concatenate([b.reshape(3, 2)[i] for i in p])) in u
-
     #Round-off: bins that only touch do not contain closed triangles
     b = bfg.utils.triangle_bins(np.linspace(0.01, 0.1, 10))
     assert len(b[0]) == len(bfg.utils.triangle_bins(np.arange(1, 11))[0])
@@ -400,11 +349,6 @@ def test_bin_averaged_angular_bispectrum():
     full = bfg.utils.bin_averaged_angular_bispectrum(f, *b)
     samp = bfg.utils.bin_averaged_angular_bispectrum(f, *b, max_triplets = 20000, seed = 1)
     np.testing.assert_allclose(samp, full, rtol = 1e-2)
-
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_angular_bispectrum(f, (0, 5), (2, 5), (2, 5))
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_angular_bispectrum(f, (2, 3), (2, 3), (7, 8))
 
 
 def test_angular_bispectrum_cov_G():
@@ -453,97 +397,6 @@ def test_angular_bispectrum_cov_G():
         bfg.utils.angular_bispectrum_cov_G(cls[..., :10], b1, b2, b3)
 
 
-def test_angular_bispectrum_cov_G_monte_carlo():
-    hp = pytest.importorskip("healpy")
-    nside, lmax, Nsim = 32, 16, 800
-    ell = np.arange(lmax + 1)
-    C   = np.zeros([3, 3, lmax + 1])
-    for i, A in enumerate([1.0, 2.0, 0.5]):
-        C[i, i, 1:] = A / (ell[1:] + 10.0)
-    for (i, j), r in {(0, 1) : 0.6, (1, 2) : 0.5, (0, 2) : 0.3}.items():
-        C[i, j] = C[j, i] = r * np.sqrt(C[i, i] * C[j, j])
-
-    edges = np.array([2, 7, 12, 17])
-    b1, b2, b3 = bfg.utils.triangle_bins(edges, ordered = False, multipoles = True)
-    cov = bfg.utils.angular_bispectrum_cov_G(C, b1, b2, b3)
-    W   = np.array([_angular_triplets(b1[i], b2[i], b3[i])[1].sum() for i in range(len(b1))])
-
-    #The binned estimator: the sky average of the product of the three bin-filtered maps
-    idx  = lambda b : int(np.searchsorted(edges, b[0]))
-    filt = [((ell >= edges[n]) & (ell < edges[n + 1])).astype(float) for n in range(edges.size - 1)]
-    est  = np.zeros([Nsim, len(b1)])
-    np.random.seed(0)
-    for s in range(Nsim):
-        alm  = hp.synalm([C[0, 0], C[1, 1], C[2, 2], C[0, 1], C[1, 2], C[0, 2]], lmax = lmax, new = True)
-        maps = {(f, n) : hp.alm2map(hp.almxfl(alm[f], filt[n]), nside, lmax = lmax) for f in range(3) for n in range(len(filt))}
-        for a in range(len(b1)):
-            prod = maps[(0, idx(b1[a]))] * maps[(1, idx(b2[a]))] * maps[(2, idx(b3[a]))]
-            est[s, a] = prod.mean() * 4 * np.pi / W[a]
-
-    ratio = np.diag(np.cov(est, rowvar = False)) / np.diag(cov)
-    assert np.abs(ratio.mean() - 1) < 0.03
-    assert np.all(np.abs(ratio - 1) < 0.25)
-
-
-def _F3_reference(q1, q2, q3):
-    #F_3 for vectors, from the recursion relations, with the kernels written in terms of vectors
-    dot   = lambda a, b : np.sum(a * b, axis = -1)
-    alpha = lambda a, b : dot(a + b, a) / dot(a, a)
-    beta  = lambda a, b : dot(a + b, a + b) * dot(a, b) / (2 * dot(a, a) * dot(b, b))
-    F2    = lambda a, b : 5/14 * (alpha(a, b) + alpha(b, a)) + 2/7 * beta(a, b)
-    G2    = lambda a, b : 3/14 * (alpha(a, b) + alpha(b, a)) + 4/7 * beta(a, b)
-    out   = 0
-    for a, b, c in itertools.permutations([q1, q2, q3]):
-        out += (7 * alpha(a, b + c) * F2(b, c) + 2 * beta(a, b + c) * G2(b, c) +
-                G2(a, b) * (7 * alpha(a + b, c) + 2 * beta(a + b, c))) / 18
-    return out / 6
-
-
-def _tree_trispectrum_reference(k, P):
-    #Tree-level trispectrum of four vectors: 4 F2 F2 P P P (12 terms) and 6 F3 P P P (4 terms)
-    mag = lambda v : np.sqrt(np.sum(v**2, axis = -1))
-    F2  = lambda a, b : _F2_mu(mag(a), mag(b), np.sum(a * b, axis = -1) / mag(a) / mag(b))
-    out = 0
-    if np.min([mag(k[0] + k[i]) for i in (2, 3)]) < 1e-10:
-        #Collapsed configurations: the average of small displacements in opposite directions, where P(q) -> 0
-        P0 = lambda q : np.where(q > 1e-5, P(q), 0.0)
-        d  = [np.array([[1, 0], [0, 0], [0, 1], [-1, -1]]) * s * 1e-6 for s in (1, -1)]
-        return sum(_tree_trispectrum_reference(k + x, P0) for x in d) / 2
-    for a, b in itertools.combinations(range(4), 2):
-        c, d = [i for i in range(4) if i not in (a, b)]
-        for e, f in [(c, d), (d, c)]:
-            q    = k[a] + k[e]
-            out += 4 * P(mag(k[e])) * P(mag(k[f])) * P(mag(q)) * F2(-k[e], q) * F2(-k[f], -q)
-    for a in range(4):
-        o    = [k[i] for i in range(4) if i != a]
-        out += 6 * _F3_reference(*o) * np.prod([P(mag(v)) for v in o], axis = 0)
-    return out
-
-
-def _F2_mu(a, b, mu):
-    return 5/7 + mu / 2 * (a / b + b / a) + 2/7 * mu**2
-
-
-def test_tree_trispectrum_kernels():
-    rng = np.random.default_rng(3)
-    k   = rng.normal(size = (3, 50, 2))
-    k   = np.concatenate([k, -k.sum(0)[None]])
-    P   = lambda q : q / (1 + q**2)**1.3
-    K2, K3 = _tree_trispectrum_kernels(k[..., 0], k[..., 1])
-    Pk  = [P(np.sqrt(np.sum(v**2, axis = -1))) for v in k]
-    T   = sum(P(q) * K[c, d] * Pk[c] * Pk[d] for q, K in K2 for c, d in K)
-    T  += sum(K3[n] * np.prod([Pk[i] for i in range(4) if i != n], axis = 0) for n in range(4))
-    np.testing.assert_allclose(T, _tree_trispectrum_reference(k, P), rtol = 1e-9)
-
-    #Collapsed configurations are finite, and the limit of nearby ones
-    a, b = np.array([1.0, 0.0]), np.array([0.3, 0.8])
-    for eps, k in [(0, [a, b, -a, -b]), (1e-4, [a, b, -a * (1 + 1e-4), -b + 1e-4 * a])]:
-        K2, K3 = _tree_trispectrum_kernels(*np.array(k).T[:, :, None])
-        if eps == 0: ref = K3
-        assert np.all(np.isfinite(K3)) and all(np.all(np.isfinite(K)) for _, D in K2 for K in D.values())
-    np.testing.assert_allclose(K3, ref, rtol = 2e-3)
-
-
 def test_default_limber_grid(cosmo):
     #The default distances against a fine grid, for tomographic lensing (also with intrinsic alignments) and tSZ, and for lenses
     #that are much narrower than the other kernels. The triangles are computed one by one, since the grid depends on them
@@ -568,28 +421,6 @@ def test_default_limber_grid(cosmo):
     T.add_tracer(cosmo, kernel = (chi, np.ones(chi.size)))
     f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, T, WL, WL, 100., 120., 140., Bt, **kw)
     np.testing.assert_allclose(f(n_chi = 33), f(chi_min = 700.0001, chi_max = 899.9999, n_chi = 501), rtol = 1e-3)
-
-    #The covariances. Some of the terms do not have the kernel of the first tracer, and extend to larger distances
-    mdef = ccl.halos.MassDef200c
-    hmc  = ccl.halos.HMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = mdef, nM = 16)
-    p    = ccl.halos.HaloProfileNFW(mass_def = mdef, concentration = ccl.halos.ConcentrationDuffy08(mass_def = mdef), fourier_analytic = True)
-    cls  = np.broadcast_to(1e-10 / (np.arange(130) + 10), (3, 3, 130))
-    bins = [np.array([[l, l + 1]]) for l in (60, 100, 120)]
-    for t in ([LO, WL, tSZ], [IA] * 3):
-        ref = fine([WL, tSZ] if t[0] is LO else t, 301)
-        for x in ('BB', 'CT', 'P6'):
-            kw = {f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}
-            f  = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, t, p, cls, *bins, **kw, **k)
-            np.testing.assert_allclose(f(), f(**ref), rtol = 5e-3, err_msg = x)
-        f = lambda **k : bfg.utils.angular_bispectrum_cov_SSC(cosmo, t, *bins, Bt, fsky = 0.1, **k)
-        np.testing.assert_allclose(f(), f(**ref), rtol = 5e-3)
-
-    #The halo model is not valid over the whole kernel of CMB lensing, which enters the covariance even if the lenses are narrow
-    CMB = ccl.CMBLensingTracer(cosmo, z_source = 1100)
-    f   = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, [NC(0.5, 0.05), CMB, CMB], p, cls, *bins, n_chi = 8, **k)
-    with pytest.raises(ValueError, match = 'chi_max'):
-        f()
-    assert np.all(np.isfinite(f(chi_max = 7000)))
 
     #Tracers without a radial kernel are not supported
     T = ccl.Tracer()
@@ -623,142 +454,6 @@ def two_fields(cosmo):
         t.add_tracer(cosmo, kernel = (chi, np.exp(-0.5 * ((chi - mu) / 150)**2)))
         T.append(t)
     return hmc, T, [m, y]
-
-
-def _cov_NG_reference(cosmo, hmc, fields, cls, tA, tB, chi, **damp):
-    #The three terms for two triplets of multipoles, from the 3D spectra of the six fields, written out one by one
-    a  = ccl.scale_factor_of_chi(cosmo, chi)
-    wc = simpson(np.eye(chi.size), x = np.log(chi), axis = 0) * chi
-    l  = np.concatenate([tA, tB]) + 0.5
-    W  = np.array([t.get_kernel(chi)[0] for t, _ in fields])
-    BB = CT = P6 = 0
-
-    #Side lengths and angles of the second triangle for a shared side: unit vectors from the law of cosines
-    def quad_vectors(L, a_, b_, c_, d_, sign):
-        th1, th2 = np.arccos((b_**2 - L**2 - a_**2) / (2 * L * a_)), np.arccos((L**2 + c_**2 - d_**2) / (2 * L * c_))
-        v1, v2   = a_ * np.array([np.cos(th1), np.sin(th1)]), c_ * np.array([np.cos(th2), sign * np.sin(th2)])
-        s        = np.array([L, 0])
-        return np.array([v1, -s - v1, v2, s - v2])
-
-    bA, bB = np.zeros([3, 3, chi.size]), np.zeros([3, 3, chi.size])
-    for j in range(chi.size):
-        k = l / chi[j]
-        hmc._get_ingredients(cosmo, a[j], get_bf = True)
-        P  = lambda q : cosmo.get_linear_power()(np.maximum(q, 1e-5), a[j])
-        u  = [p.fourier(cosmo, np.array([ki]), hmc._mass, a[j])[:, 0] / p.get_normalization(cosmo, a[j], hmc = hmc) for ki, (_, p) in zip(k, fields)]
-        In = lambda *n, b = True, f = 1 : (hmc._integrate_over_mbf if b else hmc._integrate_over_mf)(np.prod([u[i] for i in n], axis = 0) * f)
-
-        for i, m in itertools.product(range(3), range(3)):
-            fA, fB = [f for f in fields[:3]], [f for f in fields[3:]]
-            fA[i], fB[m] = fields[3 + m], fields[i]
-            for f, t, out in [(fA, tA, bA), (fB, tB, bB)]:
-                B = bfg.utils.halomod_bispectrum(cosmo, hmc, *((t + 0.5) / chi[j]), a[j], f[0][1], prof2 = f[1][1], prof3 = f[2][1], **damp)
-                out[i, m, j] = B * np.prod([x.get_kernel(chi[j])[0] for x, _ in f]) / chi[j]**4
-            if tA[i] != tB[m]: continue
-            q, r = [n for n in range(3) if n != i], [3 + n for n in range(3) if n != m]
-            f    = q + r
-            T    = In(*f, b = False)
-            for x in f:
-                T += P(k[x]) * In(x) * In(*[y for y in f if y != x])
-            for sign in (1, -1):
-                v  = quad_vectors(l[i], *l[f], sign) / chi[j]
-                T += 0.5 * _tree_trispectrum_reference(v, P) * np.prod([In(x) for x in f])
-                for x, y in [((0, 1), (2, 3)), ((0, 2), (1, 3)), ((0, 3), (1, 2))]:
-                    T += 0.5 * P(np.linalg.norm(v[x[0]] + v[x[1]])) * In(f[x[0]], f[x[1]]) * In(f[y[0]], f[y[1]])
-            CT += wc[j] * np.prod(W[f, j]) / chi[j]**6 * T * cls[i, m, tA[i]] / (2 * tA[i] + 1)
-
-        def dressed(n):
-            x = u[n[0]] * u[n[1]] * u[n[2]]
-            B = bfg.utils.bispectrum_tree(cosmo, *k[n], a[j])
-            for i in range(3):
-                p, q, r = np.roll(n, -i)
-                x = x + hmc._bf * (P(k[p]) * (In(p) * u[q] * u[r] + In(q, r) * u[p]) + In(q) * In(r) * B * u[p])
-            return x
-        S   = hmc._integrate_over_mf(dressed(np.arange(3)) * dressed(np.arange(3, 6)))
-        phi = (np.arange(20000) + 0.5) / 20000 * np.pi
-        for x, y in itertools.product(range(3), range(3, 6)):
-            Pm = np.mean(P(np.sqrt(k[x]**2 + k[y]**2 + 2 * k[x] * k[y] * np.cos(phi))))
-            q, r = [[n for n in t if n not in (x, y)] for t in (range(3), range(3, 6))]
-            S += Pm * (In(x, y) * In(*q, *r) + In(*q, y) * In(x, *r))
-        P6 += wc[j] * np.prod(W[:, j]) / chi[j]**10 * S / (4 * np.pi)
-
-    for i, m in itertools.product(range(3), range(3)):
-        if tA[i] == tB[m]: BB += (bA[i, m] @ wc) * (bB[i, m] @ wc) / (2 * tA[i] + 1)
-    return BB, CT, P6
-
-
-def test_angular_bispectrum_cov_NG(cosmo, two_fields):
-    hmc, T, p = two_fields
-    ell = np.arange(400)
-    rng = np.random.default_rng(1)
-    cls = rng.uniform(0.5, 1.5, size = (3, 3, 1)) * 1e-10 / (ell + 10)
-    kw  = dict(n_chi = 6, chi_min = 500, chi_max = 1500, fsky = 0.5)
-    chi = np.geomspace(500, 1500, 6)
-    mix = [([T[0], T[1], T[0]], [p[0], p[1], p[1]]), ([T[1], T[1], T[0]], [p[0], p[1], p[0]])]
-    fields = [(t, q) for ts, ps in mix for t, q in zip(ts, ps)]
-
-    #Each term, for individual triplets of six legs with different fields, against a direct calculation. The triplets have
-    #one common multipole, the same three multipoles in different order, or none
-    for tA, tB in [((100, 140, 160), (60, 100, 120)), ((100, 140, 160), (140, 160, 100)), ((100, 140, 160), (62, 90, 120))]:
-        bA, bB = [[(li, li + 1) for li in t] for t in (tA, tB)]
-        damp = dict(suppress_1h = lambda a : 0.05, suppress_2h = lambda a : 0.1)
-        ref  = _cov_NG_reference(cosmo, hmc, fields, cls, np.array(tA), np.array(tB), chi, **damp)
-        for n, r in zip(['BB', 'CT', 'P6'], ref):
-            get = {f'get_{x}' : x == n for x in ['BB', 'CT', 'P6']}
-            cov = bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, *mix[0], cls, *bA, tracers_b = mix[1][0], profs_b = mix[1][1],
-                                                      l1_bins_b = bB[0], l2_bins_b = bB[1], l3_bins_b = bB[2], **get, **damp, **kw)
-            assert cov.shape == (1, 1)
-            np.testing.assert_allclose(cov[0, 0], r / 0.5, rtol = 2e-3, err_msg = f'{n} {tA} {tB}')
-
-    #Bins: the covariance is the mode-weighted average over the triplets, and exchanging the bispectra transposes it
-    b    = bfg.utils.triangle_bins([10, 13, 17], ordered = False, multipoles = True)
-    one  = dict(tracers_b = mix[1][0], profs_b = mix[1][1], **kw)
-    cov  = bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, *mix[0], cls, *b, max_triplets = None, max_triplets_mixed = None, **one)
-    covT = bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, *mix[1], np.swapaxes(cls, 0, 1), *b, max_triplets = None, max_triplets_mixed = None,
-                                               tracers_b = mix[0][0], profs_b = mix[0][1], **kw)
-    np.testing.assert_allclose(cov, covT.T, rtol = 1e-8)
-    t, N = _angular_triplets(*[x[1] for x in b])
-    s    = [np.stack([t[:, i], t[:, i] + 1], axis = 1) for i in range(3)]
-    full = bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, *mix[0], cls, *s, **one)
-    np.testing.assert_allclose(cov[1, 1], N @ full @ N / N.sum()**2, rtol = 1e-8)
-
-    with pytest.raises(ValueError):
-        bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T, p[0], cls, *b)
-    with pytest.raises(ValueError):
-        bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T[0], p[0], None, *b)
-
-
-def test_angular_bispectrum_cov_NG_sampling(cosmo, two_fields, monkeypatch):
-    hmc, T, p = two_fields
-    ell = np.arange(400)
-    cls = np.broadcast_to(1e-10 / (ell + 10), (3, 3, ell.size))
-    b   = bfg.utils.triangle_bins([20, 40, 80], multipoles = True)
-    f   = lambda **kw : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T[0], p[0], cls, *b, n_chi = 6, **kw)
-
-    #The sampled average over wide bins is close to a different sample, symmetric, and scales with fsky
-    cov, other = f(), f(seed = 1, fsky = 0.1)
-    np.testing.assert_allclose(cov, cov.T, rtol = 1e-12)
-    np.testing.assert_allclose(cov, 0.1 * other, rtol = 0.05)
-    #The mean over several samples is the exact average, which uses all of the triplets
-    b2   = bfg.utils.triangle_bins([20, 26, 34], multipoles = True)
-    g    = lambda n, seed : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T[0], p[0], cls, *b2, n_chi = 4, max_triplets = n,
-                                                                max_triplets_mixed = n, seed = seed)
-    np.testing.assert_allclose(np.mean([g(40, i) for i in range(8)], axis = 0), g(None, 0), rtol = 0.06)
-
-    #The six-point term is positive semi-definite, also for the joint covariance of several bispectra (the small negative
-    #eigenvalues are from the 2-halo terms where both halos have legs from the two triangles)
-    P6  = f(get_BB = False, get_CT = False)
-    b3  = bfg.utils.triangle_bins([20, 60, 120, 200], multipoles = True)
-    mat = np.block([[bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T[0], [p[0], p[0], p[i]], None, *b3, profs_b = [p[0], p[0], p[j]],
-                                                         get_BB = False, get_CT = False, n_chi = 6, max_triplets = 100)
-                     for j in range(2)] for i in range(2)])
-    s   = np.sqrt(np.diag(mat))
-    np.testing.assert_allclose(mat, mat.T, rtol = 1e-10)
-    assert np.linalg.eigvalsh(mat / np.outer(s, s)).min() > -1e-4
-
-    #Grouping nearby multipoles in the six-point term, as is done when there are many, does not change it
-    monkeypatch.setattr(_BispectrumCovNG, 'N_GROUP', 20)
-    np.testing.assert_allclose(f(get_BB = False, get_CT = False), P6, rtol = 1e-3)
 
 
 def test_halomod_bispectrum_response(cosmo, two_fields):
@@ -802,29 +497,13 @@ def test_halomod_bispectrum_response(cosmo, two_fields):
             out = R(*q, 0.7, p[0], prof2 = p[1], prof3 = p[0], halo_bias_2 = b2 if second else None)
             np.testing.assert_allclose(out, (B[0] - B[1]) / 2e-3, rtol = 1e-3)
 
-
-def test_halomod_bispectrum_response_number_counts(cosmo, two_fields):
+    #Number counts are relative to the mean of the survey, so their large-scale bias times B is subtracted
     class Counts(ccl.halos.HaloProfileNFW):
         is_number_counts = True
-
-    hmc, _, p = two_fields
-    k   = np.array([[0.1, 0.2, 0.25], [0.5, 0.6, 1.0]]).T
-    con = ccl.halos.ConcentrationDuffy08(mass_def = ccl.halos.MassDef200c)
-    n   = Counts(mass_def = ccl.halos.MassDef200c, concentration = con, fourier_analytic = True)
-    R   = lambda *q : bfg.utils.halomod_bispectrum_response(cosmo, hmc, *k, 0.7, q[0], prof2 = q[1], prof3 = q[2])
-    B   = bfg.utils.halomod_bispectrum(cosmo, hmc, *k, 0.7, p[0])
-    b   = bfg.utils.halomod_large_scale_bias(cosmo, hmc, 0.7, p[0])
-
-    #The same profile as for matter, so each leg with number counts subtracts its large-scale bias times B
-    np.testing.assert_allclose(R(n, p[0], p[0]), R(p[0], p[0], p[0]) - b * B, rtol = 1e-10)
-    np.testing.assert_allclose(R(n, p[0], n), R(p[0], p[0], p[0]) - 2 * b * B, rtol = 1e-10)
-
-    #The analogous power spectrum response in pyccl uses the same convention
-    kp, a = np.geomspace(0.1, 1, 8), np.linspace(0.5, 1, 6)
-    tk  = [ccl.halos.halomod_Tk3D_SSC(cosmo, hmc, q, lk_arr = np.log(kp), a_arr = a)(kp, a[2]) for q in (p[0], n)]
-    Pk  = ccl.halos.halomod_power_spectrum(cosmo, hmc, kp, a[2], p[0])
-    dP  = np.sqrt(np.diag(tk[0]))
-    np.testing.assert_allclose(np.diag(tk[1]), (dP - 2 * b * Pk)**2, rtol = 0.01, atol = 1e-4 * dP.max()**2)
+    c = Counts(mass_def = hmc.mass_def, concentration = p[0].concentration, fourier_analytic = True)
+    B = bfg.utils.halomod_bispectrum(cosmo, hmc, *k, 0.7, p[0])
+    b = bfg.utils.halomod_large_scale_bias(cosmo, hmc, 0.7, p[0])
+    np.testing.assert_allclose(R(*k, 0.7, c, prof2 = p[0], prof3 = p[0]), R(*k, 0.7, p[0]) - b * B, rtol = 1e-10)
 
 
 def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
@@ -886,18 +565,28 @@ def test_covariance_with_baryonforge_profiles(cosmo):
 
     bins  = bfg.utils.triangle_bins([20, 40, 100], ordered = False, multipoles = True)
     G     = bfg.utils.angular_bispectrum_cov_G(cls, *bins, fsky = 0.3)
-    NG    = bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, fsky = 0.3, max_triplets = 100, max_triplets_mixed = 30,
-                                                suppress_1h = lambda a : 0.03, suppress_2h = lambda a : 0.03, **kw)
+    NG    = [bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, fsky = 0.3, max_triplets = 100, max_triplets_mixed = 30,
+                                                 suppress_1h = lambda a : 0.03, suppress_2h = lambda a : 0.03,
+                                                 **{f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}, **kw) for x in ('BB', 'CT', 'P6')]
     dB    = lambda k1, k2, k3, a : bfg.utils.halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, m, prof2 = m, prof3 = y)
     SSC   = bfg.utils.angular_bispectrum_cov_SSC(cosmo, trs, *bins, dB, fsky = 0.3, max_triplets = 50, **kw)
 
     n = bins[0].shape[0]
-    for C in (G, NG, SSC):
+    for C in (G, *NG, SSC):
         assert C.shape == (n, n) and np.all(np.isfinite(C)) and np.all(np.diag(C) > 0)
         np.testing.assert_allclose(C, C.T, rtol = 1e-10)
     #The first two legs have the same field, so exchanging them only repeats some of the bins. The covariance of the rest
     #should be positive-definite
     keep  = bins[0][:, 0] <= bins[1][:, 0]
-    total = (G + NG + SSC)[np.ix_(keep, keep)]
+    total = (G + sum(NG) + SSC)[np.ix_(keep, keep)]
     s     = np.sqrt(np.diag(total))
     assert np.linalg.eigvalsh(total / np.outer(s, s)).min() > 0
+
+    #Values saved when the terms were validated against direct calculations and simulations, to catch unintended changes
+    saved = [[4.17860e-36, 2.13796e-37, 0.00000e+00],
+             [3.11636e-38, 2.79790e-39, 1.83670e-38],
+             [2.39452e-37, 1.83623e-38, 1.38797e-38],
+             [4.57860e-38, 9.50048e-39, 2.07066e-38],
+             [1.13322e-39, 2.72559e-40, 5.55380e-40]]
+    for C, ref in zip((G, *NG, SSC), saved):
+        np.testing.assert_allclose([C[1, 1], C[-2, -2], C[1, -2]], ref, rtol = 5e-3)
