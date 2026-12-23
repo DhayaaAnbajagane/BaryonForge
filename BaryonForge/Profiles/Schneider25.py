@@ -258,7 +258,9 @@ class Schneider25Profiles(BaseBFGProfiles):
         nu  = 1.686/ccl.sigmaM(cosmo, M_use, a)
         eps = self.epsilon0 - self.epsilon1 * nu #The R200c version of Eqn 6 in https://arxiv.org/pdf/1401.1216. 
                                                     #Eqn 2.8 in https://arxiv.org/pdf/2507.07892 has the wrong sign
-        eps = np.clip(eps, 1e-3, None) #Guard against r_t == 0.
+        #The minimum of 1 (so r_t >= R200c) avoids having all the mass within 1% of R200c for high-mass, high-z halos,
+        #where eps would otherwise reach 0. That makes the pressure of these halos far too large.
+        eps = np.clip(eps, 1, None)
 
         return eps
         
