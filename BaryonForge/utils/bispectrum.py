@@ -1305,9 +1305,11 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
 
     - the 2-halo term with one triangle in each halo. The halos are only connected by a large-scale mode, so this is part of
       the super-sample covariance.
-    - the 3-halo terms other than those in the square of :math:`\\tilde{U}` (which are approximate), and the terms with four
-      or more halos that are not in it. These are expected to matter only on large scales, where the Gaussian, BB and CT
-      terms dominate, but their size has not been computed.
+    - the 3-halo terms other than those in the square of :math:`\\tilde{U}` (which are approximate). For the matter field and
+      the wide bins of the comparison below, they would add up to :math:`\\sim 2\\%` to the variance on average, or
+      :math:`\\sim 5\\%` with second-order halo bias, and the most at :math:`\\ell \\sim 150-225`. With second-order bias the
+      covariance is no longer positive definite, unless the terms with more halos are also added.
+    - the terms with four or more halos that are not in the square. Their size has not been computed.
 
     This model was compared to the covariance measured in 2700 simulations of the matter field, for a wide shell at
     :math:`z < 0.2` and :math:`\\ell < 1000`. The variance is accurate to :math:`\\sim 10\\%` on the resolved scales, including
