@@ -1,5 +1,6 @@
 import numpy as np
 import pyccl as ccl
+from scipy import integrate
 from operator import add, mul, sub, truediv, neg, pos, abs
 from .Base import BaseBFGProfiles, hyper_params
 from ..utils.Tabulate import _get_parameter
@@ -557,7 +558,7 @@ class Mdelta_to_Mtot(object):
         prof  = self.profile.real(cosmo, r, M_use, a)
 
         dV    = 4*np.pi*r**2
-        M_tot = np.trapz(dV * prof, r, axis = 1)
+        M_tot = integrate.trapezoid(dV * prof, r, axis = 1)
 
         if np.ndim(M) == 0: M_tot = np.squeeze(M_tot, axis=0)
 

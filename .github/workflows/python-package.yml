@@ -12,12 +12,16 @@ on:
 jobs:
   build:
 
-    # Python 3.9 is not available on the Ubuntu 26.04 hosted image.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        numpy-version: ["2"]
+        include:
+          # Keep at least one configuration on numpy 1
+          - python-version: "3.11"
+            numpy-version: "1"
 
     steps:
     - uses: actions/checkout@v4
@@ -42,6 +46,7 @@ jobs:
         cache-downloads: true
         create-args: >-
           python=${{ matrix.python-version }}
+          numpy=${{ matrix.numpy-version }}
           
     - name: Install dependencies
       shell: micromamba-shell {0}
@@ -65,5 +70,33 @@ jobs:
     - name: Test with pytest
       shell: micromamba-shell {0}
       run: |
+        # Installing the package must not have changed the numpy version
+        python -c "import numpy; print(numpy.__version__); assert numpy.__version__.split('.')[0] == '${{ matrix.numpy-version }}'"
         cd tests
         pytest
+
+  pip:
+
+    # The package as a user gets it from PyPI: the built wheel, with all dependencies from pip
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Build, check and install the wheel
+      run: |
+        python -m pip install build twine
+        python -m build
+        twine check --strict dist/*
+        python -m venv clean
+        clean/bin/pip install dist/*.whl pytest
+        clean/bin/pip check
+    - name: Test the installed package
+      run: |
+        # From a copy of the tests, so the installed package is used and not the source folder
+        cp -r tests /tmp/tests && cd /tmp/tests
+        $GITHUB_WORKSPACE/clean/bin/python -c "import BaryonForge; print(BaryonForge.__version__, BaryonForge.__file__); assert 'site-packages' in BaryonForge.__file__"
+        $GITHUB_WORKSPACE/clean/bin/python -m pytest

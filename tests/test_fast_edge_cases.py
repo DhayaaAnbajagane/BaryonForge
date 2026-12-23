@@ -60,6 +60,7 @@ import pickle
 import numpy as np
 import pyccl as ccl
 import pytest
+from scipy import integrate
 
 import BaryonForge as bfg
 from BaryonForge.Profiles.Base import BaseBFGProfiles
@@ -827,7 +828,7 @@ def test_truncated_fourier_matches_direct_transform(cosmo):
     # Direct transform of the profile truncated at the halo radius
     r = np.geomspace(1e-6, radius, 20000)
     rho = profile.real(cosmo, r, mass, scale_factor)
-    direct = np.array([np.trapz(4 * np.pi * r**2 * rho * np.sinc(ki * r / np.pi), r) for ki in k])
+    direct = np.array([integrate.trapezoid(4 * np.pi * r**2 * rho * np.sinc(ki * r / np.pi), r) for ki in k])
 
     truncated = TruncatedFourier(profile, epsilon_max=1)
     # 2% is the FFTLog accuracy at the lowest k; before the fix this was 10% at low k
@@ -868,7 +869,7 @@ def test_projection_resolves_the_cutoff_edge(cosmo):
     profile = _BackgroundWithEdge(cutoff=250, proj_cutoff=250)
     radius = 16.0
     l = np.linspace(0, 250, 500001)
-    direct = 2 * np.trapz(profile._real(cosmo, np.sqrt(l**2 + radius**2), 1.0e14, 0.8), l)
+    direct = 2 * integrate.trapezoid(profile._real(cosmo, np.sqrt(l**2 + radius**2), 1.0e14, 0.8), l)
 
     for radii in (np.geomspace(1e-3, 53.6, 10), np.geomspace(1e-3, 120, 10)):
         radii = np.sort(np.append(radii, radius))

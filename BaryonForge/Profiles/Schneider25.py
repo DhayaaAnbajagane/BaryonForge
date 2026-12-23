@@ -328,7 +328,7 @@ class DarkMatter(Schneider25Profiles):
         for m_i in range(M_use.size):
             r_integral     = np.geomspace(self.r_min_int, R[m_i], self.r_steps)
             prof_integral  = 1/(r_integral/r_s[m_i] * (1 + r_integral/r_s[m_i])**2) * 1/(1 + (r_integral/r_t[m_i])**2)**2
-            Normalization[m_i] = np.trapz(4*np.pi*r_integral**2 * prof_integral, r_integral)
+            Normalization[m_i] = integrate.trapezoid(4*np.pi*r_integral**2 * prof_integral, r_integral)
         
         rho_c = M_use/Normalization
         rho_c = rho_c[:, None]
@@ -478,13 +478,13 @@ class Stars(Schneider25Profiles):
         r_integral = np.geomspace(self.r_min_int, self.r_max_int, self.r_steps)
         DM    = DarkMatter(**self.model_params, mass_def = self.mass_def, c_M_relation = self._c_M_relation); setattr(DM, 'cutoff', 1e3) #Set large cutoff just for normalization calculation
         rho   = DM.real(cosmo, r_integral, M_use, a)
-        M_tot = np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
+        M_tot = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
         M_tot = np.atleast_1d(M_tot)[:, None]
 
 
         #Integrate over wider region in radii to get normalization of star profile
         prof_integral = 1 / np.power(r_integral, 2) * np.exp(-r_integral/R_cga)
-        Normalization = np.trapz(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
+        Normalization = integrate.trapezoid(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
         
         kfac = self._soft_cutoff(r_use[None, :]) #Extra exponential cutoff
         prof = 1/r_use**2 * np.exp(-r_use/R_cga) * kfac
@@ -566,13 +566,13 @@ class HotGas(Schneider25Profiles):
         
 
         prof_integral = 1/(1 + np.power(u_integral, alpha))**(beta/alpha) / (1 + v_integral**gamma)**(delta/gamma)
-        Normalization = np.trapz(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
+        Normalization = integrate.trapezoid(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
 
         del u_integral, v_integral, prof_integral
 
         DM    = DarkMatter(**self.model_params, mass_def = self.mass_def, c_M_relation = self._c_M_relation); setattr(DM, 'cutoff', 1e3) #Set large cutoff just for normalization calculation
         rho   = DM.real(cosmo, r_integral, M_use, a)
-        M_tot = np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
+        M_tot = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
         M_tot = np.atleast_1d(M_tot)[:, None]
         
         kfac = self._soft_cutoff(r_use[None, :]) #Extra exponential cutoff
@@ -659,11 +659,11 @@ class InnerGas(Schneider25Profiles):
         prof_integral = np.power(r_integral, -3) * np.exp(-r_integral/R[:, None])
         weight        = 0.5 * (1 + np.tanh(np.log10(r_integral/self.r_min_iga)/0.02))
         prof_integral = (1 - weight)*h**3 + weight*prof_integral
-        Normalization = np.trapz(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
+        Normalization = integrate.trapezoid(4 * np.pi * r_integral**2 * prof_integral, r_integral, axis = -1)[:, None]
 
         DM    = DarkMatter(**self.model_params, mass_def = self.mass_def, c_M_relation = self._c_M_relation); setattr(DM, 'cutoff', 1e3) #Set large cutoff just for normalization calculation
         rho   = DM.real(cosmo, r_integral, M_use, a)
-        M_tot = np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
+        M_tot = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
         M_tot = np.atleast_1d(M_tot)[:, None]
         
         kfac = self._soft_cutoff(r_use[None, :]) #Extra exponential cutoff
@@ -1089,13 +1089,13 @@ class DarkMatterBaryon(Schneider25Profiles):
         r_integral = np.geomspace(self.r_min_int, self.r_max_int, self.r_steps)
 
         rho   = self.DarkMatter.real(cosmo, r_integral, M, a)
-        M_tot = np.trapz(4*np.pi*r_integral**2 * rho, r_integral)
+        M_tot = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral)
 
         rho   = (self.CollisionlessMatter.real(cosmo, r_integral, M, a) +
                  self.Stars.real(cosmo, r_integral, M, a) +
                  self.Gas.real(cosmo, r_integral, M, a))
 
-        M_tot_dmb = np.trapz(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
+        M_tot_dmb = integrate.trapezoid(4*np.pi*r_integral**2 * rho, r_integral, axis = -1)
 
         Factor = M_tot/M_tot_dmb
         

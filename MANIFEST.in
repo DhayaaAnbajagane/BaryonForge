@@ -1,0 +1,5 @@
+#The source distribution has the package, the tests and the README, but not the notebooks (10 MB) or the docs
+prune examples
+prune docs
+prune .github
+exclude .gitignore .readthedocs.yaml environment.yaml

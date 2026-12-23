@@ -209,6 +209,9 @@ class SplitJoinParallel(object):
         njobs : int, optional
             The number of jobs (processes) to run in parallel. If set to -1, the number of jobs is set to the number
             of CPUs available. Default is -1.
+
+        seed : int, optional
+            The seed used to shuffle the halo catalog before splitting it. Default is 42.
         """
         
         #The SplitJoin runner only works when the final output can be linearly summed across different batches of halos.
@@ -271,7 +274,8 @@ class SplitJoinParallel(object):
         #while the rest are just sitting idle.
         HaloCat     = HaloCat[np.random.default_rng(self.seed).choice(Ntotal, size = Ntotal, replace = False)] 
         
-        empty_shell = type(Shell)(map = np.zeros_like(Shell.map), cosmo = cosmo, redshift = Shell.redshift)
+        empty_shell = type(Shell)(map = np.zeros_like(Shell.map), cosmo = cosmo, redshift = Shell.redshift,
+                                  z_min = getattr(Shell, 'z_min', None), z_max = getattr(Shell, 'z_max', None))
         
         Runner_list = []
         for i in range(Nsplits):
