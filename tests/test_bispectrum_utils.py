@@ -22,7 +22,7 @@ Test index:
     test_bin_averaged_angular_bispectrum: checks the mode-weighted bin average and its sampled approximation.
     test_angular_bispectrum_cov_G: checks the Gaussian covariance against symmetry factors and a direct double sum.
     test_angular_bispectrum_cov_G_monte_carlo: checks the covariance of the map-based binned estimator on Gaussian maps.
-    test_default_limber_range: checks the default range of the integrals for mixes of narrow and broad kernels.
+    test_default_limber_grid: checks the default distances of the integrals for mixes of narrow and broad kernels.
     test_tree_trispectrum_kernels: checks the tree-level trispectrum against its expression in terms of vectors.
     test_angular_bispectrum_cov_NG: checks the non-Gaussian terms for six different legs against a direct calculation.
     test_angular_bispectrum_cov_NG_sampling: checks the sampled bin averages, and the positivity of the six-point term.
@@ -151,7 +151,7 @@ def test_angular_bispectrum_matches_angular_cl(cosmo):
     np.testing.assert_allclose(bfg.utils.angular_bispectrum(cosmo, WL, WL, X, ell[::-1], ell[::-1], ell[::-1], Bp, chi_min = 1)[::-1], b, rtol = 1e-12)
     bs = bfg.utils.angular_bispectrum(cosmo, WL, WL, X, 100., 100., 100., Bp, chi_min = 1)
     assert np.ndim(bs) == 0
-    np.testing.assert_allclose(bs, b[1], rtol = 1e-12)
+    np.testing.assert_allclose(bs, b[1], rtol = 1e-7)
 
     with pytest.raises(ValueError):
         bfg.utils.angular_bispectrum(cosmo, WL, WL, X, 10., 10., 30., Bp)
@@ -254,23 +254,31 @@ def test_angular_bispectrum_non_limber(cosmo):
     np.testing.assert_allclose(b_10[3:], b_lim[3:], rtol = 1e-12, atol = 0)
 
     #'auto' corrects in order of the smallest multipole until the correction is below limber_max_error
-    b_auto, meta = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, l1, l2, l3, Bt, l_limber = 'auto', return_meta = True)
-    b_all = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, l1, l2, l3, Bt, l_limber = 1000)
-    b_wl  = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, l1, l2, l3, Bt)
-    done  = np.min([l1, l2, l3], axis = 0) <= meta['l_limber']
-    assert 2 < meta['l_limber'] < 50
+    ells = [np.r_[l, 80, 100, 150] for l in (l1, l2, l3)]
+    b_auto, meta = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, *ells, Bt, l_limber = 'auto', return_meta = True)
+    b_all = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, *ells, Bt, l_limber = 1000)
+    b_wl  = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, *ells, Bt)
+    done  = np.min(ells, axis = 0) <= meta['l_limber']
+    assert 2 < meta['l_limber'] < 150
     np.testing.assert_allclose(b_auto[done], b_all[done], rtol = 1e-12, atol = 0)
     np.testing.assert_allclose(b_auto[~done], b_wl[~done], rtol = 1e-12, atol = 0)
 
     #Triangles with the same smallest multipole are all corrected, in any order
-    t1, t2 = np.array([2, 2, 2, 2, 60]), np.array([30, 10, 20, 24, 60])
-    for o in ([0, 1, 2, 3, 4], [1, 2, 3, 0, 4]):
+    t1, t2 = np.array([2, 2, 2, 2, 60, 80, 100, 120]), np.array([30, 10, 20, 24, 60, 80, 100, 120])
+    for o in ([0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 0, 7, 6, 5, 4]):
         b_auto, meta = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, t1[o], t2[o], t2[o], Bt, l_limber = 'auto', return_meta = True)
         b_same = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, t1[o], t2[o], t2[o], Bt, l_limber = meta['l_limber'] + 1)
         np.testing.assert_allclose(b_auto, b_same, rtol = 1e-12, atol = 0)
 
+    #The correction changes sign near ell = 16 for this narrow kernel, but it is not small beyond that
+    z    = np.linspace(0, 1, 2000)
+    NB   = ccl.NumberCountsTracer(cosmo, has_rsd = False, dndz = (z, np.exp(-0.5 * ((z - 0.5) / 0.01)**2)), bias = (z, np.ones_like(z)))
+    ell  = np.arange(10., 40.)
+    f    = lambda l : bfg.utils.angular_bispectrum(cosmo, NB, NB, NB, ell, ell, ell, Bt, l_limber = l)
+    np.testing.assert_allclose(f('auto'), f(1000), rtol = 0.01)
+
     #Only the corrected triangles need integer multipoles
-    b_auto = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, [2, 50, 300.5], [2, 50, 300.5], [2, 50, 300.5], Bt, l_limber = 'auto')
+    b_auto = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, *[[2, 60, 80, 100, 300.5]] * 3, Bt, l_limber = 'auto')
     assert np.all(np.isfinite(b_auto))
 
     #Symmetric under a joint permutation of the tracers and multipoles
@@ -363,6 +371,11 @@ def test_triangle_bins():
     for b in np.concatenate([b1, b2, b3], axis = 1):
         for p in [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]:
             assert tuple(np.concatenate([b.reshape(3, 2)[i] for i in p])) in u
+
+    #Round-off: bins that only touch do not contain closed triangles
+    b = bfg.utils.triangle_bins(np.linspace(0.01, 0.1, 10))
+    assert len(b[0]) == len(bfg.utils.triangle_bins(np.arange(1, 11))[0])
+    assert np.all(bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : k1, *b) > 0)
 
     with pytest.raises(ValueError):
         bfg.utils.triangle_bins([10, 5, 20])
@@ -531,7 +544,7 @@ def test_tree_trispectrum_kernels():
     np.testing.assert_allclose(K3, ref, rtol = 2e-3)
 
 
-def test_default_limber_range(cosmo):
+def test_default_limber_grid(cosmo):
     #Narrow and broad kernels: the default range should resolve the narrow one, and cover all of the broad ones if the narrow
     #one is not in the integral
     z   = np.linspace(0, 3, 3000)
@@ -542,6 +555,17 @@ def test_default_limber_range(cosmo):
     for t in ([NC(0.5, 0.002), WL, WL], [NC(0.2, 0.03), WL, WL], [NC(0.2, 0.03), NC(0.2, 0.03), WL], [WL, WL, WL]):
         f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, *t, [10., 100.], [12., 120.], [14., 140.], Bt, **kw)
         np.testing.assert_allclose(f(), f(chi_min = 1, chi_max = WL.chi_max, n_chi = 8001), rtol = 3e-3)
+
+    #Tracers with a narrow and a broad contribution, of very different sizes: magnification and intrinsic alignments. The
+    #triangles are computed one by one, since the range depends on the smallest multipole
+    one = np.ones_like(z)
+    GM  = lambda mu, s : ccl.NumberCountsTracer(cosmo, has_rsd = False, dndz = n(mu, s), bias = (z, one), mag_bias = (z, 0.8 * one))
+    IA  = lambda mu, s, A = 1 : ccl.WeakLensingTracer(cosmo, dndz = n(mu, s), ia_bias = (z, A * one))
+    for t in ([GM(0.9, 0.05)] * 3, [GM(0.5, 0.01), WL, WL], [IA(0.5, 0.05)] * 3, [IA(0.3, 0.05, 0.5), GM(0.5, 0.01), WL]):
+        for l in ([10., 12., 14.], [2000., 2500., 3000.]):
+            f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, *t, *l, Bt, **kw)
+            ref = f(chi_min = 10, chi_max = min(x.chi_max for x in t) * (1 - 1e-9), n_chi = 3001)
+            np.testing.assert_allclose(f(n_chi = 64), ref, rtol = 5e-3)
 
     #A kernel with sharp edges
     chi = np.linspace(700, 900, 50)
@@ -562,6 +586,31 @@ def test_default_limber_range(cosmo):
             kw = {f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}
             f  = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, [NC(0.2, 0.03), WL, WL], p, cls, *bins, tracers_b = tb, **kw, **k)
             np.testing.assert_allclose(f(), f(chi_min = 1, chi_max = WL.chi_max, n_chi = 401), rtol = 2e-3, err_msg = x)
+
+    #The same with magnification and intrinsic alignments, for large multipoles, and the super-sample covariance
+    cls  = np.broadcast_to(1e-10 / (np.arange(1300) + 10), (3, 3, 1300))
+    bins = [np.array([[l, l + 1]]) for l in (1000, 1100, 1200)]
+    for t in ([GM(0.9, 0.05), GM(0.9, 0.05), WL], [IA(0.5, 0.05)] * 3):
+        hi  = dict(chi_min = 1, chi_max = max(x.chi_max for x in t) * (1 - 1e-9), n_chi = 501)
+        for x in ('BB', 'CT', 'P6'):
+            kw = {f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}
+            f  = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, t, p, cls, *bins, **kw, **k)
+            np.testing.assert_allclose(f(), f(**hi), rtol = 5e-3, err_msg = x)
+        f = lambda **k : bfg.utils.angular_bispectrum_cov_SSC(cosmo, t, *bins, lambda k1, k2, k3, a : Bt(k1, k2, k3, a), fsky = 0.1, **k)
+        np.testing.assert_allclose(f(), f(**hi), rtol = 5e-3)
+
+    #The halo model is not valid over the whole kernel of CMB lensing, which enters the covariance even if the lenses are narrow
+    CMB = ccl.CMBLensingTracer(cosmo, z_source = 1100)
+    f   = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, [NC(0.5, 0.05), CMB, CMB], p, cls, *bins, n_chi = 8, **k)
+    with pytest.raises(ValueError, match = 'chi_max'):
+        f()
+    assert np.all(np.isfinite(f(chi_max = 7000)))
+
+    #Tracers without a radial kernel are not supported
+    T = ccl.Tracer()
+    T.add_tracer(cosmo)
+    with pytest.raises(ValueError, match = 'radial kernel'):
+        bfg.utils.angular_bispectrum(cosmo, T, WL, WL, 100., 100., 100., Bt, chi_min = 10, chi_max = 1000)
 
     #Redshift-space distortions are not supported
     with pytest.raises(ValueError, match = 'has_rsd'):
@@ -735,26 +784,25 @@ def test_halomod_bispectrum_response(cosmo, two_fields):
     np.testing.assert_allclose(out, R(k[1], k[2], k[0], a, p[1], prof2 = p[0], prof3 = p[0], halo_bias_2 = b2), rtol = 1e-10)
     np.testing.assert_allclose(out[1, 2], R(*k[:, 2], 0.9, p[0], prof2 = p[1], prof3 = p[0], halo_bias_2 = b2), rtol = 1e-3)
 
-    #The second-order bias terms: change of the halo model bispectrum when the bias weights n -> n (1 + e b1), n b1 -> n (b1 + e b2)
-    #change, which is all of the response other than the one of the matter power spectrum
+    #All of the terms, from the halo model bispectrum of a separate universe with overdensity e: the bias weights change as
+    #n -> n (1 + e b1) and n b1 -> n (b1 + e b2), and the matter spectra as above
     hmc._get_ingredients(cosmo, 0.7, get_bf = True)
-    M, b   = hmc._mass, hmc._bf
-    B, u   = [], [p[i].fourier(cosmo, np.sort(k[:, 1]), M, 0.7) / p[i].get_normalization(cosmo, 0.7, hmc = hmc) for i in (0, 1, 0)]
-    u      = [u[i][:, i] for i in range(3)]
-    bb2    = b2(cosmo, M, 0.7)
+    M, bb2 = hmc._mass, b2(cosmo, hmc._mass, 0.7)
     mb2f0  = -hmc._integrator(hmc._mf * bb2 * M, hmc._lmass) / M[0]
-    P      = cosmo.linear_matter_power(k[:, 1], 0.7)
-    for e in (1e-3, -1e-3):
-        I0 = lambda x : hmc._integrate_over_mf(x) + e * hmc._integrate_over_mbf(x)
-        I1 = lambda x : hmc._integrate_over_mbf(x) + e * (hmc._integrator(hmc._mf * bb2 * x, hmc._lmass) + mb2f0 * x[0])
-        B.append(I0(u[0] * u[1] * u[2]) + sum(P[i] * I1(u[i]) * I1(u[(i + 1) % 3] * u[(i + 2) % 3]) for i in range(3))
-                 + bfg.utils.bispectrum_tree(cosmo, *k[:, 1], 0.7) * I1(u[0]) * I1(u[1]) * I1(u[2]))
-    f1     = lambda **kw : R(*k[:, 1], 0.7, p[0], prof2 = p[1], prof3 = p[0], **kw)
-    #Without b2, subtract the same change for b2 = 0
-    zero   = f1(halo_bias_2 = lambda cosmo, M, a : 0 * M)
-    np.testing.assert_allclose(zero, f1(), rtol = 1e-12)
-    dB1h   = hmc._integrate_over_mbf(u[0] * u[1] * u[2])
-    np.testing.assert_allclose(f1(halo_bias_2 = b2) - zero + dB1h, (B[0] - B[1]) / 2e-3, rtol = 1e-3)
+    for q in (k[:, 1], k[:, 2]):
+        u = [p[i].fourier(cosmo, q, M, 0.7)[:, n] / p[i].get_normalization(cosmo, 0.7, hmc = hmc) for n, i in enumerate((0, 1, 0))]
+        for second in (True, False):
+            B = []
+            for e in (1e-3, -1e-3):
+                I0  = lambda x : hmc._integrate_over_mf(x) + e * hmc._integrate_over_mbf(x)
+                I1  = lambda x : hmc._integrate_over_mbf(x) + second * e * (hmc._integrator(hmc._mf * bb2 * x, hmc._lmass) + mb2f0 * x[0])
+                qe  = q * (1 - e / 3)
+                Pe  = (1 + e) * (1 + 13/21 * e)**2 * cosmo.linear_matter_power(qe, 0.7)
+                Bte = (1 + e) * (1 + 13/21 * e)**4 * bfg.utils.bispectrum_tree(cosmo, *qe, 0.7)
+                B.append(I0(u[0] * u[1] * u[2]) + sum(Pe[i] * I1(u[i]) * I1(u[(i + 1) % 3] * u[(i + 2) % 3]) for i in range(3))
+                         + Bte * I1(u[0]) * I1(u[1]) * I1(u[2]))
+            out = R(*q, 0.7, p[0], prof2 = p[1], prof3 = p[0], halo_bias_2 = b2 if second else None)
+            np.testing.assert_allclose(out, (B[0] - B[1]) / 2e-3, rtol = 1e-3)
 
 
 def test_halomod_bispectrum_response_number_counts(cosmo, two_fields):

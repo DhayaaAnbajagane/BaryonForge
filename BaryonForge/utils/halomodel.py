@@ -351,7 +351,7 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
                       suppress_2h = suppress_2h, extrap_pk = extrap_pk)
         Nbatch = max(1, _LOW_MEM_SIZE // hmc._mass.size)
         out    = [halomod_bispectrum(cosmo, hmc, K1[i:i + Nbatch], K2[i:i + Nbatch], K3[i:i + Nbatch], a_use, prof, **kwargs)
-                  for i in range(0, K1.size, Nbatch)]
+                  for i in range(0, max(K1.size, 1), Nbatch)]
         return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
 
     if smooth_transition is not None:
@@ -449,7 +449,8 @@ def halomod_large_scale_bias(cosmo, hmc, a, prof):
     as in :func:`halomod_bispectrum` (with the same anchor wavenumbers, see its documentation), since
     requesting a single small wavenumber from CCL's FFTLog is inaccurate. Use it for the ``b_lin``
     argument of :func:`~BaryonForge.utils.bispectrum.angular_bispectrum`, e.g.
-    ``b_lin = [lambda a, p = p : halomod_large_scale_bias(cosmo, hmc, a, p) for p in (prof1, prof2, prof3)]``.
+    ``b_lin = [lambda a, p = p : halomod_large_scale_bias(cosmo, hmc, a, p) for p in (prof1, prof2, prof3)]``
+    (with ``None`` instead for CMB lensing, whose kernel extends to redshifts where the halo model is not valid).
 
     Parameters
     ----------

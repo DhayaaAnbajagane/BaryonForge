@@ -308,6 +308,9 @@ class CachedProfile(BaseBFGProfiles):
     profile, and ``model_params`` / ``hyper_params`` describe this wrapper rather than the input profile, so
     use the input profile (or ``set_parameter``) for those.
 
+    Arithmetic with this object (e.g. ``2 * profile``) returns a BaryonForge profile that does not have the
+    normalization of the input profile.
+
     Parameters
     ----------
     Profile : object

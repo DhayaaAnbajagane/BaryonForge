@@ -249,6 +249,18 @@ def test_large_scale_damping(cosmo, hmc):
     damp = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k1, k3, 1.0, prof, get_1h = False, get_3h = False, suppress_2h = ks)
     np.testing.assert_allclose(damp / full, 1, rtol = 1e-2)
 
+    #Scalene: each permutation is damped at the scale of the pair of legs that shares a halo
+    k  = np.array([0.02, 0.06, 0.07])
+    hmc._get_ingredients(cosmo, 1.0, get_bf = True)
+    u  = prof.fourier(cosmo, k, hmc._mass, 1.0) / prof.get_normalization(cosmo, 1.0, hmc = hmc)
+    P  = cosmo.linear_matter_power(k, 1.0)
+    I  = lambda *n : hmc._integrate_over_mbf(np.prod(u[:, list(n)], axis = 1))
+    x  = np.sqrt([k[1] * k[2], k[0] * k[2], k[0] * k[1]]) / 0.05
+    B  = sum(P[i] * I(i) * I(j, l) * x[i]**4 / (1 + x[i]**4) for i, j, l in [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
+    Bs = bfg.utils.halomod_bispectrum(cosmo, hmc, *k, 1.0, prof, get_1h = False, get_3h = False, suppress_2h = ks)
+    np.testing.assert_allclose(Bs, B, rtol = 2e-3)
+
+    k  = np.array([0.01, 0.1, 1.0])
     with pytest.raises(ValueError):
         bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, get_2h = False, suppress_2h = ks)
 
