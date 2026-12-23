@@ -249,7 +249,7 @@ class Schneider25Profiles(BaseBFGProfiles):
 
 
     def _get_dm_eps(self, M_use, a, cosmo):
-        r"""Return ``max(epsilon0 - epsilon1 * nu, 1e-3)``.
+        r"""Return ``max(epsilon0 - epsilon1 * nu, 1)``.
 
         Here :math:`\nu=1.686/\sigma(M,a)`. The floor prevents a vanishing
         truncation radius.
@@ -274,7 +274,7 @@ class DarkMatter(Schneider25Profiles):
     .. math::
 
         r_s = \frac{R}{c}, \qquad
-        \epsilon(\nu)=\max(\epsilon_0-\epsilon_1\nu,10^{-3}),
+        \epsilon(\nu)=\max(\epsilon_0-\epsilon_1\nu,1),
         \qquad r_t=\epsilon R.
 
     The unnormalized radial shape is
