@@ -222,6 +222,10 @@ def test_exact_tree_tends_to_limber(cosmo):
         for ells in [(300, 300, 300), (200, 400, 400), (150, 600, 598)]:
             np.testing.assert_allclose(f.limber(trs, list(ells)), f.exact(trs, list(ells)), rtol = 3e-3)
 
+    #The numerical error of the Hankel transforms at small distances is not added for very different multipoles
+    f = _FKEMBispectrum(cosmo, [tSZ] * 3, 'linear', 1, 2**14)
+    np.testing.assert_allclose(f.limber([tSZ] * 3, [120, 1400, 1500]), f.exact([tSZ] * 3, [120, 1400, 1500]), rtol = 1e-3)
+
 
 def test_angular_bispectrum_non_limber(cosmo):
     WL, NC, tSZ = _wl_nc_tsz(cosmo)

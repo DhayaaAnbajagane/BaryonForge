@@ -23,8 +23,9 @@ _K_MAX_LIMBER = 1e2
 #_N_CHI_RANGE distances (see _limber_grid)
 _KERNEL_TOL, _N_CHI_RANGE = 1e-6, 20_000
 
-#Wavenumber [1/Mpc] above which the non-Limber calculation tapers the kernels (see _FKEMBispectrum)
-_K_SAFE = 10
+#Wavenumber [1/Mpc] above which the non-Limber calculation tapers the kernels, and the distance below which it neglects the
+#integrand, as a fraction of the largest taper scale of the three legs (see _FKEMBispectrum)
+_K_SAFE, _X_CUT = 10, 0.2
 
 #Number of consecutive values of the smallest multipole with a small correction for l_limber = 'auto' to stop
 _N_SMALL = 3
@@ -328,6 +329,8 @@ def _limber_grid(cosmo, terms, ell_min, ell_max, chi_min, chi_max, n_chi):
 
     tracers = list({id(t) : t for ts, _ in terms for t in ts}.values())
     single  = (chi_min is not None) and (chi_max is not None)
+    if (chi_min is not None) and (chi_min <= 0):
+        raise ValueError("chi_min must be positive.")
     if chi_min is None:
         chis    = [t.chi_min for t in tracers if t.chi_min is not None]
         chi_min = max(min(chis, default = 0), (ell_min + 0.5) / _K_MAX_LIMBER)
@@ -463,7 +466,9 @@ class _FKEMBispectrum(object):
     The kernels are multiplied by (chi/chi_t)^4 / [1 + (chi/chi_t)^4], with
     chi_t = max(chi_min, (l + 1/2) / _K_SAFE), in both the exact and the Limber projections. This removes
     the low-chi region where the modes are beyond the FFTLog range, and where the Limber approximation
-    is accurate anyway, so the difference between the two projections is unaffected.
+    is accurate anyway, so the difference between the two projections is unaffected. Both integrals start at _X_CUT times
+    the largest chi_t of the three legs. The integrand is negligible at smaller distances, but the numerical error of the
+    Hankel transforms is not if the multipoles are very different.
     """
 
     def __init__(self, cosmo, tracers, p_of_k_a_lin, chi_min, n_grid):
@@ -499,6 +504,16 @@ class _FKEMBispectrum(object):
 
         self.kernels = {}
         self.cache   = {}
+
+
+    def _taper_scale(self, ell):
+        return max(self.chi_min, (ell + 0.5) / _K_SAFE)
+
+
+    def _integrate(self, f, ells):
+        #int dln(x) f, without the distances where the kernel of the leg with the largest multipole is suppressed
+        x = self.r[self.xmask]
+        return trapezoid(np.where(x > _X_CUT * self._taper_scale(max(ells)), f, 0), dx = self.dln)
 
 
     def _hankel(self, f, ell, forward = True):
@@ -560,7 +575,7 @@ class _FKEMBispectrum(object):
 
         K, der = self._kernel(tracer, b)
         f   = tracer.get_f_ell(np.array([float(ell)]))[:, 0]
-        cht = max(self.chi_min, (ell + 0.5) / _K_SAFE)
+        cht = self._taper_scale(ell)
         tap = (self.r / cht)**4 / (1 + (self.r / cht)**4)
         x   = self.r
 
@@ -633,7 +648,7 @@ class _FKEMBispectrum(object):
             R  = (10/7 * Fa[(la, 0)] * Fb[(lb, 0)]
                   - 5/7 * (self._gamma(Fa, la, 0, Fb, lb, -2, lc) + self._gamma(Fa, la, -2, Fb, lb, 0, lc))
                   + 2/7 * self._Lgamma(Fa, la, -2, Fb, lb, -2, lc))
-            out = out + trapezoid(x**3 * uc * R, dx = self.dln)
+            out = out + self._integrate(x**3 * uc * R, ells)
         return out
 
 
@@ -644,7 +659,7 @@ class _FKEMBispectrum(object):
         k  = [(l + 0.5) / x for l in ells]
         P  = [self.pk2d(kk, 1.0) * D2 for kk in k]
         W  = [self.leg(t, l, b)['W'] for t, l, b in zip(tracers, ells, b_lin)]
-        return trapezoid(W[0] * W[1] * W[2] * _Btree(*k, *P) / x**3, dx = self.dln)
+        return self._integrate(W[0] * W[1] * W[2] * _Btree(*k, *P) / x**3, ells)
 
 
 def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_k_a, *,
@@ -1510,6 +1525,7 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
 
     #The samples of the two bispectra are independent, otherwise a triplet would be paired with itself too often. This does not
     #matter for the six-point term, where the same bins always have the same sample (s6), for a positive semi-definite result
+    seed   = np.random.SeedSequence(seed).entropy   #The same seed for both if it is None
     rng    = np.random.default_rng(seed)
     sA, sB = [_sample_triplets(t, max_triplets, rng) for t in (tripA, tripB)]
     mA, mB = [_sample_triplets(t, max_triplets_mixed, rng) for t in (tripA, tripB)]
