@@ -22,6 +22,7 @@ Test index:
     test_bin_averaged_angular_bispectrum: checks the mode-weighted bin average and its sampled approximation.
     test_angular_bispectrum_cov_G: checks the Gaussian covariance against symmetry factors and a direct double sum.
     test_angular_bispectrum_cov_G_monte_carlo: checks the covariance of the map-based binned estimator on Gaussian maps.
+    test_default_limber_range: checks the default range of the integrals for mixes of narrow and broad kernels.
     test_tree_trispectrum_kernels: checks the tree-level trispectrum against its expression in terms of vectors.
     test_angular_bispectrum_cov_NG: checks the non-Gaussian terms for six different legs against a direct calculation.
     test_angular_bispectrum_cov_NG_sampling: checks the sampled bin averages, and the positivity of the six-point term.
@@ -260,6 +261,13 @@ def test_angular_bispectrum_non_limber(cosmo):
     assert 2 < meta['l_limber'] < 50
     np.testing.assert_allclose(b_auto[done], b_all[done], rtol = 1e-12, atol = 0)
     np.testing.assert_allclose(b_auto[~done], b_wl[~done], rtol = 1e-12, atol = 0)
+
+    #Triangles with the same smallest multipole are all corrected, in any order
+    t1, t2 = np.array([2, 2, 2, 2, 60]), np.array([30, 10, 20, 24, 60])
+    for o in ([0, 1, 2, 3, 4], [1, 2, 3, 0, 4]):
+        b_auto, meta = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, t1[o], t2[o], t2[o], Bt, l_limber = 'auto', return_meta = True)
+        b_same = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, t1[o], t2[o], t2[o], Bt, l_limber = meta['l_limber'] + 1)
+        np.testing.assert_allclose(b_auto, b_same, rtol = 1e-12, atol = 0)
 
     #Only the corrected triangles need integer multipoles
     b_auto = bfg.utils.angular_bispectrum(cosmo, WL, WL, WL, [2, 50, 300.5], [2, 50, 300.5], [2, 50, 300.5], Bt, l_limber = 'auto')
@@ -521,6 +529,43 @@ def test_tree_trispectrum_kernels():
         if eps == 0: ref = K3
         assert np.all(np.isfinite(K3)) and all(np.all(np.isfinite(K)) for _, D in K2 for K in D.values())
     np.testing.assert_allclose(K3, ref, rtol = 2e-3)
+
+
+def test_default_limber_range(cosmo):
+    #Narrow and broad kernels: the default range should resolve the narrow one, and cover all of the broad ones if the narrow
+    #one is not in the integral
+    z   = np.linspace(0, 3, 3000)
+    n   = lambda mu, s : (z, np.exp(-0.5 * ((z - mu) / s)**2))
+    NC  = lambda mu, s, rsd = False : ccl.NumberCountsTracer(cosmo, has_rsd = rsd, dndz = n(mu, s), bias = (z, np.ones_like(z)))
+    WL  = ccl.WeakLensingTracer(cosmo, dndz = n(1, 0.3))
+    Bt  = lambda k1, k2, k3, a : bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, a)
+    for t in ([NC(0.5, 0.002), WL, WL], [NC(0.2, 0.03), WL, WL], [NC(0.2, 0.03), NC(0.2, 0.03), WL], [WL, WL, WL]):
+        f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, *t, [10., 100.], [12., 120.], [14., 140.], Bt, **kw)
+        np.testing.assert_allclose(f(), f(chi_min = 1, chi_max = WL.chi_max, n_chi = 8001), rtol = 3e-3)
+
+    #A kernel with sharp edges
+    chi = np.linspace(700, 900, 50)
+    T   = ccl.Tracer()
+    T.add_tracer(cosmo, kernel = (chi, np.ones(chi.size)))
+    f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, T, WL, WL, 100., 120., 140., Bt, **kw)
+    np.testing.assert_allclose(f(n_chi = 33), f(chi_min = 700.0001, chi_max = 899.9999, n_chi = 1001), rtol = 1e-3)
+
+    #The covariance, where some terms do not have the kernel of the lenses
+    mdef = ccl.halos.MassDef200c
+    hmc  = ccl.halos.HMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = mdef, nM = 16)
+    p    = ccl.halos.HaloProfileNFW(mass_def = mdef, concentration = ccl.halos.ConcentrationDuffy08(mass_def = mdef), fourier_analytic = True)
+    cls  = np.broadcast_to(1e-10 / (np.arange(130) + 10), (3, 3, 130))
+    bins = [np.array([[l, l + 1], [100, 101]]) for l in (60, 100, 120)]
+    for tb in (None, [NC(0.8, 0.03), WL, WL]):
+        for x in ('BB', 'CT', 'P6'):
+            if (x == 'P6') and (tb is not None): continue    #The lenses do not overlap, so this is zero
+            kw = {f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}
+            f  = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, [NC(0.2, 0.03), WL, WL], p, cls, *bins, tracers_b = tb, **kw, **k)
+            np.testing.assert_allclose(f(), f(chi_min = 1, chi_max = WL.chi_max, n_chi = 401), rtol = 2e-3, err_msg = x)
+
+    #Redshift-space distortions are not supported
+    with pytest.raises(ValueError, match = 'has_rsd'):
+        bfg.utils.angular_bispectrum(cosmo, NC(0.5, 0.05, True), WL, WL, 100., 100., 100., Bt)
 
 
 @pytest.fixture(scope="module")

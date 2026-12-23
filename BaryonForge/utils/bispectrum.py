@@ -18,6 +18,10 @@ __all__ = ['triangle_bins', 'bin_averaged_bispectrum', 'angular_bispectrum',
 #Default largest wavenumber [1/Mpc] of the Limber integral at the smallest multipole (sets the default chi_min)
 _K_MAX_LIMBER = 1e2
 
+#The default range of the Limber integrals is where the product of the kernels is larger than this fraction of its maximum,
+#and the number of distances where this is evaluated
+_KERNEL_TOL, _N_CHI_RANGE = 1e-6, 20_000
+
 #Wavenumber [1/Mpc] above which the non-Limber calculation tapers the kernels (see _FKEMBispectrum)
 _K_SAFE = 10
 
@@ -290,6 +294,9 @@ def _limber_weight(tracer, ell, chi, a):
     f   = tracer.get_f_ell(ell)
     T   = tracer.get_transfer(np.log(L / chi), a)
     der = tracer.get_bessel_derivative()
+    if np.any(np.isin(der, [1, 2])):
+        raise ValueError("Tracer contributions with der_bessel = 1 or 2 (e.g. redshift-space distortions) are not supported. "
+                         "Use has_rsd = False for number counts.")
 
     out = 0
     for c in range(len(der)):
@@ -298,20 +305,41 @@ def _limber_weight(tracer, ell, chi, a):
     return out
 
 
-def _limber_range(tracers, ell_min, chi_min, chi_max):
-    #The default integration range of the Limber integrals, for the product of the kernels of all tracers
-    if chi_min is None:
-        #Kernels vanish below their chi_min, but the tracer's chi_min can be large for kernels
-        #that are small (yet non-zero) at low chi. So use the smallest one, which is always safe.
+def _limber_range(tracers, ell_min, chi_min, chi_max, power):
+    #The integration range of a Limber integral of the product of the kernels of all tracers, times chi^-power and a 3D
+    #spectrum. Bounds that are given are not changed. The default ones enclose the region where the product is not negligible.
+    given = (chi_min is not None, chi_max is not None)
+    if not given[0]:
         chis    = [t.chi_min for t in tracers if t.chi_min is not None]
-        chi_min = max([min(chis + [np.inf]), (ell_min + 0.5) / _K_MAX_LIMBER])
-    if chi_max is None:
+        chi_min = max(min(chis, default = 0), (ell_min + 0.5) / _K_MAX_LIMBER)
+    if not given[1]:
         chis    = [t.chi_max for t in tracers if t.chi_max is not None]
         if len(chis) == 0:
             raise ValueError("chi_max must be provided if none of the tracers have a finite kernel range.")
         chi_max = min(chis)
     if chi_max <= chi_min:
         raise ValueError(f"chi_max = {chi_max} must be larger than chi_min = {chi_min}.")
+    if all(given): return chi_min, chi_max
+
+    #A narrow kernel would only be sampled by a few points if the range was set by the broad ones. The product is compared to
+    #its maximum with and without the chi^-power, since the 3D spectrum can compensate for it. Below the distance where
+    #k = 1/Mpc for the smallest multipole, all legs are within halos, and the spectrum falls at least as fast as k^-power.
+    chi = np.linspace(chi_min, chi_max, _N_CHI_RANGE)
+    fac = np.maximum(chi, ell_min + 0.5)**(-float(power))
+    W   = np.ones(chi.size)
+    for t in tracers:
+        K = np.sum(np.abs(t.get_kernel(chi)), axis = 0)
+        W = W * K / max(np.max(K), 1e-300)
+    keep = np.flatnonzero(np.any([w > _KERNEL_TOL * np.max(w) for w in (W, W * fac / np.max(fac))], axis = 0))
+    if keep.size == 0: return chi_min, chi_max
+
+    lo, hi = max(keep[0] - 1, 0), min(keep[-1] + 1, chi.size - 1)
+    if not given[0]:
+        #If a kernel starts abruptly, start exactly there
+        edges   = [t.chi_min for t in tracers if (t.chi_min is not None) and (chi[lo] <= t.chi_min <= chi[keep[0]])]
+        chi_min = max(edges) if (W[lo] == 0 and len(edges) > 0) else chi[lo]
+        chi_min = chi_min * (1 + 1e-9)    #The kernels can be zero exactly at their edges
+    if not given[1]: chi_max = chi[hi] * (1 - 1e-9)
     return chi_min, chi_max
 
 
@@ -557,7 +585,8 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     :math:`C_\\ell = \\int d\\chi/\\chi^2\\,W_1 W_2\\,P`. That is, each of the tracer's contributions
     gives its radial kernel, times its :math:`\\ell`-dependent prefactor (``get_f_ell``) and
     its transfer function at :math:`(k_i, a)`, and contributions with ``der_bessel = -1``
-    (e.g. weak lensing) are further divided by :math:`(\\ell_i + 1/2)^2`.
+    (e.g. weak lensing) are further divided by :math:`(\\ell_i + 1/2)^2`. Contributions with ``der_bessel`` of 1 or 2
+    (redshift-space distortions) are not supported, and raise an error.
     Here :math:`b_{\\ell_1\\ell_2\\ell_3}` is the reduced (or flat-sky) bispectrum. The full-sky,
     angle-averaged bispectrum is
     :math:`B_{\\ell_1\\ell_2\\ell_3} = \\sqrt{(2\\ell_1 + 1)(2\\ell_2 + 1)(2\\ell_3 + 1)/4\\pi}
@@ -607,21 +636,24 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         ``lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof)``.
         It is called once for every :math:`\\chi` sample.
     chi_min, chi_max : float or None
-        integration range of the Limber integral in comoving Mpc. By default, ``chi_min`` is the smallest
-        ``chi_min`` of the three tracers, but at least :math:`(\\ell_{\\rm min} + 1/2) / (100\\,{\\rm Mpc}^{-1})`, and
-        ``chi_max`` is the smallest ``chi_max`` of the three tracers (the product of the kernels
-        vanishes beyond it). Set ``chi_max`` to exclude redshifts where ``b_of_k_a`` is not valid
-        (e.g. the halo model at the very high redshifts of the CMB lensing kernel).
+        integration range of the Limber integral in comoving Mpc. The default is the range where the product of the
+        kernels of the three tracers is not negligible (larger than :math:`10^{-6}` of its maximum), with ``chi_min`` at
+        least :math:`(\\ell_{\\rm min} + 1/2) / (100\\,{\\rm Mpc}^{-1})`. Set ``chi_max`` to exclude redshifts where
+        ``b_of_k_a`` is not valid (e.g. the halo model at the very high redshifts of the CMB lensing kernel). The
+        non-Limber correction always uses the full kernels, so it should not be combined with a ``chi_max`` that removes
+        a significant part of them.
     n_chi : int
         number of samples of the integral, which uses Simpson's rule on a logarithmic grid in
-        :math:`\\chi`. Default is 256.
+        :math:`\\chi`. Default is 256. If the range is given, it should not be much wider than the kernels.
     l_limber : int, float or 'auto'
         triangles whose smallest multipole is below ``l_limber`` receive the non-Limber correction.
-        If ``'auto'``, the triangles are corrected in increasing order of their smallest multipole,
-        until the correction is smaller than ``limber_max_error`` (relative to the Limber result);
-        the remaining triangles use the Limber approximation. Default is -1 (Limber for all triangles).
+        If ``'auto'``, the triangles are corrected in increasing order of their smallest multipole, until the
+        correction of all the triangles with the same smallest multipole is smaller than ``limber_max_error`` (relative
+        to the Limber result); the remaining triangles use the Limber approximation. Default is -1 (Limber for all triangles).
     limber_max_error : float
-        maximum fractional error of the Limber approximation, for ``l_limber = 'auto'``.
+        the fractional size of the non-Limber correction below which ``l_limber = 'auto'`` stops. The correction usually
+        decreases with the smallest multipole, but it also depends on the others, so this is not a strict bound on the
+        error of the triangles that are not corrected.
     non_limber_integration_method : str
         method for the non-Limber correction. Currently only ``'FKEM'`` (see above).
     p_of_k_a_lin : str or :class:`~pyccl.pk2d.Pk2D`
@@ -642,7 +674,8 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         number of samples of the logarithmic grid (from :math:`10^{-2}` to :math:`10^6` Mpc) used by FFTLog in
         the non-Limber correction. Default is :math:`2^{14}`.
     return_meta : bool
-        if ``True``, also return a dictionary with the ``l_limber`` that was used (useful for ``'auto'``).
+        if ``True``, also return a dictionary with the ``l_limber`` that was used. For ``'auto'``, this is the largest
+        value of the smallest multipole that was corrected (so for the same result, pass this value plus one).
 
     Returns
     -------
@@ -670,7 +703,7 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     if (len(b_lin) != 3) or any((b is not None) and (not callable(b)) for b in b_lin):
         raise ValueError("b_lin must be None, a callable, or a list of three callables (or None).")
 
-    chi_min, chi_max = _limber_range(tracers, np.min(ells), chi_min, chi_max)
+    chi_min, chi_max = _limber_range(tracers, np.min(ells), chi_min, chi_max, 4)
 
     chi = np.geomspace(chi_min, chi_max, n_chi)
     a   = ccl.scale_factor_of_chi(cosmo, chi)
@@ -697,21 +730,22 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     l_used = l_limber
     if len(order) > 0:
         fkem = _FKEMBispectrum(cosmo, tracers, p_of_k_a_lin, fkem_chi_min, fkem_Nchi)
-        for i in order:
+        small = True
+        for n, i in enumerate(order):
             #Only the triangles that are corrected need integer multipoles
             e = np.array([L[i] for L in ells])
             if np.any(np.abs(e - np.round(e)) > 1e-8) or np.any(e < 2):
                 raise ValueError(f"The non-Limber correction requires integer multipoles >= 2, not {tuple(e)}.")
             e    = [int(round(l)) for l in e]
             corr = fkem.exact(tracers, e, b_lin) - fkem.limber(tracers, e, b_lin)
-            done = (l_limber == 'auto') and (np.abs(corr) < limber_max_error * np.abs(out[i]))
+            small  = small and (np.abs(corr) < limber_max_error * np.abs(out[i]))
             out[i] += corr
-            if done:
+
+            #With 'auto', stop once the corrections are small for all of the triangles with the same smallest multipole
+            if (l_limber == 'auto') and ((n == len(order) - 1) or (lmin[order[n + 1]] > lmin[i])):
                 l_used = lmin[i]
-                break
-        else:
-            #With 'auto', every triangle was corrected
-            if l_limber == 'auto': l_used = np.max(lmin)
+                if small: break
+                small = True
 
     if (np.ndim(ell1) == 0) and (np.ndim(ell2) == 0) and (np.ndim(ell3) == 0):
         out = out[0]
@@ -1045,15 +1079,16 @@ class _BispectrumCovNG(object):
         return out
 
 
-    def cov_CT(self, sampA, sampB, cls, shape):
+    def cov_CT(self, sampA, sampB, cls, shape, pairs):
         #Power spectrum of one leg of each bispectrum, times the terms of the trispectrum of the other four in which the
         #legs of the two triangles do not mix (1-halo, 2-halo with (1, 3) and (2, 2) splits). These factorize in the mass.
+        #The sum is over the given pairs (i, m) of legs, one from each bispectrum, that share a multipole.
         cov = np.zeros(shape)
         gA, gB = [[self._groups(s, i, n) for i in range(3)] for s, n in zip([sampA, sampB], shape)]
 
         #For each pair of legs, the shared multipoles: C_ell/(2 ell + 1), their groups, and the elements of the covariance
         common = {}
-        for i, m in itertools.product(range(3), range(3)):
+        for i, m in pairs:
             common[(i, m)] = [(cls[i, m, self.ells[l]] / (2 * self.ells[l] + 1), sA, sB, np.ix_(gA[i][1][sA], gB[m][1][sB]))
                               for l, sA, sB in _shared(gA[i][0], gB[m][0])]
 
@@ -1061,7 +1096,7 @@ class _BispectrumCovNG(object):
             QA = [self._pair_profiles(j, sampA, g, i, 0) for i, g in enumerate(gA)]
             QB = [self._pair_profiles(j, sampB, g, i, 3) for i, g in enumerate(gB)]
             wf, wb = self.wf[j], self.wb[j]
-            for i, m in itertools.product(range(3), range(3)):
+            for i, m in pairs:
                 #The sum over the columns of left * right is the 1-halo term, plus the 2-halo ones with a leg of the first
                 #triangle, a leg of the second, or both legs of each in the other halo
                 (A, A1), (B, B1) = QA[i], QB[m]
@@ -1101,13 +1136,13 @@ class _BispectrumCovNG(object):
         return Q, Q1
 
 
-    def cov_CT_mixed(self, sampA, sampB, cls, shape):
+    def cov_CT_mixed(self, sampA, sampB, cls, shape, pairs):
         #As cov_CT, for the terms of the trispectrum that depend on the relative orientation of the triangles: the 4-halo
         #(tree-level) term, and the 2-halo term with one leg of each triangle in each halo. The shared side is along the x
         #axis, and the two mirror images of the second triangle are averaged.
         cov = np.zeros(shape)
         sA, sB = [[self._sorted(s, i) for i in range(3)] for s in (sampA, sampB)]
-        for i, m in itertools.product(range(3), range(3)):
+        for i, m in pairs:
             (tA, indA, wA), (tB, indB, wB) = sA[i], sB[m]
             a, b = [n for n in range(3) if n != i]
             c, d = [n for n in range(3) if n != m]
@@ -1252,7 +1287,7 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
                               tracers_b = None, profs_b = None, l1_bins_b = None, l2_bins_b = None, l3_bins_b = None,
                               fsky = 1.0, get_BB = True, get_CT = True, get_P6 = True,
                               p_of_k_a = 'linear', suppress_1h = None, suppress_2h = None,
-                              chi_min = None, chi_max = None, n_chi = 32,
+                              chi_min = None, chi_max = None, n_chi = 64,
                               max_triplets = 1000, max_triplets_mixed = 200, seed = 0):
 
     """Non-Gaussian covariance of binned angular bispectra in the halo model and the Limber approximation. It contains
@@ -1352,10 +1387,13 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
         damping of the large-scale 1-halo and 2-halo terms of the bispectra in ``get_BB``, see
         :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`.
     chi_min, chi_max : float or None
-        integration range of the Limber integrals in comoving Mpc, see :func:`angular_bispectrum`.
+        integration range of all the Limber integrals in comoving Mpc. By default, each integral has its own range, as in
+        :func:`angular_bispectrum`, for the kernels that enter it: three for each bispectrum of ``get_BB``, four for each
+        trispectrum of ``get_CT``, and six for ``get_P6``.
     n_chi : int
         number of samples of the integrals, which use Simpson's rule on a logarithmic grid in :math:`\\chi`.
-        Default is 32.
+        Default is 64. This is accurate to better than 1% for most tracers, but check the convergence for narrow kernels at
+        low redshifts that are combined with broad ones, at small multipoles.
     max_triplets : int or None
         bins with more triplets than this are represented by ``max_triplets`` random ones, drawn with probability
         proportional to their number of modes. The result is exact for bins with fewer triplets (e.g. for individual
@@ -1400,7 +1438,6 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
             raise ValueError("cls must be provided if get_CT is True.")
         cls = _check_cls(cls, max(np.max(t) for t, _ in tripA + tripB))
 
-    chi_min, chi_max = _limber_range(tracers + tracers_b, ells[0], chi_min, chi_max)
     cov = np.zeros(shape)
 
     if get_BB:
@@ -1430,13 +1467,25 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
             cov   += (HA @ inv @ HB.T).toarray()
 
     if get_CT or get_P6:
-        model = _BispectrumCovNG(cosmo, hmc, fields, ells, np.geomspace(chi_min, chi_max, n_chi), p_of_k_a)
         #The multipoles of the samples as indices of ells
         sA, sB, mA, mB = [(np.searchsorted(ells, s[0]),) + s[1:] for s in (sA, sB, mA, mB)]
+
+        #The trispectra do not have the kernels of the two legs that are paired, so their range depends on the pair. The
+        #terms are grouped by their range, and the ingredients are computed once for each of them.
+        pairs, terms = list(itertools.product(range(3), range(3))), {}
+        find = lambda legs, power : _limber_range([fields[n][0] for n in legs], ells[0], chi_min, chi_max, power)
         if get_CT:
-            cov += model.cov_CT(sA, sB, cls, shape) + model.cov_CT_mixed(mA, mB, cls, shape)
+            for i, m in pairs: terms.setdefault(find([n for n in range(6) if n not in (i, 3 + m)], 6), []).append((i, m))
         if get_P6:
-            cov += model.cov_P6(sA, sB, shape)
+            terms.setdefault(find(range(6), 10), []).append('P6')
+
+        for (lo, hi), names in terms.items():
+            model  = _BispectrumCovNG(cosmo, hmc, fields, ells, np.geomspace(lo, hi, n_chi), p_of_k_a)
+            paired = [n for n in names if n != 'P6']
+            if len(paired) > 0:
+                cov += model.cov_CT(sA, sB, cls, shape, paired) + model.cov_CT_mixed(mA, mB, cls, shape, paired)
+            if 'P6' in names:
+                cov += model.cov_P6(sA, sB, shape)
 
     if same: cov = (cov + cov.T) / 2
     return cov / fsky
@@ -1615,7 +1664,7 @@ def angular_bispectrum_cov_SSC(cosmo, tracers, l1_bins, l2_bins, l3_bins, db_of_
     db_of_k_a_b = db_of_k_a if db_of_k_a_b is None else db_of_k_a_b
 
     lmin = min(np.min(np.ceil(b[:, 0])) for b in (*binsA, *binsB))
-    chi_min, chi_max = _limber_range(tracers + tracers_b, lmin, chi_min, chi_max)
+    chi_min, chi_max = _limber_range(tracers + tracers_b, lmin, chi_min, chi_max, 8)
     chi  = np.geomspace(chi_min, chi_max, n_chi)
     a    = ccl.scale_factor_of_chi(cosmo, chi)
 
