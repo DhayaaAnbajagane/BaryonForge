@@ -30,7 +30,7 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from defaults import ccl_dict, bpar_S19
+from defaults import ccl_dict, bpar_S19, bpar_S25
 
 
 @pytest.fixture(scope="module")
@@ -303,9 +303,18 @@ def test_large_scale_bias(cosmo, hmc):
 
     #For pressure, the same as pyccl when the anchor wavenumbers are requested too
     prs = ccl.halos.HaloProfilePressureGNFW(mass_def = ccl.halos.massdef.MassDef200c)
-    ref = [ccl.halos.halomod_bias_1pt(cosmo, hmc, np.array([1e-4, 1e2]), aa, prs)[0] for aa in a]
+    ref = [ccl.halos.halomod_bias_1pt(cosmo, hmc, np.array([1e-4, 1e-2, 1e2]), aa, prs)[1] for aa in a]
     np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, hmc, a, prs), ref, rtol = 1e-10)
     assert np.ndim(bfg.utils.halomod_large_scale_bias(cosmo, hmc, 1.0, prs)) == 0
+
+    #Steep matter profiles, for which CCL's FFTLog is inaccurate at very small wavenumbers
+    par  = {**bpar_S25, 'r_steps' : 200}
+    DMB  = bfg.Profiles.Schneider25.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par) / ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    DMB.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 1000)
+    Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(bfg.Profiles.Schneider25.DarkMatter(**par), r_min = 1e-6, r_max = 1e2, N_int = 500)
+    flex = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = ccl.halos.massdef.MassDef200c,
+                                          log10M_min = 9, log10M_max = 16, nM = 48, halo_m_to_mtot = Mtot)
+    np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, flex, a, DMB), 1, atol = 0.03)
 
 
 def test_smooth_transition(cosmo, hmc):

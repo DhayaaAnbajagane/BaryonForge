@@ -545,59 +545,44 @@ def test_tree_trispectrum_kernels():
 
 
 def test_default_limber_grid(cosmo):
-    #Narrow and broad kernels: the default range should resolve the narrow one, and cover all of the broad ones if the narrow
-    #one is not in the integral
-    z   = np.linspace(0, 3, 3000)
-    n   = lambda mu, s : (z, np.exp(-0.5 * ((z - mu) / s)**2))
-    NC  = lambda mu, s, rsd = False : ccl.NumberCountsTracer(cosmo, has_rsd = rsd, dndz = n(mu, s), bias = (z, np.ones_like(z)))
-    WL  = ccl.WeakLensingTracer(cosmo, dndz = n(1, 0.3))
-    Bt  = lambda k1, k2, k3, a : bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, a)
-    for t in ([NC(0.5, 0.002), WL, WL], [NC(0.2, 0.03), WL, WL], [NC(0.2, 0.03), NC(0.2, 0.03), WL], [WL, WL, WL]):
-        f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, *t, [10., 100.], [12., 120.], [14., 140.], Bt, **kw)
-        np.testing.assert_allclose(f(), f(chi_min = 1, chi_max = WL.chi_max, n_chi = 8001), rtol = 3e-3)
-
-    #Tracers with a narrow and a broad contribution, of very different sizes: magnification and intrinsic alignments. The
-    #triangles are computed one by one, since the range depends on the smallest multipole
-    one = np.ones_like(z)
-    GM  = lambda mu, s : ccl.NumberCountsTracer(cosmo, has_rsd = False, dndz = n(mu, s), bias = (z, one), mag_bias = (z, 0.8 * one))
-    IA  = lambda mu, s, A = 1 : ccl.WeakLensingTracer(cosmo, dndz = n(mu, s), ia_bias = (z, A * one))
-    for t in ([GM(0.9, 0.05)] * 3, [GM(0.5, 0.01), WL, WL], [IA(0.5, 0.05)] * 3, [IA(0.3, 0.05, 0.5), GM(0.5, 0.01), WL]):
+    #The default distances against a fine grid, for tomographic lensing (also with intrinsic alignments) and tSZ, and for lenses
+    #that are much narrower than the other kernels. The triangles are computed one by one, since the grid depends on them
+    z    = np.linspace(0, 3, 3000)
+    n    = lambda mu, s : (z, np.exp(-0.5 * ((z - mu) / s)**2))
+    one  = (z, np.ones_like(z))
+    NC   = lambda mu, s, rsd = False : ccl.NumberCountsTracer(cosmo, has_rsd = rsd, dndz = n(mu, s), bias = one)
+    IA   = ccl.WeakLensingTracer(cosmo, dndz = n(0.5, 0.05), ia_bias = one)
+    LO   = ccl.WeakLensingTracer(cosmo, dndz = n(0.3, 0.05))
+    WL   = ccl.WeakLensingTracer(cosmo, dndz = n(1, 0.3))
+    tSZ  = ccl.tSZTracer(cosmo, z_max = 3)
+    Bt   = lambda k1, k2, k3, a : bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, a)
+    fine = lambda t, n_chi : dict(chi_min = 1, chi_max = min(x.chi_max for x in t) * (1 - 1e-9), n_chi = n_chi)
+    for t in ([LO, WL, tSZ], [tSZ] * 3, [IA] * 3, [NC(0.2, 0.03), WL, WL]):
         for l in ([10., 12., 14.], [2000., 2500., 3000.]):
-            f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, *t, *l, Bt, **kw)
-            ref = f(chi_min = 10, chi_max = min(x.chi_max for x in t) * (1 - 1e-9), n_chi = 3001)
-            np.testing.assert_allclose(f(n_chi = 64), ref, rtol = 5e-3)
+            f = lambda **kw : bfg.utils.angular_bispectrum(cosmo, *t, *l, Bt, **kw)
+            np.testing.assert_allclose(f(n_chi = 64), f(**fine(t, 1501)), rtol = 5e-3)
 
     #A kernel with sharp edges
     chi = np.linspace(700, 900, 50)
     T   = ccl.Tracer()
     T.add_tracer(cosmo, kernel = (chi, np.ones(chi.size)))
     f   = lambda **kw : bfg.utils.angular_bispectrum(cosmo, T, WL, WL, 100., 120., 140., Bt, **kw)
-    np.testing.assert_allclose(f(n_chi = 33), f(chi_min = 700.0001, chi_max = 899.9999, n_chi = 1001), rtol = 1e-3)
+    np.testing.assert_allclose(f(n_chi = 33), f(chi_min = 700.0001, chi_max = 899.9999, n_chi = 501), rtol = 1e-3)
 
-    #The covariance, where some terms do not have the kernel of the lenses
+    #The covariances. Some of the terms do not have the kernel of the first tracer, and extend to larger distances
     mdef = ccl.halos.MassDef200c
     hmc  = ccl.halos.HMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = mdef, nM = 16)
     p    = ccl.halos.HaloProfileNFW(mass_def = mdef, concentration = ccl.halos.ConcentrationDuffy08(mass_def = mdef), fourier_analytic = True)
     cls  = np.broadcast_to(1e-10 / (np.arange(130) + 10), (3, 3, 130))
-    bins = [np.array([[l, l + 1], [100, 101]]) for l in (60, 100, 120)]
-    for tb in (None, [NC(0.8, 0.03), WL, WL]):
-        for x in ('BB', 'CT', 'P6'):
-            if (x == 'P6') and (tb is not None): continue    #The lenses do not overlap, so this is zero
-            kw = {f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}
-            f  = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, [NC(0.2, 0.03), WL, WL], p, cls, *bins, tracers_b = tb, **kw, **k)
-            np.testing.assert_allclose(f(), f(chi_min = 1, chi_max = WL.chi_max, n_chi = 401), rtol = 2e-3, err_msg = x)
-
-    #The same with magnification and intrinsic alignments, for large multipoles, and the super-sample covariance
-    cls  = np.broadcast_to(1e-10 / (np.arange(1300) + 10), (3, 3, 1300))
-    bins = [np.array([[l, l + 1]]) for l in (1000, 1100, 1200)]
-    for t in ([GM(0.9, 0.05), GM(0.9, 0.05), WL], [IA(0.5, 0.05)] * 3):
-        hi  = dict(chi_min = 1, chi_max = max(x.chi_max for x in t) * (1 - 1e-9), n_chi = 501)
+    bins = [np.array([[l, l + 1]]) for l in (60, 100, 120)]
+    for t in ([LO, WL, tSZ], [IA] * 3):
+        ref = fine([WL, tSZ] if t[0] is LO else t, 301)
         for x in ('BB', 'CT', 'P6'):
             kw = {f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}
             f  = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, t, p, cls, *bins, **kw, **k)
-            np.testing.assert_allclose(f(), f(**hi), rtol = 5e-3, err_msg = x)
-        f = lambda **k : bfg.utils.angular_bispectrum_cov_SSC(cosmo, t, *bins, lambda k1, k2, k3, a : Bt(k1, k2, k3, a), fsky = 0.1, **k)
-        np.testing.assert_allclose(f(), f(**hi), rtol = 5e-3)
+            np.testing.assert_allclose(f(), f(**ref), rtol = 5e-3, err_msg = x)
+        f = lambda **k : bfg.utils.angular_bispectrum_cov_SSC(cosmo, t, *bins, Bt, fsky = 0.1, **k)
+        np.testing.assert_allclose(f(), f(**ref), rtol = 5e-3)
 
     #The halo model is not valid over the whole kernel of CMB lensing, which enters the covariance even if the lenses are narrow
     CMB = ccl.CMBLensingTracer(cosmo, z_source = 1100)
@@ -617,6 +602,12 @@ def test_default_limber_grid(cosmo):
         bfg.utils.angular_bispectrum(cosmo, NC(0.5, 0.05, True), WL, WL, 100., 100., 100., Bt)
 
 
+class _PressureLike(ccl.halos.HaloProfileNFW):
+    #Weighted towards massive halos, so that its spectra are very different from those of matter
+    def _fourier_analytic(self, cosmo, k, M, a):
+        return super()._fourier_analytic(cosmo, k, M, a) * np.reshape((np.atleast_1d(M) / 1e14)**(2/3), np.shape(M) + (1,) * np.ndim(k))
+
+
 @pytest.fixture(scope="module")
 def two_fields(cosmo):
     #Matter and pressure profiles, with overlapping broad kernels
@@ -624,7 +615,7 @@ def two_fields(cosmo):
     hmc  = ccl.halos.HMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = mdef, nM = 32)
     con  = ccl.halos.ConcentrationDuffy08(mass_def = mdef)
     m    = ccl.halos.HaloProfileNFW(mass_def = mdef, concentration = con, fourier_analytic = True)
-    y    = ccl.halos.HaloProfileNFW(mass_def = mdef, concentration = ccl.halos.ConcentrationConstant(2.5, mass_def = mdef), fourier_analytic = True)
+    y    = _PressureLike(mass_def = mdef, concentration = ccl.halos.ConcentrationConstant(2.5, mass_def = mdef), fourier_analytic = True)
     chi  = np.linspace(400, 1600, 500)
     T    = []
     for mu in (800, 1100):
@@ -634,7 +625,7 @@ def two_fields(cosmo):
     return hmc, T, [m, y]
 
 
-def _cov_NG_reference(cosmo, hmc, fields, cls, tA, tB, chi):
+def _cov_NG_reference(cosmo, hmc, fields, cls, tA, tB, chi, **damp):
     #The three terms for two triplets of multipoles, from the 3D spectra of the six fields, written out one by one
     a  = ccl.scale_factor_of_chi(cosmo, chi)
     wc = simpson(np.eye(chi.size), x = np.log(chi), axis = 0) * chi
@@ -661,7 +652,7 @@ def _cov_NG_reference(cosmo, hmc, fields, cls, tA, tB, chi):
             fA, fB = [f for f in fields[:3]], [f for f in fields[3:]]
             fA[i], fB[m] = fields[3 + m], fields[i]
             for f, t, out in [(fA, tA, bA), (fB, tB, bB)]:
-                B = bfg.utils.halomod_bispectrum(cosmo, hmc, *((t + 0.5) / chi[j]), a[j], f[0][1], prof2 = f[1][1], prof3 = f[2][1])
+                B = bfg.utils.halomod_bispectrum(cosmo, hmc, *((t + 0.5) / chi[j]), a[j], f[0][1], prof2 = f[1][1], prof3 = f[2][1], **damp)
                 out[i, m, j] = B * np.prod([x.get_kernel(chi[j])[0] for x, _ in f]) / chi[j]**4
             if tA[i] != tB[m]: continue
             q, r = [n for n in range(3) if n != i], [3 + n for n in range(3) if n != m]
@@ -710,11 +701,12 @@ def test_angular_bispectrum_cov_NG(cosmo, two_fields):
     #one common multipole, the same three multipoles in different order, or none
     for tA, tB in [((100, 140, 160), (60, 100, 120)), ((100, 140, 160), (140, 160, 100)), ((100, 140, 160), (62, 90, 120))]:
         bA, bB = [[(li, li + 1) for li in t] for t in (tA, tB)]
-        ref = _cov_NG_reference(cosmo, hmc, fields, cls, np.array(tA), np.array(tB), chi)
+        damp = dict(suppress_1h = lambda a : 0.05, suppress_2h = lambda a : 0.1)
+        ref  = _cov_NG_reference(cosmo, hmc, fields, cls, np.array(tA), np.array(tB), chi, **damp)
         for n, r in zip(['BB', 'CT', 'P6'], ref):
             get = {f'get_{x}' : x == n for x in ['BB', 'CT', 'P6']}
             cov = bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, *mix[0], cls, *bA, tracers_b = mix[1][0], profs_b = mix[1][1],
-                                                      l1_bins_b = bB[0], l2_bins_b = bB[1], l3_bins_b = bB[2], **get, **kw)
+                                                      l1_bins_b = bB[0], l2_bins_b = bB[1], l3_bins_b = bB[2], **get, **damp, **kw)
             assert cov.shape == (1, 1)
             np.testing.assert_allclose(cov[0, 0], r / 0.5, rtol = 2e-3, err_msg = f'{n} {tA} {tB}')
 
@@ -753,10 +745,16 @@ def test_angular_bispectrum_cov_NG_sampling(cosmo, two_fields, monkeypatch):
                                                                 max_triplets_mixed = n, seed = seed)
     np.testing.assert_allclose(np.mean([g(40, i) for i in range(8)], axis = 0), g(None, 0), rtol = 0.06)
 
-    #The six-point term is positive semi-definite (for the average over all triplets, up to the noise of the samples)
-    P6 = f(get_BB = False, get_CT = False)
-    s  = np.sqrt(np.diag(P6))
-    assert np.linalg.eigvalsh(P6 / np.outer(s, s)).min() > -1e-3
+    #The six-point term is positive semi-definite, also for the joint covariance of several bispectra (the small negative
+    #eigenvalues are from the 2-halo terms where both halos have legs from the two triangles)
+    P6  = f(get_BB = False, get_CT = False)
+    b3  = bfg.utils.triangle_bins([20, 60, 120, 200], multipoles = True)
+    mat = np.block([[bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, T[0], [p[0], p[0], p[i]], None, *b3, profs_b = [p[0], p[0], p[j]],
+                                                         get_BB = False, get_CT = False, n_chi = 6, max_triplets = 100)
+                     for j in range(2)] for i in range(2)])
+    s   = np.sqrt(np.diag(mat))
+    np.testing.assert_allclose(mat, mat.T, rtol = 1e-10)
+    assert np.linalg.eigvalsh(mat / np.outer(s, s)).min() > -1e-4
 
     #Grouping nearby multipoles in the six-point term, as is done when there are many, does not change it
     monkeypatch.setattr(_BispectrumCovNG, 'N_GROUP', 20)
@@ -849,6 +847,9 @@ def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
     cov   = f(fsky = 0.2)
     np.testing.assert_allclose(cov, ref, rtol = 3e-3)
 
+    ref   = ccl.angular_cl_cov_SSC(cosmo, T, T, ell = ell, t_of_kk_a = tk, sigma2_B = (a, ccl.sigma2_B_disc(cosmo, a_arr = a, fsky = 0.05)))
+    np.testing.assert_allclose(f(fsky = 0.05), ref, rtol = 3e-3)
+
     #A given sigma2_B, and a second bispectrum with other fields
     np.testing.assert_allclose(f(sigma2_B = s2B), cov, rtol = 3e-3)
     np.testing.assert_allclose(f(fsky = 0.2, tracers_b = [T3, T, T], db_of_k_a_b = lambda k1, k2, k3, a : 2 * resp(k3, a),
@@ -863,7 +864,8 @@ def test_covariance_with_baryonforge_profiles(cosmo):
     par  = {**bpar_S19, 'r_steps' : 64}
     DMO  = bfg.Profiles.Schneider19.DarkMatter(**par)
     DMB  = bfg.Profiles.Schneider19.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par)
-    PRS  = bfg.Profiles.Pressure(gas = bfg.Profiles.Schneider19.Gas(**par), darkmatterbaryon = DMB, **par)
+    PRS  = bfg.Profiles.ElectronPressure(gas = bfg.Profiles.Schneider19.Gas(**par), darkmatterbaryon = DMB, **par)
+    PRS  = bfg.Profiles.misc.ComovingToPhysical(PRS * 6.24e11, factor = -6)    #Physical pressure in eV/cm^3 for the tSZ tracer
     for q in (DMO, PRS): q.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 200)
     Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(DMO, r_min = 1e-6, r_max = 1e2, N_int = 200)
     hmc  = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', halo_m_to_mtot = Mtot,

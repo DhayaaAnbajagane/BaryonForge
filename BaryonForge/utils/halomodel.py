@@ -474,8 +474,9 @@ def halomod_large_scale_bias(cosmo, hmc, a, prof):
     out   = np.zeros(a_use.size)
     for ia, aa in enumerate(a_use):
         hmc._get_ingredients(cosmo, aa, get_bf = True)
-        u, = _fourier_profiles(cosmo, hmc, [prof], _K_ANCHORS, aa)
-        out[ia] = hmc._integrate_over_mbf(u)[0]
+        #At k = 0.01/Mpc, since the FFTLog of steep profiles (e.g. Schneider25 matter) is inaccurate for smaller wavenumbers
+        u, = _fourier_profiles(cosmo, hmc, [prof], np.sort(np.append(_K_ANCHORS, 1e-2)), aa)
+        out[ia] = hmc._integrate_over_mbf(u)[1]
 
     return out[0] if np.ndim(a) == 0 else out
 

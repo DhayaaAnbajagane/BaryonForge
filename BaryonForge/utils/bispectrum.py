@@ -404,15 +404,17 @@ def _limber_grid(cosmo, terms, ell_min, ell_max, chi_min, chi_max, n_chi):
     return tuple(np.concatenate(g) for g in zip(*grid))
 
 
-def _limber_projection(cosmo, tracers, ells, b_of_k_a, chi, w):
-    #The Limber integral of a 3D bispectrum, for the distances and weights of _limber_grid
-    out = np.zeros(ells[0].size)
+def _limber_projections(cosmo, integrals, chi, w):
+    #The Limber integrals of 3D bispectra, given as a list of (tracers, multipoles, b_of_k_a), for the distances and weights of
+    #_limber_grid. The loop over distances is the outer one, so integrals with the same profiles can share cached evaluations.
+    out = [np.zeros(ells[0].size) for _, ells, _ in integrals]
     for x, wx, a in zip(chi, w, ccl.scale_factor_of_chi(cosmo, chi)):
-        W = np.prod([_limber_weight(t, L, x, a) for t, L in zip(tracers, ells)], axis = 0)
-        if not np.any(W): continue
-        with _explain_ccl_error(a):
-            B = np.reshape(b_of_k_a(*[(L + 0.5) / x for L in ells], a), ells[0].size)
-        out += wx * W * B / x**4
+        for n, (tracers, ells, b_of_k_a) in enumerate(integrals):
+            W = np.prod([_limber_weight(t, L, x, a) for t, L in zip(tracers, ells)], axis = 0)
+            if not np.any(W): continue
+            with _explain_ccl_error(a):
+                B = np.reshape(b_of_k_a(*[(L + 0.5) / x for L in ells], a), ells[0].size)
+            out[n] += wx * W * B / x**4
     return out
 
 
@@ -732,6 +734,7 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         correction of all the triangles with the same smallest multipole is smaller than ``limber_max_error`` (relative
         to the Limber result) for three consecutive values of it; the remaining triangles use the Limber approximation.
         Default is -1 (Limber for all triangles).
+        With tSZ or any other field that is not matter, ``b_lin`` is also needed, otherwise the result is wrong.
     limber_max_error : float
         the fractional size of the non-Limber correction below which ``l_limber = 'auto'`` stops. The correction usually
         decreases with the smallest multipole, but it also depends on the others, so this is not a strict bound on the
@@ -788,7 +791,7 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         raise ValueError("b_lin must be None, a callable, or a list of three callables (or None).")
 
     chi, w = _limber_grid(cosmo, [(tracers, 4)], np.min(ells), np.max(ells), chi_min, chi_max, n_chi)
-    out    = _limber_projection(cosmo, tracers, ells, b_of_k_a, chi, w)
+    out,   = _limber_projections(cosmo, [(tracers, ells, b_of_k_a)], chi, w)
 
     #Non-Limber correction for the triangles with a small multipole
     lmin = np.min(ells, axis = 0)
@@ -1438,9 +1441,12 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
         the tracers of the three legs of the first bispectrum, or a single one for all legs.
     profs : :class:`~pyccl.halos.profiles.profile_base.HaloProfile` or list
         the halo profiles of the three legs, or a single one for all legs. See
-        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization and numerical precision. The
-        products of profiles in a halo use the mean profiles, so this is not adequate for discrete tracers such as HOD
-        galaxies.
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization and numerical precision. They must be
+        in the units expected by the tracers. For :class:`~pyccl.tracers.tSZTracer`, this is the physical electron pressure in
+        :math:`{\\rm eV\\,cm^{-3}}`, but the pressure profiles of BaryonForge are comoving and in erg. Convert the electron
+        pressure with ``bfg.Profiles.misc.ComovingToPhysical(6.242e11 * prof, factor = -6)``: this multiplies the Fourier
+        profile by :math:`a^{-3}`, while a factor of -3 leaves it unchanged. The products of profiles in a halo use the mean
+        profiles, so this is not adequate for discrete tracers such as HOD galaxies.
     cls : array_like
         the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
         ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second, as in
@@ -1468,16 +1474,15 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
         the trispectrum of CMB lensing, so ``chi_max`` is needed to exclude redshifts where the halo model is not valid.
     n_chi : int
         number of samples across the kernel of each contribution to the tracers, see :func:`angular_bispectrum`. Default is
-        64, which is accurate to better than 1% for the combinations of galaxies (with magnification), lensing (with intrinsic
-        alignments) and tSZ that were tested.
+        64, which is accurate to about 1% for the variances of lensing and tSZ bispectra (4% for all of the elements).
     max_triplets : int or None
         bins with more triplets than this are represented by ``max_triplets`` random ones, drawn with probability
         proportional to their number of modes. The result is exact for bins with fewer triplets (e.g. for individual
-        triplets of multipoles). If ``None``, all triplets are used. The random triplets of the two bispectra are
-        independent, so the covariance between two different bispectra is the transpose of the one with the two exchanged
-        only up to the noise of the sampling. For a joint data vector of several bispectra, compute each pair once (and use
-        its transpose), and check that the total covariance is positive definite, otherwise increase ``max_triplets`` and
-        ``max_triplets_mixed``.
+        triplets of multipoles). If ``None``, all triplets are used. In ``get_BB`` and ``get_CT``, the random triplets of the
+        two bispectra are independent, so the covariance between two different bispectra is the transpose of the one with the
+        two exchanged only up to the noise of the sampling. For a joint data vector of several bispectra, use the same bins and
+        seed for all of them, compute each pair once (and use its transpose), and check that the total covariance is positive
+        definite, otherwise increase ``max_triplets`` and ``max_triplets_mixed``.
     max_triplets_mixed : int or None
         same as ``max_triplets``, for the terms of ``get_CT`` that depend on the relative orientation of the two triangles
         (4-halo, and 2-halo with a leg of each triangle in each halo). These need every pair of triplets with a common
@@ -1503,11 +1508,13 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
     tripB = tripA if binsB is binsA else _bin_triplets(binsB)
     shape = (len(tripA), len(tripB))
 
-    #The samples of the two bispectra are independent, otherwise a triplet would be paired with itself too often
+    #The samples of the two bispectra are independent, otherwise a triplet would be paired with itself too often. This does not
+    #matter for the six-point term, where the same bins always have the same sample (s6), for a positive semi-definite result
     rng    = np.random.default_rng(seed)
     sA, sB = [_sample_triplets(t, max_triplets, rng) for t in (tripA, tripB)]
     mA, mB = [_sample_triplets(t, max_triplets_mixed, rng) for t in (tripA, tripB)]
-    ells   = np.unique(np.concatenate([s[0].ravel() for s in (sA, sB, mA, mB)]))
+    s6     = _sample_triplets(tripB, max_triplets, np.random.default_rng(seed))
+    ells   = np.unique(np.concatenate([s[0].ravel() for s in (sA, sB, mA, mB, s6)]))
 
     if get_CT:
         if cls is None:
@@ -1533,16 +1540,17 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
 
     if get_BB:
         #Bispectra where one leg of a triangle has the field of a leg from the other one, for the triplets of a sample
-        cache = {}
-        def b_ell(n, samp, f):
-            key = (n,) + tuple((id(t), id(p)) for t, p in f)
-            if key not in cache:
-                (t1, p1), (t2, p2), (t3, p3) = f
-                B = lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, p1, prof2 = p2, prof3 = p3,
-                                                              p_of_k_a = p_of_k_a, suppress_1h = suppress_1h,
-                                                              suppress_2h = suppress_2h, low_mem = True)
-                cache[key] = _limber_projection(cosmo, [t1, t2, t3], list(samp[0].T), B, chi, wchi)
-            return cache[key]
+        def integral(samp, f):
+            (t1, p1), (t2, p2), (t3, p3) = f
+            B = lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, p1, prof2 = p2, prof3 = p3,
+                                                          p_of_k_a = p_of_k_a, suppress_1h = suppress_1h,
+                                                          suppress_2h = suppress_2h, low_mem = True)
+            return [t1, t2, t3], list(samp[0].T), B
+
+        #Each distinct one is computed once
+        key   = lambda n, f : (n,) + tuple((id(t), id(p)) for t, p in f)
+        todo  = {key(n, f) : integral(s, f) for i, j in pairs for n, s, f in zip((0, 1), (sA, sB), swap(i, j))}
+        b_ell = dict(zip(todo, _limber_projections(cosmo, list(todo.values()), chi, wchi)))
 
         def project(samp, b, i, N):
             #Sum over the triplets of each bin, for every multipole of leg i
@@ -1552,16 +1560,16 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
         inv = diags(1 / (2 * np.arange(ells[-1] + 1) + 1))
         for i, j in pairs:
             fA, fB = swap(i, j)
-            HA, HB = project(sA, b_ell(0, sA, fA), i, shape[0]), project(sB, b_ell(1, sB, fB), j, shape[1])
+            HA, HB = project(sA, b_ell[key(0, fA)], i, shape[0]), project(sB, b_ell[key(1, fB)], j, shape[1])
             cov   += (HA @ inv @ HB.T).toarray()
 
     if get_CT or get_P6:
         #The multipoles of the samples as indices of ells
-        sA, sB, mA, mB = [(np.searchsorted(ells, s[0]),) + s[1:] for s in (sA, sB, mA, mB)]
+        sA, sB, mA, mB, s6 = [(np.searchsorted(ells, s[0]),) + s[1:] for s in (sA, sB, mA, mB, s6)]
 
         model = _BispectrumCovNG(cosmo, hmc, fields, ells, chi, wchi, p_of_k_a)
         if get_CT: cov += model.cov_CT(sA, sB, cls, shape) + model.cov_CT_mixed(mA, mB, cls, shape)
-        if get_P6: cov += model.cov_P6(sA, sB, shape)
+        if get_P6: cov += model.cov_P6(sA, s6, shape)
 
     if same: cov = (cov + cov.T) / 2
     return cov / fsky
