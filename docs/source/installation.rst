@@ -7,6 +7,12 @@ The package can be installed through PyPi,
 
     pip install BaryonForge
 
+With ``conda`` (version 26.9 or later), you can install it from PyPi `through the conda-pypi channel <https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/install-packages-from-pypi.html>`_, and get the dependencies from conda-forge:
+
+.. code-block:: bash
+
+    conda install --solver rattler -c conda-forge -c conda-pypi baryonforge
+
 You can also install directly from source, by running the following command:
 
 .. code-block:: bash
