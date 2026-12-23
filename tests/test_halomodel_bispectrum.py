@@ -21,7 +21,7 @@ Test index:
     test_low_mem_batches_match: checks low_mem = True (batches of triangles) gives the same result and shapes.
     test_large_scale_bias: checks the large-scale amplitude is 1 for matter and matches pyccl's I_1_1 for pressure.
     test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
-    test_bihalofit_matches_reference_code: checks the BiHalofit port and baryon ratio against the C reference (z = 0, 1).
+    test_bihalofit_matches_reference_code: checks the BiHalofit port against the C reference (z = 0, 1).
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
 """
 
@@ -92,9 +92,8 @@ def test_output_shapes_follow_pyccl_conventions(cosmo, hmc):
     total = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof)
     np.testing.assert_allclose(terms['1h'] + terms['2h'] + terms['3h'], total, rtol = 1e-12)
 
-    for name, ki in zip(['bispectrum_tree', 'bihalofit_bispectrum', 'bihalofit_baryon_ratio'], [k, k, k]):
-        f = getattr(bfg.utils, name)
-        assert f(cosmo, ki, ki, ki, [0.5, 1.0]).shape == (2, 3)
+    for f in [bfg.utils.bispectrum_tree, bfg.utils.bihalofit_bispectrum]:
+        assert f(cosmo, k, k, k, [0.5, 1.0]).shape == (2, 3)
         assert np.ndim(f(cosmo, 0.1, 0.1, 0.1, 1.0)) == 0
 
 
@@ -340,35 +339,30 @@ def test_smooth_transition(cosmo, hmc):
         bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof, smooth_transition = alph, get_3h = False)
 
 
-#Reference output of bihalofit.c at z = 0, in h-units: k1, k2, k3 [h/Mpc], B [(Mpc/h)^6], baryon ratio
+#Reference output of bihalofit.c at z = 0, in h-units: k1, k2, k3 [h/Mpc], B [(Mpc/h)^6]
 BIHALOFIT_REF = np.array([
-    [1.0000000000e-02, 1.0000000000e-02, 1.0000000000e-02, 6.6393583919e+08, 9.9999955435e-01],
-    [3.1656885093e-01, 3.1656885093e-01, 3.1656885093e-01, 6.3654929824e+06, 1.0005681163e+00],
-    [1.0021583738e+01, 1.0021583738e+01, 1.0021583738e+01, 1.0242623604e+03, 8.7894661695e-01],
-    [2.7695914903e-01, 2.7695914903e-01, 2.0000000000e-02, 6.7806870521e+07, 1.0000963710e+00],
-    [8.4978124098e+00, 8.4978124098e+00, 2.0000000000e-02, 4.3053928578e+05, 9.3651219906e-01],
-    [6.5183634487e-01, 3.2591817243e-01, 3.2591820503e-01, 6.6852656372e+06, 1.0034095813e+00],
-    [1.1767734468e-01, 1.7651601702e-01, 2.3535468937e-01, 2.8165556132e+07, 9.9979297529e-01],
-    [8.4978124098e+00, 1.2746718615e+01, 1.6995624820e+01, 5.2815329263e+02, 8.5127719996e-01],
+    [1.0000000000e-02, 1.0000000000e-02, 1.0000000000e-02, 6.6393583919e+08],
+    [3.1656885093e-01, 3.1656885093e-01, 3.1656885093e-01, 6.3654929824e+06],
+    [1.0021583738e+01, 1.0021583738e+01, 1.0021583738e+01, 1.0242623604e+03],
+    [2.7695914903e-01, 2.7695914903e-01, 2.0000000000e-02, 6.7806870521e+07],
+    [8.4978124098e+00, 8.4978124098e+00, 2.0000000000e-02, 4.3053928578e+05],
+    [6.5183634487e-01, 3.2591817243e-01, 3.2591820503e-01, 6.6852656372e+06],
+    [1.1767734468e-01, 1.7651601702e-01, 2.3535468937e-01, 2.8165556132e+07],
+    [8.4978124098e+00, 1.2746718615e+01, 1.6995624820e+01, 5.2815329263e+02],
 ])
 
 
 #Same triangles at z = 1. The reference code's growth factor ignores radiation, which CCL includes (~0.1% in D).
 BIHALOFIT_REF_Z1 = np.array([9.4084976912e+07, 3.9107639703e+05, 6.9974262466e+01, 7.4694159345e+06,
                              4.3280285035e+04, 5.6030559401e+05, 3.3756432178e+06, 3.3852456524e+01])
-BIHALOFIT_RB_Z1  = np.array([1.0000000208e+00, 9.9981795877e-01, 7.8118852394e-01, 9.9992648152e-01,
-                             8.5983418988e-01, 9.9922833191e-01, 9.9997540315e-01, 7.9093987143e-01])
 
 
 def test_bihalofit_matches_reference_code(cosmo):
     h = cosmo['h']
     k1, k2, k3 = BIHALOFIT_REF[:, :3].T * h
-    B  = bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, [0.5, 1.0]) * h**6
-    Rb = bfg.utils.bihalofit_baryon_ratio(cosmo, k1, k2, k3, [0.5, 1.0])
-    np.testing.assert_allclose(B[1],  BIHALOFIT_REF[:, 3], rtol = 1e-3)
-    np.testing.assert_allclose(Rb[1], BIHALOFIT_REF[:, 4], rtol = 1e-8)
-    np.testing.assert_allclose(B[0],  BIHALOFIT_REF_Z1, rtol = 2e-3)
-    np.testing.assert_allclose(Rb[0], BIHALOFIT_RB_Z1, rtol = 1e-8)
+    B = bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, [0.5, 1.0]) * h**6
+    np.testing.assert_allclose(B[1], BIHALOFIT_REF[:, 3], rtol = 1e-3)
+    np.testing.assert_allclose(B[0], BIHALOFIT_REF_Z1, rtol = 2e-3)
 
     #Beyond z = 10 the reference code returns the tree-level bispectrum
     np.testing.assert_allclose(bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, 0.05),

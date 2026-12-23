@@ -6,7 +6,7 @@ from pyccl.halos.halo_model import HMCalculator
 from pyccl import unlock_instance
 
 __all__ = ['FlexibleHMCalculator', 'HaloBias2Lazeyras16', 'bispectrum_tree', 'halomod_bispectrum', 'halomod_large_scale_bias',
-           'bihalofit_bispectrum', 'bihalofit_baryon_ratio']
+           'bihalofit_bispectrum']
 
 class FlexibleHMCalculator(HMCalculator):
 
@@ -588,58 +588,5 @@ def bihalofit_bispectrum(cosmo, k1, k2, k3, a):
         BS3h = BS3h * np.prod(1 / (1 + en * q), axis = 0)
 
         out[ia] = (BS1h + BS3h) / h**6                  #(Mpc/h)^6 -> Mpc^6
-
-    return _squeeze_output(out, a, k1, k2, k3)
-
-
-def bihalofit_baryon_ratio(cosmo, k1, k2, k3, a):
-
-    """Ratio of the matter bispectrum with baryons to that without, from the
-    fitting formula (Eq. C1) of Takahashi et al. (2020, arXiv:1911.07886),
-    calibrated on IllustrisTNG for :math:`z = 0-5`. It returns 1 for :math:`z > 5`.
-
-    Parameters
-    ----------
-    cosmo : :class:`~pyccl.cosmology.Cosmology`
-        a Cosmology object (only :math:`h` is used, to convert wavenumbers).
-    k1, k2, k3 : float or array_like
-        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`, one entry per triangle.
-    a : float or array_like
-        scale factor(s).
-
-    Returns
-    -------
-    R : float or ndarray
-        the bispectrum ratio, with shape ``(N_a, N_triangles)``.
-        Scalar inputs squeeze the corresponding dimension.
-    """
-
-    K1, K2, K3 = _check_triangles(k1, k2, k3)
-    a_use = np.atleast_1d(a).astype(float)
-    k     = np.stack([K1, K2, K3]) / cosmo['h']   #[h/Mpc]
-    x     = np.log10(k)
-
-    out = np.ones([a_use.size, K1.size])
-    for ia, aa in enumerate(a_use):
-
-        if aa < 1/6: continue
-
-        A0     = 0.068 * (aa - 0.5)**0.47 if aa > 0.5 else 0
-        mu0    = 0.018 * aa + 0.837 * aa**2
-        sigma0 = 0.881 * mu0
-        alpha0 = 2.346
-
-        A1     = 1.052 * (aa - 0.2)**1.41 if aa > 0.2 else 0
-        mu1    = np.abs(0.172 + 3.048 * aa - 0.675 * aa**2)
-        sigma1 = (0.494 - 0.039 * aa) * mu1
-
-        ks     = 29.90 - 38.73 * aa + 24.30 * aa**2
-        alpha2 = 2.25
-        beta2  = 0.563 / ((aa / 0.060)**0.02 + 1) / alpha2
-
-        Rb = (A0 * np.exp(-(np.abs(x - mu0) / sigma0)**alpha0)
-              - A1 * np.exp(-(np.abs(x - mu1) / sigma1)**2)
-              + (1 + (k / ks)**alpha2)**beta2)
-        out[ia] = np.prod(Rb, axis = 0)
 
     return _squeeze_output(out, a, k1, k2, k3)

@@ -649,7 +649,7 @@ class _FKEMBispectrum(object):
 
 def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_k_a, *,
                        chi_min = None, chi_max = None, n_chi = 256,
-                       l_limber = -1, limber_max_error = 0.01, non_limber_integration_method = 'FKEM',
+                       l_limber = -1, limber_max_error = 0.01,
                        p_of_k_a_lin = 'linear', b_lin = None, fkem_chi_min = 1, fkem_Nchi = 2**14,
                        return_meta = False):
 
@@ -739,8 +739,6 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         the fractional size of the non-Limber correction below which ``l_limber = 'auto'`` stops. The correction usually
         decreases with the smallest multipole, but it also depends on the others, so this is not a strict bound on the
         error of the triangles that are not corrected.
-    non_limber_integration_method : str
-        method for the non-Limber correction. Currently only ``'FKEM'`` (see above).
     p_of_k_a_lin : str or :class:`~pyccl.pk2d.Pk2D`
         linear power spectrum for the non-Limber correction, used at :math:`a = 1` and scaled with the
         linear growth factor. Default is ``'linear'``.
@@ -782,8 +780,6 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
             raise ValueError(f"l_limber must be a number or 'auto', not '{l_limber}'.")
     elif not isinstance(l_limber, numbers.Real):
         raise ValueError(f"l_limber must be a number or 'auto', not {l_limber!r}.")
-    if (non_limber_integration_method != 'FKEM') and (l_limber == 'auto' or l_limber > 0):
-        raise ValueError("non_limber_integration_method must be 'FKEM'.")
 
     if (b_lin is None) or callable(b_lin):
         b_lin = [b_lin] * 3
