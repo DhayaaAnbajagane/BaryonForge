@@ -59,19 +59,24 @@ class FlexibleHMCalculator(HMCalculator):
                          mass_def  = mass_def,
                          log10M_min = log10M_min, log10M_max = log10M_max, nM = nM,
                          integration_method_M = integration_method_M)
+        self._mtot = None
 
     @unlock_instance(mutate=False)
     def _get_mass_function(self, cosmo, a, rho0):
-        # Compute the mass function at this cosmo and a.
+        # Compute the mass function at this cosmo and a. M_tot is always recomputed, as it
+        # also changes with the parameters of the profile (e.g. through set_parameter).
+        mtot = self.halo_m_to_mtot(cosmo, self._mass, a)
         if (a != self._a_mf or cosmo != self._cosmo_mf
-                or rho0 != getattr(self, '_rho0_mf', None)):
+                or rho0 != getattr(self, '_rho0_mf', None)
+                or not np.array_equal(mtot, self._mtot)):
             self._mf = self.mass_function(cosmo, self._mass, a)
-            self._mtot  = self.halo_m_to_mtot(cosmo, self._mass, a)
+            self._mtot  = mtot
             self._mtot0 = self._mtot[0]
             integ = self._integrator(self._mf*self._mtot, self._lmass)
             self._mf0 = (rho0 - integ) / self._mtot0
             self._cosmo_mf, self._a_mf = cosmo, a  # cache
             self._rho0_mf = rho0
+            self._cosmo_bf, self._a_bf = None, None  # the bias counterterm uses M_tot too
 
     @unlock_instance(mutate=False)
     def _get_halo_bias(self, cosmo, a, rho0):

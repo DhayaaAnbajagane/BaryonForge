@@ -12,6 +12,7 @@ Test index:
     test_angular_bispectrum_matches_angular_cl: checks the Limber conventions against pyccl's angular_cl.
     test_green_function_matches_quadrature: checks the radial Green's function used for der_bessel = -1 legs.
     test_exact_tree_matches_independent_derivation: checks the exact tree-level projection at low multipoles.
+    test_exact_tree_matches_bessel_integrals: checks the same for lensing, galaxy and tSZ legs with direct Bessel integrals.
     test_exact_tree_tends_to_limber: checks the non-Limber correction is large at low ell and vanishes at high ell.
     test_angular_bispectrum_non_limber: checks l_limber (numeric and 'auto'), symmetry and input checks.
     test_non_limber_large_scale_amplitudes: checks b_lin scales the correction leg by leg, as a rescaled kernel would.
@@ -33,6 +34,7 @@ import pytest
 import BaryonForge as bfg
 from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _angular_triplets
 from scipy.integrate import quad
+from scipy.special import spherical_jn
 from defaults import ccl_dict, bpar_S19
 
 
@@ -103,7 +105,8 @@ def test_angular_bispectrum_matches_angular_cl(cosmo):
 
     #Order of the triangles and scalar inputs. The default chi_min depends on the smallest ell, so fix it here.
     b = bfg.utils.angular_bispectrum(cosmo, WL, WL, X, ell, ell, ell, Bp, chi_min = 1)
-    np.testing.assert_allclose(bfg.utils.angular_bispectrum(cosmo, WL, WL, X, ell[::-1], ell[::-1], ell[::-1], Bp, chi_min = 1)[::-1], b, rtol = 1e-12)
+    b_rev = bfg.utils.angular_bispectrum(cosmo, WL, WL, X, ell[::-1], ell[::-1], ell[::-1], Bp, chi_min = 1)
+    np.testing.assert_allclose(b_rev[::-1], b, rtol = 1e-12)
     bs = bfg.utils.angular_bispectrum(cosmo, WL, WL, X, 100., 100., 100., Bp, chi_min = 1)
     assert np.ndim(bs) == 0
     np.testing.assert_allclose(bs, b[1], rtol = 1e-7)
@@ -177,6 +180,37 @@ def test_exact_tree_matches_independent_derivation(cosmo):
                   + 3/14 * K1 * (Fa[-2] * Fb[0] + Fa[0] * Fb[-2]) + 1/7 * K2 * Fa[-2] * Fb[-2])
             ref = ref + np.trapz((x**3 * I)[m], dx = f.dln)
         np.testing.assert_allclose(f.exact(trs, list(ells)), ref, rtol = 1e-3)
+
+
+def test_exact_tree_matches_bessel_integrals(cosmo):
+    #Same expansion of F_2, but every integral is a direct sum over k and chi with j_l(k chi) from scipy. The lensing
+    #kernels multiply j_l / (k chi)^2. All kernels are cut smoothly at small chi (as in the code), where the sums do not converge.
+    WL, NC, tSZ = _wl_nc_tsz(cosmo)
+    chi = np.arange(1., 6500, 3)
+    a   = ccl.scale_factor_of_chi(cosmo, chi)
+    D   = ccl.growth_factor(cosmo, a)
+    k   = np.r_[np.geomspace(1e-5, 1e-3, 300)[:-1], np.arange(1e-3, 0.25, 2e-4)]
+    w   = np.gradient(k) * k**2 * 2 / np.pi
+    P   = ccl.linear_matter_power(cosmo, k, 1.0)
+    jl  = {l : spherical_jn(l, np.outer(k, chi)) for l in (2, 3, 5, 8)}
+
+    def leg(t, l):
+        cut = (chi / max(100, (l + 0.5) / 10))**4
+        W   = t.get_kernel(chi)[0] * t.get_transfer(-3., a)[0] * t.get_f_ell(np.array([l]))[0] * cut / (1 + cut)
+        j   = jl[l] / np.outer(k, chi)**2 if t.get_bessel_derivative()[0] == -1 else jl[l]
+        T1, T2 = [j @ (W * D**n) * 3 for n in (1, 2)]
+        return ({q : (w * k**q * P * T1) @ jl[l] for q in (-2, 0, 2)},
+                {q : (w * k**q * T2 * np.exp(-(k / 0.2)**8)) @ jl[l] for q in (0, 2, 4)})
+
+    for trs in [[WL, WL, WL], [NC, NC, WL], [tSZ, WL, WL]]:
+        f = _FKEMBispectrum(cosmo, trs, 'linear', 100, 2**14)
+        for ells in [(2, 2, 2), (2, 3, 5), (5, 5, 8)]:
+            L, ref = [leg(t, l) for t, l in zip(trs, ells)], 0
+            for i, j, c in [(1, 2, 0), (0, 2, 1), (0, 1, 2)]:
+                A, B, C = L[i][0], L[j][0], L[c][1]
+                ref += np.sum(3 * chi**2 * (C[0] * (5/7 * A[0] * B[0] - 5/14 * (A[2] * B[-2] + A[-2] * B[2]))
+                                            + 3/14 * C[2] * (A[-2] * B[0] + A[0] * B[-2]) + 1/7 * C[4] * A[-2] * B[-2]))
+            np.testing.assert_allclose(f.exact(trs, list(ells)), ref, rtol = 5e-3)
 
 
 def test_exact_tree_tends_to_limber(cosmo):
@@ -563,7 +597,8 @@ def test_covariance_with_baryonforge_profiles(cosmo):
 
     bins  = bfg.utils.triangle_bins([20, 40, 100], ordered = False, multipoles = True)
     G     = bfg.utils.angular_bispectrum_cov_G(cls, *bins, fsky = 0.3)
-    NG    = [bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, fsky = 0.3, max_triplets = 100, max_triplets_mixed = 30,
+    NG    = [bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, fsky = 0.3,
+                                                 max_triplets = 100, max_triplets_mixed = 30,
                                                  suppress_1h = lambda a : 0.03, suppress_2h = lambda a : 0.03,
                                                  **{f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}, **kw) for x in ('BB', 'CT', 'P6')]
     dB    = lambda k1, k2, k3, a : bfg.utils.halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, m, prof2 = m, prof3 = y)

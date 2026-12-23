@@ -20,6 +20,7 @@ Test index:
     test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
     test_low_mem_batches_match: checks low_mem = True (batches of triangles) gives the same result and shapes.
     test_large_scale_bias: checks the large-scale amplitude is 1 for matter and matches pyccl's I_1_1 for pressure.
+    test_calculator_follows_parameter_updates: checks a reused FlexibleHMCalculator after set_parameter on its profile.
     test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
     test_bihalofit_matches_reference_code: checks the BiHalofit port against the C reference (z = 0, 1).
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
@@ -308,12 +309,35 @@ def test_large_scale_bias(cosmo, hmc):
 
     #Steep matter profiles, for which CCL's FFTLog is inaccurate at very small wavenumbers
     par  = {**bpar_S25, 'r_steps' : 200}
-    DMB  = bfg.Profiles.Schneider25.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par) / ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    rho  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    DMB  = bfg.Profiles.Schneider25.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par) / rho
     DMB.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 1000)
     Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(bfg.Profiles.Schneider25.DarkMatter(**par), r_min = 1e-6, r_max = 1e2, N_int = 500)
     flex = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = ccl.halos.massdef.MassDef200c,
                                           log10M_min = 9, log10M_max = 16, nM = 48, halo_m_to_mtot = Mtot)
     np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, flex, a, DMB), 1, atol = 0.03)
+
+
+def test_calculator_follows_parameter_updates(cosmo):
+    #M_tot depends on the profile parameters, so its counterterms must not be reused after an update at the same a
+    def setup(epsilon):
+        DM   = bfg.Profiles.Schneider19.DarkMatter(**{**bpar_S19, 'epsilon' : epsilon}, r_steps = 200)
+        Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(DM, r_min = 1e-6, r_max = 1e2, N_int = 200)
+        DM.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 200)
+        flex = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = ccl.halos.massdef.MassDef200c,
+                                              log10M_min = 9, log10M_max = 16, nM = 32, halo_m_to_mtot = Mtot)
+        return DM, flex
+
+    rho = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
+    k   = np.array([0.01, 0.1, 1.0])
+    B   = lambda DM, flex : bfg.utils.halomod_bispectrum(cosmo, flex, k, k, k, 1.0, DM / rho)
+
+    DM, flex = setup(4)
+    old      = B(DM, flex)
+    DM.set_parameter('epsilon', 2.5)
+    new      = B(DM, flex)
+    np.testing.assert_allclose(new, B(*setup(2.5)), rtol = 1e-10)
+    assert np.abs(old / new - 1).max() > 0.01
 
 
 def test_smooth_transition(cosmo, hmc):

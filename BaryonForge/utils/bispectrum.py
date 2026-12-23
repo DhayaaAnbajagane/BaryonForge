@@ -1432,7 +1432,9 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
     cosmo : :class:`~pyccl.cosmology.Cosmology`
         a Cosmology object.
     hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
-        a halo model calculator (e.g. :class:`~BaryonForge.utils.halomodel.FlexibleHMCalculator`).
+        a halo model calculator (e.g. :class:`~BaryonForge.utils.halomodel.FlexibleHMCalculator`). A large part of
+        the covariance of bispectra with tSZ legs comes from the most massive halos, including some too rare to be in the
+        survey. It therefore depends on ``log10M_max``, which should reflect any masking of clusters.
     tracers : :class:`~pyccl.tracers.Tracer` or list
         the tracers of the three legs of the first bispectrum, or a single one for all legs.
     profs : :class:`~pyccl.halos.profiles.profile_base.HaloProfile` or list
@@ -1470,13 +1472,15 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
         the trispectrum of CMB lensing, so ``chi_max`` is needed to exclude redshifts where the halo model is not valid.
     n_chi : int
         number of samples across the kernel of each contribution to the tracers, see :func:`angular_bispectrum`. Default is
-        64, which is accurate to about 1% for the variances of lensing and tSZ bispectra (4% for all of the elements).
+        64, which is accurate to about 1% for the variances of lensing bispectra, 1-3% for those with tSZ, and 4% for all of
+        the elements.
     max_triplets : int or None
         bins with more triplets than this are represented by ``max_triplets`` random ones, drawn with probability
         proportional to their number of modes. The result is exact for bins with fewer triplets (e.g. for individual
-        triplets of multipoles). If ``None``, all triplets are used. In ``get_BB`` and ``get_CT``, the random triplets of the
-        two bispectra are independent, so the covariance between two different bispectra is the transpose of the one with the
-        two exchanged only up to the noise of the sampling. For a joint data vector of several bispectra, use the same bins and
+        triplets of multipoles). If ``None``, all triplets are used. For wide bins, the default
+        values give a sampling noise of about 5% in the total variance, and up to 10-15% in ``get_CT`` alone. In ``get_BB``
+        and ``get_CT``, the random triplets of the two bispectra are independent, so the covariance between two different
+        bispectra is the transpose of the one with the two exchanged only up to the noise of the sampling. For a joint data vector of several bispectra, use the same bins and
         seed for all of them, compute each pair once (and use its transpose), and check that the total covariance is positive
         definite, otherwise increase ``max_triplets`` and ``max_triplets_mixed``.
     max_triplets_mixed : int or None
@@ -1727,7 +1731,9 @@ def angular_bispectrum_cov_SSC(cosmo, tracers, l1_bins, l2_bins, l3_bins, db_of_
     sigma2_B : tuple of arrays or None
         ``(a, sigma2_B(a))``, the variance of the projected density in the footprint as a function of the scale factor (in
         increasing order), e.g. from :func:`pyccl.covariances.sigma2_B_from_mask`. If ``None``, a circular footprint with a sky
-        fraction ``fsky`` is assumed (:func:`pyccl.covariances.sigma2_B_disc`).
+        fraction ``fsky`` is assumed (:func:`pyccl.covariances.sigma2_B_disc`). It varies quickly near :math:`a = 1`, so for
+        low-redshift tracers such as tSZ use a fine grid (e.g. ``a_arr = np.linspace(0.15, 1, 300)``) and not the default
+        ``a_arr`` of pyccl, for which the errors exceed 20% at :math:`\\ell < 50`.
     fsky : float
         sky fraction. Only used if ``sigma2_B`` is ``None``. Default is 1.
     chi_min, chi_max : float or None
