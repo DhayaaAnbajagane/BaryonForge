@@ -5,7 +5,7 @@ import numpy as np
 import pyccl as ccl
 from scipy.fft import fht
 from scipy.signal import lfilter
-from scipy.integrate import simpson
+from scipy.integrate import simpson, trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix, diags
 from scipy.special import gammaln
@@ -218,9 +218,9 @@ def bin_averaged_bispectrum(b_of_k, k1_bins, k2_bins, k3_bins, *, method = 'cont
       drawn uniformly (with replacement) from all closed triangles in the bin, so it converges to
       the exact discrete average. This matters for bins with few modes, e.g. near the fundamental
       mode. The :math:`\\mathbf{q} = 0` mode is excluded, and the bins should be below the Nyquist
-      frequency of the estimator's grid. The memory
-      and time of the sampler grow as :math:`(k_{\\rm hi}/k_f)^2`, and the two methods agree
-      once the bins contain many modes, so use ``'continuum'`` on small scales.
+      frequency of the estimator's grid. The memory and time of the sampler grow as
+      :math:`(k_{\\rm hi}/k_f)^2`, and the two methods agree once the bins contain many modes,
+      so use ``'continuum'`` on small scales.
 
     Parameters
     ----------
@@ -633,7 +633,7 @@ class _FKEMBispectrum(object):
             R  = (10/7 * Fa[(la, 0)] * Fb[(lb, 0)]
                   - 5/7 * (self._gamma(Fa, la, 0, Fb, lb, -2, lc) + self._gamma(Fa, la, -2, Fb, lb, 0, lc))
                   + 2/7 * self._Lgamma(Fa, la, -2, Fb, lb, -2, lc))
-            out = out + np.trapz(x**3 * uc * R, dx = self.dln)
+            out = out + trapezoid(x**3 * uc * R, dx = self.dln)
         return out
 
 
@@ -644,7 +644,7 @@ class _FKEMBispectrum(object):
         k  = [(l + 0.5) / x for l in ells]
         P  = [self.pk2d(kk, 1.0) * D2 for kk in k]
         W  = [self.leg(t, l, b)['W'] for t, l, b in zip(tracers, ells, b_lin)]
-        return np.trapz(W[0] * W[1] * W[2] * _Btree(*k, *P) / x**3, dx = self.dln)
+        return trapezoid(W[0] * W[1] * W[2] * _Btree(*k, *P) / x**3, dx = self.dln)
 
 
 def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_k_a, *,
@@ -1477,12 +1477,12 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
     max_triplets : int or None
         bins with more triplets than this are represented by ``max_triplets`` random ones, drawn with probability
         proportional to their number of modes. The result is exact for bins with fewer triplets (e.g. for individual
-        triplets of multipoles). If ``None``, all triplets are used. For wide bins, the default
-        values give a sampling noise of about 5% in the total variance, and up to 10-15% in ``get_CT`` alone. In ``get_BB``
-        and ``get_CT``, the random triplets of the two bispectra are independent, so the covariance between two different
-        bispectra is the transpose of the one with the two exchanged only up to the noise of the sampling. For a joint data vector of several bispectra, use the same bins and
-        seed for all of them, compute each pair once (and use its transpose), and check that the total covariance is positive
-        definite, otherwise increase ``max_triplets`` and ``max_triplets_mixed``.
+        triplets of multipoles). If ``None``, all triplets are used. For wide bins, the default values give a sampling noise of
+        about 5% in the total variance, and up to 10-15% in ``get_CT`` alone. In ``get_BB`` and ``get_CT``, the random
+        triplets of the two bispectra are independent, so the covariance between two different bispectra is the transpose of
+        the one with the two exchanged only up to the noise of the sampling. For a joint data vector of several bispectra, use
+        the same bins and seed for all of them, compute each pair once (and use its transpose), and check that the total
+        covariance is positive definite, otherwise increase ``max_triplets`` and ``max_triplets_mixed``.
     max_triplets_mixed : int or None
         same as ``max_triplets``, for the terms of ``get_CT`` that depend on the relative orientation of the two triangles
         (4-halo, and 2-halo with a leg of each triangle in each halo). These need every pair of triplets with a common

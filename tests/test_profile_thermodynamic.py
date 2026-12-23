@@ -14,6 +14,7 @@ Test index:
 import numpy as np
 import pyccl as ccl
 import pytest
+from scipy.integrate import trapezoid
 
 import BaryonForge as bfg
 
@@ -172,5 +173,5 @@ def test_schneider25_pressure_of_rare_halos():
     r = np.geomspace(1e-3, 20, 300)
     M = np.array([1e14, 1e15, 5e15])
     P = pressure.real(cosmo, r, M, 1 / 3)
-    Y = np.trapz(4 * np.pi * r**3 * P, np.log(r), axis=-1) / M ** (5 / 3)
+    Y = trapezoid(4 * np.pi * r**3 * P, np.log(r), axis=-1) / M ** (5 / 3)
     assert np.all((Y / Y[0] > 0.5) & (Y / Y[0] < 3))

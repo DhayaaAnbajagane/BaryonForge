@@ -33,7 +33,7 @@ import pytest
 
 import BaryonForge as bfg
 from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _angular_triplets
-from scipy.integrate import quad
+from scipy.integrate import quad, trapezoid
 from scipy.special import spherical_jn
 from defaults import ccl_dict, bpar_S19
 
@@ -178,7 +178,7 @@ def test_exact_tree_matches_independent_derivation(cosmo):
             K2 = mL(K1, ells[c])
             I  = (w * (5/7 * Fa[0] * Fb[0] - 5/14 * (Fa[2] * Fb[-2] + Fa[-2] * Fb[2]))
                   + 3/14 * K1 * (Fa[-2] * Fb[0] + Fa[0] * Fb[-2]) + 1/7 * K2 * Fa[-2] * Fb[-2])
-            ref = ref + np.trapz((x**3 * I)[m], dx = f.dln)
+            ref = ref + trapezoid((x**3 * I)[m], dx = f.dln)
         np.testing.assert_allclose(f.exact(trs, list(ells)), ref, rtol = 1e-3)
 
 
