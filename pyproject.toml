@@ -29,6 +29,7 @@ dependencies = [
   "numpy>=1.22,<3",
   "numba",
   "pyccl>=3.1.2",
+  "camb", #The default linear P(k) of pyccl needs it. The conda version of pyccl installs it, but the pip version does not
 ]
 dynamic = ["version"]
 

@@ -27,6 +27,7 @@ requirements:
     - setuptools-scm >=8
   run:
     - python >=${{ python_min }}
+    - camb
     - healpy
     - joblib
     - numba
