@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "setuptools-scm>=8", "wheel"]
+requires = ["setuptools>=77", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,11 +8,18 @@ description = "A pipeline for adding baryonic imprints and thermodynamic maps to
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Dhayaa Anbajagane", email = "dhayaa@uchicago.edu" }]
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["cosmology", "baryonification", "N-body simulations", "halo model", "Sunyaev-Zeldovich"]
 classifiers = [
-  "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: MIT License",
+  "Intended Audience :: Science/Research",
   "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Astronomy",
 ]
 dependencies = [
   "joblib",
@@ -22,20 +29,20 @@ dependencies = [
   "numpy>=1.22,<3",
   "numba",
   "pyccl>=3.1.2",
+  "camb", #The default linear P(k) of pyccl needs it. The conda version of pyccl installs it, but the pip version does not
 ]
 dynamic = ["version"]
 
 [project.urls]
 Homepage = "https://github.com/DhayaaAnbajagane/BaryonForge"
 Repository = "https://github.com/DhayaaAnbajagane/BaryonForge"
-
-[project.scripts]
-# example: baryonforge = "BaryonForge.cli:main"
+Documentation = "https://baryonforge.readthedocs.io/en/latest"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["BaryonForge*"]
 
 [tool.setuptools_scm]
-write_to = "BaryonForge/_version.py"
-git_describe_command = "git describe --dirty --tags --long --match *[0-9]*"
+#The version comes from the git tag of a release, eg. v2.0.0. Other tags are ignored
+version_file = "BaryonForge/_version.py"
+git_describe_command = "git describe --dirty --tags --long --match v[0-9]*"

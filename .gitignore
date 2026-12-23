@@ -1,2 +1,6 @@
 __pycache__/
 logs/
+BaryonForge/_version.py
+build/
+dist/
+*.egg-info/
