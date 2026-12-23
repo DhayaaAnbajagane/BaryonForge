@@ -33,7 +33,8 @@ def triangle_bins(edges, ordered = True, multipoles = False):
     For multipoles, a triplet of bins is kept if it contains a closed triangle of integer multipoles
     with an even sum (otherwise the full-sky bispectrum vanishes).
     The output can be passed as the ``k1_bins, k2_bins, k3_bins`` of :func:`bin_averaged_bispectrum` or the
-    ``l1_bins, l2_bins, l3_bins`` of :func:`bin_averaged_angular_bispectrum` and :func:`angular_bispectrum_cov_G`.
+    ``l1_bins, l2_bins, l3_bins`` of :func:`bin_averaged_angular_bispectrum` and of the covariances
+    (:func:`angular_bispectrum_cov_G`, :func:`angular_bispectrum_cov_NG` and :func:`angular_bispectrum_cov_SSC`).
 
     Parameters
     ----------
@@ -955,7 +956,8 @@ def _tree_trispectrum_kernels(kx, ky):
     for p, r in pairs:
         #F_2(-k_c, q) with q = k_c + k_e, for each vector c of a pair and the other one, e
         f = {c : F2(-(D[(c, c)] + D[(c, e)]), D[(c, c)], q2[(c, e)]) for c, e in (p, p[::-1], r, r[::-1])}
-        K2.append((np.sqrt(np.where(zero[p], 0.0, q2[p])), {(c, d) : np.where(zero[p], 0.0, 4 * f[c] * f[d]) for c in p for d in r}))
+        K2.append((np.sqrt(np.where(zero[p], 0.0, q2[p])),
+                   {(c, d) : np.where(zero[p], 0.0, 4 * f[c] * f[d]) for c in p for d in r}))
 
     K3 = []
     for n in range(4):
@@ -984,8 +986,8 @@ class _BispectrumCovNG(object):
     ells   : sorted multipoles at which the profiles are needed.
     """
 
-    #The angular grid for the average over the orientation of the triangles, and number of multipole groups, in the
-    #six-point term where the halos share a pair with one leg from each triangle
+    #The angular grid for the average over the orientation of the triangles, and the maximum number of multipole groups, in
+    #the six-point terms where two halos both host legs of the two triangles
     N_PHI, N_GROUP = 129, 128
 
     #Approximate number of elements in the internal arrays
@@ -1200,8 +1202,8 @@ class _BispectrumCovNG(object):
             cov   += pre * (UA * wf) @ UB.T
 
             #Average of P(|l + l'|/chi) over the angle between the legs
-            y  = np.log(np.maximum(q, 1e-10) / self.chi[j])
-            Pb = np.tensordot(dphi, np.interp(y, self.lnk, self.Pk[j]), axes = 1)
+            lnq = np.log(np.maximum(q, 1e-10) / self.chi[j])
+            Pb  = np.tensordot(dphi, np.interp(lnq, self.lnk, self.Pk[j]), axes = 1)
             for x, y in itertools.product(range(3), range(3)):
                 LA, LB = self.leg[x][j][rep] * wb, self.leg[3 + y][j][rep] * wb
 
@@ -1306,9 +1308,9 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
     - the 2-halo term with one triangle in each halo. The halos are only connected by a large-scale mode, so this is part of
       the super-sample covariance.
     - the 3-halo terms other than those in the square of :math:`\\tilde{U}` (which are approximate). For the matter field and
-      the wide bins of the comparison below, they would add up to :math:`\\sim 2\\%` to the variance on average, or
-      :math:`\\sim 5\\%` with second-order halo bias, and the most at :math:`\\ell \\sim 150-225`. With second-order bias the
-      covariance is no longer positive definite, unless the terms with more halos are also added.
+      the wide bins of the comparison below, they would add at most :math:`\\sim 2\\%` to the variance on average, or
+      :math:`\\sim 5\\%` with second-order halo bias. The effect is largest for triangles with a largest multipole of about
+      150 to 300. With second-order bias, adding them also makes the covariance not positive definite.
     - the terms with four or more halos that are not in the square. Their size has not been computed.
 
     This model was compared to the covariance measured in 2700 simulations of the matter field, for a wide shell at
@@ -1357,7 +1359,11 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
     max_triplets : int or None
         bins with more triplets than this are represented by ``max_triplets`` random ones, drawn with probability
         proportional to their number of modes. The result is exact for bins with fewer triplets (e.g. for individual
-        triplets of multipoles). If ``None``, all triplets are used.
+        triplets of multipoles). If ``None``, all triplets are used. The random triplets of the two bispectra are
+        independent, so the covariance between two different bispectra is the transpose of the one with the two exchanged
+        only up to the noise of the sampling. For a joint data vector of several bispectra, compute each pair once (and use
+        its transpose), and check that the total covariance is positive definite, otherwise increase ``max_triplets`` and
+        ``max_triplets_mixed``.
     max_triplets_mixed : int or None
         same as ``max_triplets``, for the terms of ``get_CT`` that depend on the relative orientation of the two triangles
         (4-halo, and 2-halo with a leg of each triangle in each halo). These need every pair of triplets with a common
@@ -1465,8 +1471,9 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
     ``is_number_counts`` is ``True``), its overdensity is relative to the mean in the survey, and
     :math:`-b_i B` is added for each of these legs, where :math:`b_i` is its large-scale bias.
 
-    Compared to simulations of the matter field at :math:`z < 0.2`, this response is typically 5-15% too low without the
-    second-order bias, and 5-20% too high with it.
+    This response was compared to simulations of the matter field at :math:`z < 0.2` and :math:`\\ell \\geq 67`. For a wide shell, it
+    is 1-14% too low without the second-order bias, and 5-16% too high with it. For a thinner shell, it is between 1% too low
+    and 16% too high without it, and 19-36% too high with it.
 
     Parameters
     ----------
@@ -1617,7 +1624,8 @@ def angular_bispectrum_cov_SSC(cosmo, tracers, l1_bins, l2_bins, l3_bins, db_of_
     else:
         a_B, s2B = [np.asarray(x, dtype = float) for x in sigma2_B]
         if (a_B.ndim != 1) or (a_B.shape != s2B.shape) or np.any(np.diff(a_B) <= 0) or np.any(s2B <= 0):
-            raise ValueError("sigma2_B must be a tuple of two 1D arrays (a, sigma2_B(a)), with increasing a and positive sigma2_B.")
+            raise ValueError("sigma2_B must be a tuple of two 1D arrays (a, sigma2_B(a)), with increasing a and positive "
+                             "sigma2_B.")
         if (a.min() < a_B[0] * (1 - 1e-6)) or (a.max() > a_B[-1] * (1 + 1e-6)):
             raise ValueError(f"sigma2_B must cover the range of the Limber integral, a = {a.min():.4f} - {a.max():.4f}.")
         s2B = np.exp(CubicSpline(a_B, np.log(s2B))(a))
