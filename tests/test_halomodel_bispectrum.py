@@ -26,6 +26,7 @@ Test index:
     test_bihalofit_approaches_tree_level: checks BiHalofit is close to tree level on large scales.
 """
 
+import itertools
 import numpy as np
 import pyccl as ccl
 import pytest
@@ -298,6 +299,20 @@ def test_low_mem_batches_match(cosmo, hmc, monkeypatch):
     assert np.shape(bfg.utils.halomod_bispectrum(cosmo, hmc, 0.1, 0.1, 0.1, 1.0, prof)) == ()
     dBlm = bfg.utils.halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, halo_bias_2 = kw['halo_bias_2'])
     np.testing.assert_allclose(dBlm, dB, rtol = 1e-12)
+
+    #Wavenumbers beyond the anchors, for a profile that uses CCL's FFTLog, whose grid depends on their range
+    k    = np.geomspace(1e-6, 1e3, 60)
+    fft  = ccl.halos.HaloProfileNFW(mass_def = prof.mass_def, concentration = prof.concentration, fourier_analytic = False)
+    for f in (bfg.utils.halomod_bispectrum, bfg.utils.halomod_bispectrum_response):
+        Bk = f(cosmo, hmc, k, k, k, 1.0, fft)
+        with monkeypatch.context() as mp:
+            mp.setattr(bfg.utils.halomodel, '_LOW_MEM_SIZE', 10**8)
+            np.testing.assert_allclose(Bk, f(cosmo, hmc, k, k, k, 1.0, fft), rtol = 1e-12)
+
+    #Many triangles with a few different wavenumbers: these are only split in the mass integrals
+    q    = np.array(list(itertools.product(np.linspace(1, 2, 6), repeat = 3))).T
+    B    = bfg.utils.halomod_bispectrum(cosmo, hmc, *q, 1.0, prof)
+    np.testing.assert_allclose([bfg.utils.halomod_bispectrum(cosmo, hmc, *t, 1.0, prof) for t in q.T[::25]], B[::25], rtol = 1e-10)
 
 
 def test_large_scale_bias(cosmo, hmc):

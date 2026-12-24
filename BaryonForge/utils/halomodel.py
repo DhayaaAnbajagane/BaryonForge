@@ -126,13 +126,16 @@ _K_ANCHORS = np.array([1e-4, 1e2])
 _LOW_MEM_SIZE = 4_000_000
 
 
-def _batches(hmc, n_tri, n_k):
-    #Slices of the triangles, so that the Fourier profiles are not evaluated for too many wavenumbers at once. There is a
-    #single one if there are few different wavenumbers, whatever the number of triangles.
+def _in_batches(f, hmc, K):
+    #f(K), with shape (N_a, N_triangles), in batches of triangles so that the Fourier profiles are not evaluated for too many
+    #wavenumbers at once. There is a single batch if there are few different wavenumbers, whatever the number of triangles.
     n = max(1, _LOW_MEM_SIZE // hmc._mass.size)
-    if n_k <= n: return [slice(0, n_tri)]
+    if np.unique(K).size <= n: return f(K)
     n = max(1, n // 3) #Each triangle has up to three new wavenumbers
-    return [slice(i, i + n) for i in range(0, max(n_tri, 1), n)]
+    #Every batch also has two triangles with the smallest and largest wavenumbers, so that all of them use the same grid in
+    #CCL's FFTLog, and the result does not depend on the size of the batches
+    ends = [np.min(K), np.max(K)]
+    return np.concatenate([f([np.r_[k[i:i + n], ends] for k in K])[:, :-2] for i in range(0, K[0].size, n)], axis = 1)
 
 
 def _integrate_legs(integrate, u, inv):
@@ -288,7 +291,7 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     is inaccurate if only a narrow range of (low) wavenumbers is requested. So the Fourier
     profiles are always evaluated with two extra anchor wavenumbers, ``1e-4`` and ``1e2``
     (in 1/Mpc), which makes the result for a given triangle independent of the other triangles
-    in the call. Profiles should still use wide FFTLog padding (e.g. ``padding_lo_fftlog = 1e-8``,
+    in the call, if all wavenumbers are between the anchors. Profiles should still use wide FFTLog padding (e.g. ``padding_lo_fftlog = 1e-8``,
     ``padding_hi_fftlog = 1e8``, as in the power spectrum examples). The bispectrum is cubic in the
     profiles, so it is three times more sensitive than the power spectrum to the FFTLog accuracy of
     :math:`u(k|M)`. CCL's FFTLog overestimates the profiles by a constant fraction of roughly
@@ -352,8 +355,9 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
         if ``True`` (default), the triangles are processed in batches if they have many different
         wavenumbers (more than about :math:`4 \\times 10^6 / N_M`), e.g. when bin-averaging. This limits
         the memory to about 0.5 GB. The result is identical, but the Fourier profiles are recomputed for
-        each batch, so ``False`` can be faster if they are slow and memory is not a concern. A :class:`~BaryonForge.utils.Cache.CachedProfile`
-        keeps up to ``maxsize`` batches, so reduce ``maxsize`` if memory is a concern.
+        each batch, so ``False`` can be faster if they are slow and memory is not a concern. A
+        :class:`~BaryonForge.utils.Cache.CachedProfile` also keeps the profiles of its last ``maxsize``
+        (64 by default) batches, of about 30 MB each, so use a small ``maxsize`` in this case.
 
     Returns
     -------
@@ -370,19 +374,13 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     K1, K2, K3 = _check_triangles(k1, k2, k3)
     a_use = np.atleast_1d(a).astype(float)
 
-    k_unique, inv = np.unique(np.concatenate([K1, K2, K3, _K_ANCHORS]), return_inverse = True)
-    inv     = np.ravel(inv)[:3 * K1.size].reshape(3, K1.size)
-    batches = _batches(hmc, K1.size, k_unique.size)
-    if low_mem and (len(batches) > 1):
-        #Every batch includes the anchor wavenumbers, so the batches are
-        #independent and the result does not depend on the batch size.
+    if low_mem:
         kwargs = dict(prof2 = prof2, prof3 = prof3, p_of_k_a = p_of_k_a, halo_bias_2 = halo_bias_2,
                       get_1h = get_1h, get_2h = get_2h, get_3h = get_3h,
                       smooth_transition = smooth_transition, suppress_1h = suppress_1h,
                       suppress_2h = suppress_2h, extrap_pk = extrap_pk)
-        out    = [halomod_bispectrum(cosmo, hmc, K1[s], K2[s], K3[s], a_use, prof, low_mem = False, **kwargs)
-                  for s in batches]
-        return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
+        out    = _in_batches(lambda K : halomod_bispectrum(cosmo, hmc, *K, a_use, prof, low_mem = False, **kwargs), hmc, [K1, K2, K3])
+        return _squeeze_output(out, a, k1, k2, k3)
 
     if smooth_transition is not None:
         if not (get_1h and get_2h and get_3h):
@@ -403,6 +401,8 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     pk2d   = cosmo.parse_pk(p_of_k_a)
     extrap = cosmo if extrap_pk else None
 
+    k_unique, inv = np.unique(np.concatenate([K1, K2, K3, _K_ANCHORS]), return_inverse = True)
+    inv   = np.ravel(inv)[:3 * K1.size].reshape(3, K1.size)
     terms = {t : np.zeros([a_use.size, K1.size]) for t in ['1h', '2h', '3h']}
     for ia, aa in enumerate(a_use):
 

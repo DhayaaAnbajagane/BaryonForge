@@ -840,8 +840,9 @@ class CollisionlessMatter(SchneiderProfiles):
         dV    = 4 * np.pi * r_integral**3 * dlnr
 
         #The mass within the first radius, for a power-law density. It sets the slope of ln(M) at the edge of the grid, which
-        #is then extrapolated. If this mass is too small, the slope is very steep and the extrapolation can diverge.
-        M_0   = lambda rho : 4 * np.pi * r_integral[0]**3 * rho[:, [0]] / (3 + np.log(rho[:, [1]] / rho[:, [0]]) / dlnr)
+        #is then extrapolated. If this mass is too small, the slope is very steep and the extrapolation can diverge. The density
+        #is at most as steep as r^-2 (the center of the stars), since the stars are cut off within the first radius if it is large.
+        M_0   = lambda rho : 4 * np.pi * r_integral[0]**3 * rho[:, [0]] / np.maximum(3 + np.log(rho[:, [1]] / rho[:, [0]]) / dlnr, 1)
         M_i   = integrate.cumulative_simpson(dV * rho_i  , axis = -1, initial = 0) + M_0(rho_i)
         M_cga = integrate.cumulative_simpson(dV * rho_cga, axis = -1, initial = 0) + M_0(rho_cga)
         M_gas = integrate.cumulative_simpson(dV * rho_gas, axis = -1, initial = 0) + M_0(rho_gas)

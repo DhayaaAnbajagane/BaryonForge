@@ -654,9 +654,10 @@ def test_covariance_with_baryonforge_profiles(cosmo, monkeypatch):
     for C, ref in zip((G, *NG, SSC), saved):
         np.testing.assert_allclose([C[1, 1], C[-2, -2], C[1, -2]], ref, rtol = 5e-3)
 
-    #The profiles are computed for a few distances at a time if they take too much memory
+    #The distances, and the bins of the six-point terms, are split if the profiles take too much memory
     f = lambda : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, get_BB = False,
                                                      max_triplets = 20, max_triplets_mixed = 10, **kw)
     C = f()
     monkeypatch.setattr(_BispectrumCovNG, 'SIZE_LEGS', 1)
+    monkeypatch.setattr(_BispectrumCovNG, 'N_BINS', 3)
     np.testing.assert_allclose(f(), C, rtol = 1e-10)

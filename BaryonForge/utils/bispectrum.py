@@ -9,7 +9,7 @@ from scipy.signal import lfilter
 from scipy.integrate import simpson, trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix, diags
-from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _batches, _fourier_profiles,
+from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _in_batches, _fourier_profiles,
                         _integrate_legs, _integrator_b2, halomod_bispectrum, halomod_large_scale_bias)
 
 __all__ = ['triangle_bins', 'bin_averaged_bispectrum', 'angular_bispectrum',
@@ -72,7 +72,7 @@ def triangle_bins(edges, ordered = True, multipoles = False):
     for n in itertools.product(range(lo.size), repeat = 3):
         if ordered and not (n[0] <= n[1] <= n[2]): continue
         if multipoles:
-            keep = _has_angular_triangle(*[(lo[i], hi[i]) for i in n])
+            keep = _has_angular_triangle(*[np.ceil(x[list(n)]).astype(int) for x in (lo, hi)])
         else:
             #With a tolerance, so that round-off does not keep bins that only touch
             keep = all(lo[n[a]] < (hi[n[b]] + hi[n[c]]) * (1 - 1e-10) for a, b, c in [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
@@ -82,14 +82,22 @@ def triangle_bins(edges, ordered = True, multipoles = False):
     return tuple(np.stack([lo[n[:, i]], hi[n[:, i]]], axis = 1) for i in range(3))
 
 
-def _has_angular_triangle(b1, b2, b3):
-    #Whether the bins (lo <= l < hi) contain integer multipoles that close and have an even sum. For every
-    #(l1, l2), l3 must lie in [max(lo3, |l1 - l2|), min(hi3 - 1, l1 + l2)] with the parity of l1 + l2.
-    l1, l2 = np.meshgrid(*[np.arange(np.ceil(b[0]), np.ceil(b[1])) for b in (b1, b2)], indexing = 'ij')
-    lo3 = np.maximum(np.ceil(b3[0]), np.abs(l1 - l2))
-    hi3 = np.minimum(np.ceil(b3[1]) - 1, l1 + l2)
-    lo3 = lo3 + (lo3 + l1 + l2) % 2  #Smallest candidate with the right parity
-    return bool(np.any(lo3 <= hi3))
+@njit(nogil = True, cache = True)
+def _l3_range(l1, l2, lo3, hi3):
+    #The first and last l3 in [lo3, hi3) that close a triangle and have an even l1 + l2 + l3 (none if last < first)
+    first = max(lo3, abs(l1 - l2))
+    last  = min(hi3 - 1, l1 + l2)
+    return first + (l1 + l2 + first) % 2, last - (l1 + l2 + last) % 2
+
+
+@njit(nogil = True, cache = True)
+def _has_angular_triangle(lo, hi):
+    #Whether the bins (lo <= l < hi) contain integer multipoles that close and have an even sum
+    for l1 in range(lo[0], hi[0]):
+        for l2 in range(lo[1], hi[1]):
+            first, last = _l3_range(l1, l2, lo[2], hi[2])
+            if first <= last: return True
+    return False
 
 
 def _check_bins(bins, name):
@@ -875,14 +883,6 @@ def _wigner3j_000_sq(l1, l2, l3):
 
 
 @njit(nogil = True, cache = True)
-def _l3_range(l1, l2, lo3, hi3):
-    #The first and last l3 in [lo3, hi3) that close a triangle and have an even l1 + l2 + l3 (none if last < first)
-    first = max(lo3, abs(l1 - l2))
-    last  = min(hi3 - 1, l1 + l2)
-    return first + (l1 + l2 + first) % 2, last - (l1 + l2 + last) % 2
-
-
-@njit(nogil = True, cache = True)
 def _sum_modes(lo, hi, c, f1, f2, f3):
     """The sum of N f1(l1) f2(l2) f3(l3) over the triplets with lo <= l < hi, for every l1, without storing the triplets.
     Here c is c(n) of _wigner3j_000_sq. Also returns the number of triplets and their largest multipole."""
@@ -934,7 +934,7 @@ class _AngularTriplets(object):
     random draws use compiled loops, and the list of triplets is given in blocks."""
 
     #Approximate number of (l1, l2, l3) in each block
-    SIZE = 2_000_000
+    SIZE = 200_000
 
     def __init__(self, b1, b2, b3):
 
@@ -1043,7 +1043,7 @@ def bin_averaged_angular_bispectrum(b_of_ell, l1_bins, l2_bins, l3_bins, *, max_
         the reduced angular bispectrum, with signature ``b_of_ell(l1, l2, l3)`` for 1D arrays of integer
         multipoles, returning an array whose last axis runs over the triplets, e.g.
         ``lambda l1, l2, l3 : angular_bispectrum(cosmo, t1, t2, t3, l1, l2, l3, b_of_k_a)``.
-        The triplets of all bins are passed in a single call, unless there are more than about :math:`10^6`.
+        The triplets of all bins are passed in a single call, unless there are more than about :math:`10^5`.
     l1_bins, l2_bins, l3_bins : array_like
         the edges :math:`[\\ell_{\\rm lo}, \\ell_{\\rm hi})` of each leg, with shape ``(N_bins, 2)``, or ``(2,)``
         for a single bin (see :func:`triangle_bins` with ``multipoles = True``). The bins must start at
@@ -1223,6 +1223,9 @@ class _BispectrumCovNG(object):
     #The angular grid for the average over the orientation of the triangles, and the maximum number of multipole groups, in
     #the six-point terms where two halos both host legs of the two triangles
     N_PHI, N_GROUP = 129, 128
+
+    #Maximum number of bins of each bispectrum in a single calculation of the six-point terms
+    N_BINS = 200
 
     #Approximate number of elements in the internal arrays, and in the profiles at all distances
     SIZE, SIZE_LEGS = 4_000_000, 50_000_000
@@ -1415,6 +1418,14 @@ class _BispectrumCovNG(object):
         #The connected six-point function. The halos of each triangle are "dressed" with the other halos correlated with them,
         #which makes this term positive semi-definite. The second part has two halos that both host legs of the two triangles.
         cov  = np.zeros(shape)
+        if max(shape) > self.N_BINS:
+            #The profiles of the pairs of legs take too much memory for all of the bins
+            split = lambda samp, i : (samp[1] >= i) & (samp[1] < i + self.N_BINS)
+            for i, j in itertools.product(range(0, shape[0], self.N_BINS), range(0, shape[1], self.N_BINS)):
+                (tA, indA, wA), (tB, indB, wB) = [[x[split(s, n)] for x in s] for s, n in ((sampA, i), (sampB, j))]
+                part = cov[i:i + self.N_BINS, j:j + self.N_BINS]
+                part += self.cov_P6((tA, indA - i, wA), (tB, indB - j, wB), part.shape)
+            return cov
 
         #Groups of nearby multipoles for the second part, represented by the multipole just above their mean
         if self.ells.size > self.N_GROUP:
@@ -1774,16 +1785,15 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
     hmc._check_mass_def(*profs)
     pk2d  = cosmo.parse_pk(p_of_k_a)
 
+    out   = _in_batches(lambda K : _bispectrum_response(cosmo, hmc, K, a_use, profs, pk2d, halo_bias_2), hmc, K)
+    return _squeeze_output(out, a, k1, k2, k3)
+
+
+def _bispectrum_response(cosmo, hmc, K, a_use, profs, pk2d, halo_bias_2):
+    #The calculation of halomod_bispectrum_response, for a batch of triangles
     k_unique, inv = np.unique(np.concatenate([*K, _K_ANCHORS]), return_inverse = True)
     inv   = np.ravel(inv)[:3 * K[0].size].reshape(3, K[0].size)
     perms = [(0, 1, 2), (1, 0, 2), (2, 0, 1)]
-
-    #Batches of triangles, as in halomod_bispectrum
-    batches = _batches(hmc, K[0].size, k_unique.size)
-    if len(batches) > 1:
-        out = [halomod_bispectrum_response(cosmo, hmc, *[k[s] for k in K], a_use, prof, prof2 = prof2, prof3 = prof3,
-                                           p_of_k_a = p_of_k_a, halo_bias_2 = halo_bias_2) for s in batches]
-        return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
 
     out = np.zeros([a_use.size, K[0].size])
     for ia, aa in enumerate(a_use):
@@ -1822,7 +1832,7 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
                 dB = dB - halomod_large_scale_bias(cosmo, hmc, aa, p) * (B1h + B2h + B3h)
         out[ia] = dB
 
-    return _squeeze_output(out, a, k1, k2, k3)
+    return out
 
 
 def angular_bispectrum_cov_SSC(cosmo, tracers, l1_bins, l2_bins, l3_bins, db_of_k_a, *,

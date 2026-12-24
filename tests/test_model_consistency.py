@@ -99,6 +99,10 @@ def test_schneider19_relaxation_is_stable_for_low_masses(cosmo):
     ratio    = relaxed.real(cosmo, radii, masses, 1.0) / original.real(cosmo, radii, masses, 1.0)
     assert np.all(np.isfinite(ratio)) and np.max(ratio) < 10
 
+    #A grid that starts outside of the stars
+    coarse = bfg.Profiles.Schneider19.CollisionlessMatter(**bpar_S19, r_min_int=1e-3, r_max_int=100, r_steps=200)
+    np.testing.assert_allclose(coarse.real(cosmo, 0.02, masses, 1.0), relaxed.real(cosmo, 0.02, masses, 1.0), rtol=0.05)
+
 
 def test_arico_bound_gas_truncates_at_its_own_radius(cosmo):
     mass_def = ccl.halos.massdef.MassDef500c
