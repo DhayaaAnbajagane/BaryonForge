@@ -1,4 +1,4 @@
-"""Tests for the bispectrum binning and projection utilities in ``BaryonForge.utils.bispectrum``.
+"""Tests for the bispectrum projection and covariance utilities in ``BaryonForge.utils.bispectrum``.
 
 The Limber projection is compared against pyccl's ``angular_cl`` (using a third tracer whose kernel
 cancels the extra 1/chi^2 of the bispectrum). The exact (non-Limber) projection
@@ -14,8 +14,6 @@ Test index:
     test_angular_bispectrum_non_limber: checks l_limber (numeric and 'auto'), symmetry and input checks.
     test_non_limber_large_scale_amplitudes: checks b_lin scales the correction leg by leg, as a rescaled kernel would.
     test_wigner3j_000: checks the squared 3j symbols against sympy and the orthogonality relation.
-    test_triangle_bins: checks the bin triplets close, and the ordered/unordered selections.
-    test_bin_averaged_angular_bispectrum: checks the mode-weighted bin average and its sampled approximation.
     test_angular_bispectrum_cov_G: checks the Gaussian covariance against symmetry factors and the direct sum over pairings.
     test_default_limber_grid: checks the default distances of the integrals for mixes of narrow and broad kernels.
     test_halomod_bispectrum_response: checks the response against a separate universe, and the legs with number counts.
@@ -29,7 +27,7 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _AngularTriplets, _BispectrumCovNG
+from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _BispectrumCovNG
 from scipy.integrate import quad, trapezoid
 from scipy.special import spherical_jn
 from defaults import ccl_dict, bpar_S19
@@ -291,61 +289,6 @@ def test_wigner3j_000():
         np.testing.assert_allclose(np.sum((2 * l3 + 1) * _wigner3j_000_sq(l1, l2, l3)), 1, rtol = 1e-10)
 
 
-def test_triangle_bins():
-    edges = np.array([2, 10, 20, 40, 80])
-    b1, b2, b3 = bfg.utils.triangle_bins(edges)
-    for b in zip(b1, b2, b3):
-        lo, hi = np.array(b).T
-        assert lo[0] <= lo[1] <= lo[2]
-        assert all(lo[a] < hi[b] + hi[c] for a, b, c in [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
-    #Brute force: bin triplets that contain a closed triangle of real sides
-    count = 0
-    for n in itertools.combinations_with_replacement(range(4), 3):
-        x = [np.linspace(edges[i], edges[i + 1], 41)[:-1] for i in n]
-        X = np.meshgrid(*x, indexing = 'ij')
-        count += np.any((2 * np.maximum(np.maximum(X[0], X[1]), X[2]) <= X[0] + X[1] + X[2]))
-    assert len(b1) == count
-
-    #Multipoles: every bin triplet has an integer triangle with an even sum, and none is missed
-    for ordered, edges in itertools.product((True, False), ([2, 6, 11, 17], [1, 2, 3, 4, 6])):
-        m = bfg.utils.triangle_bins(edges, ordered = ordered, multipoles = True)
-        c = bfg.utils.triangle_bins(edges, ordered = ordered)
-        nonempty = [_AngularTriplets(c[0][i], c[1][i], c[2][i]).size > 0 for i in range(len(c[0]))]
-        assert len(m[0]) == sum(nonempty) < len(c[0])
-
-    #Round-off: bins that only touch do not contain closed triangles
-    assert len(bfg.utils.triangle_bins(np.linspace(0.01, 0.1, 10))[0]) == len(bfg.utils.triangle_bins(np.arange(1, 11))[0])
-
-    with pytest.raises(ValueError):
-        bfg.utils.triangle_bins([10, 5, 20])
-
-
-def test_bin_averaged_angular_bispectrum(monkeypatch):
-    f = lambda l1, l2, l3 : np.stack([l1 * l2 + l3, np.ones_like(l1)])
-    b = ((2, 6), (3, 8), (4, 9))
-
-    #Direct enumeration of the triplets and their numbers of modes
-    num = den = 0
-    for l1 in range(2, 6):
-        for l2 in range(3, 8):
-            for l3 in range(4, 9):
-                N = (2 * l1 + 1) * (2 * l2 + 1) * (2 * l3 + 1) / (4 * np.pi) * _wigner3j_000_sq(l1, l2, l3)
-                num, den = num + N * (l1 * l2 + l3), den + N
-    out = bfg.utils.bin_averaged_angular_bispectrum(f, *b)
-    np.testing.assert_allclose(out[:, 0], [num / den, 1], rtol = 1e-12)
-
-    #Sampling the triplets of a wide bin approximates the exact average
-    b    = ((100, 200), (100, 200), (150, 300))
-    full = bfg.utils.bin_averaged_angular_bispectrum(f, *b)
-    samp = bfg.utils.bin_averaged_angular_bispectrum(f, *b, max_triplets = 20000, seed = 1)
-    np.testing.assert_allclose(samp, full, rtol = 1e-2)
-
-    #The results do not depend on the size of the blocks in which the triplets are computed
-    monkeypatch.setattr(_AngularTriplets, 'SIZE', 50_000)
-    np.testing.assert_allclose(bfg.utils.bin_averaged_angular_bispectrum(f, *b), full, rtol = 1e-12)
-    np.testing.assert_allclose(bfg.utils.bin_averaged_angular_bispectrum(f, *b, max_triplets = 20000, seed = 1), samp, rtol = 1e-12)
-
-
 def test_angular_bispectrum_cov_G():
     rng  = np.random.default_rng(0)
     ell  = np.arange(60)
@@ -353,7 +296,7 @@ def test_angular_bispectrum_cov_G():
     M    = rng.normal(size = (3, 3, ell.size))
     cls  = np.einsum('ikl,jkl->ijl', M, M) / (ell + 5)
 
-    #Single triplets: Delta C C C / N, with Delta = 6, 2, 1 for an auto-bispectrum
+    #Single triangles: Delta C C C / N, with Delta = 6, 2, 1 for an auto-bispectrum
     auto = np.broadcast_to(cls[0, 0], (3, 3, ell.size))
     for l, Delta in [((10, 10, 10), 6), ((10, 10, 12), 2), ((10, 12, 14), 1)]:
         N   = np.prod(2 * np.array(l) + 1) / (4 * np.pi) * _wigner3j_000_sq(*l)
