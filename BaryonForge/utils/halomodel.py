@@ -119,7 +119,8 @@ class HaloBias2Lazeyras16(object):
         return 0.412 - 2.143*b1 + 0.929*b1**2 + 0.008*b1**3
 
 
-#Wavenumbers [1/Mpc] always included when evaluating Fourier profiles (see halomod_bispectrum)
+#Wavenumbers [1/Mpc] always included when evaluating Fourier profiles. CCL's FFTLog builds its grid from the range of
+#requested wavenumbers, and is inaccurate if this range is narrow.
 _K_ANCHORS = np.array([1e-4, 1e2])
 
 #Approximate number of (wavenumber, mass) and (triangle, mass) elements per array
@@ -187,7 +188,7 @@ def _Btree(k1, k2, k3, P1, P2, P3):
 
 def _fourier_profiles(cosmo, hmc, profs, k, a):
     #Normalized Fourier profiles on a sorted array of unique wavenumbers, with shape (N_k, N_M) for each profile.
-    #Identical profile objects are only evaluated once. The array should include _K_ANCHORS (see halomod_bispectrum).
+    #Identical profile objects are only evaluated once. The array should include _K_ANCHORS.
     out = {}
     for p in profs:
         if id(p) not in out:
@@ -279,25 +280,6 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     For the :math:`b_2` integral, an analogous counterterm enforces
     :math:`\\int dM\\,n\\,b_2\\,M_{\\rm tot} = 0`, which is the large-scale consistency
     relation for matter.
-
-    Every profile's Fourier transform is computed once per scale factor, on the unique
-    set of wavenumbers in ``(k1, k2, k3)``, and each profile is divided by its
-    ``get_normalization``. This is 1 for BaryonForge profiles, so BaryonForge matter profiles should be
-    divided by the mean matter density beforehand, as is done for the power spectrum (CCL's matter
-    profiles are normalized by it already). The 1-halo term multiplies the mean profiles, so for discrete
-    tracers (e.g. HOD galaxies) it does not include the corrections for the moments of the number of
-    satellites, which :class:`pyccl.halos.Profile2ptHOD` applies to the power spectrum.
-    CCL's FFTLog builds its radial grid from the (padded) range of requested wavenumbers, and
-    is inaccurate if only a narrow range of (low) wavenumbers is requested. So the Fourier
-    profiles are always evaluated with two extra anchor wavenumbers, ``1e-4`` and ``1e2``
-    (in 1/Mpc), which makes the result for a given triangle independent of the other triangles
-    in the call, if all wavenumbers are between the anchors. Profiles should still use wide FFTLog padding (e.g. ``padding_lo_fftlog = 1e-8``,
-    ``padding_hi_fftlog = 1e8``, as in the power spectrum examples). The bispectrum is cubic in the
-    profiles, so it is three times more sensitive than the power spectrum to the FFTLog accuracy of
-    :math:`u(k|M)`. CCL's FFTLog overestimates the profiles by a constant fraction of roughly
-    :math:`(3 + q)\\ln(10) / n` (``q = plaw_fourier``, ``n = n_per_decade``), e.g. about 0.7% in the
-    bispectrum for ``n_per_decade = 1000`` and ``plaw_fourier = -2``. The error is larger for the matter profiles of
-    Schneider25 at high redshift and small wavenumbers, so use at least 1000 for these.
 
     For the matter bispectrum, the 1-halo term and the pair integral of the 2-halo term do not vanish
     on large scales, while the true bispectrum approaches tree level. Use ``suppress_1h`` and
@@ -474,7 +456,7 @@ def halomod_large_scale_bias(cosmo, hmc, a, prof):
     profiles, up to the numerical accuracy of the profiles (e.g. 3% for Schneider25 at :math:`z = 3`), and the
     bias-weighted mean pressure for a
     pressure profile. It is the large-scale limit of :func:`pyccl.halos.halomod_bias_1pt`, but evaluated
-    as in :func:`halomod_bispectrum` (with the same anchor wavenumbers, see its documentation), since
+    on a wide range of wavenumbers, as in :func:`halomod_bispectrum`, since
     requesting a single small wavenumber from CCL's FFTLog is inaccurate. Use it for the ``b_lin``
     argument of :func:`~BaryonForge.utils.bispectrum.angular_bispectrum`, e.g.
     ``b_lin = [lambda a, p = p : halomod_large_scale_bias(cosmo, hmc, a, p) for p in (prof1, prof2, prof3)]``
