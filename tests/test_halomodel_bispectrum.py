@@ -94,7 +94,7 @@ def test_output_shapes_follow_pyccl_conventions(cosmo, hmc):
     total = bfg.utils.halomod_bispectrum(cosmo, hmc, k, k, k, 1.0, prof)
     np.testing.assert_allclose(terms['1h'] + terms['2h'] + terms['3h'], total, rtol = 1e-12)
 
-    for f in [bfg.utils.bispectrum_tree, bfg.utils.bihalofit_bispectrum]:
+    for f in [bfg.utils.bispectrum_tree, bfg.utils.bispectrum_bihalofit]:
         assert f(cosmo, k, k, k, [0.5, 1.0]).shape == (2, 3)
         assert np.ndim(f(cosmo, 0.1, 0.1, 0.1, 1.0)) == 0
 
@@ -402,17 +402,17 @@ BIHALOFIT_REF_Z1 = np.array([9.4084976912e+07, 3.9107639703e+05, 6.9974262466e+0
 def test_bihalofit_matches_reference_code(cosmo):
     h = cosmo['h']
     k1, k2, k3 = BIHALOFIT_REF[:, :3].T * h
-    B = bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, [0.5, 1.0]) * h**6
+    B = bfg.utils.bispectrum_bihalofit(cosmo, k1, k2, k3, [0.5, 1.0]) * h**6
     np.testing.assert_allclose(B[1], BIHALOFIT_REF[:, 3], rtol = 1e-3)
     np.testing.assert_allclose(B[0], BIHALOFIT_REF_Z1, rtol = 2e-3)
 
     #Beyond z = 10 the reference code returns the tree-level bispectrum
-    np.testing.assert_allclose(bfg.utils.bihalofit_bispectrum(cosmo, k1, k2, k3, 0.05),
+    np.testing.assert_allclose(bfg.utils.bispectrum_bihalofit(cosmo, k1, k2, k3, 0.05),
                                bfg.utils.bispectrum_tree(cosmo, k1, k2, k3, 0.05), rtol = 1e-12)
 
 
 def test_bihalofit_approaches_tree_level(cosmo):
     k  = np.array([5e-3, 1e-2])
     for a in [0.5, 1.0]:
-        ratio = bfg.utils.bihalofit_bispectrum(cosmo, k, k, k, a) / bfg.utils.bispectrum_tree(cosmo, k, k, k, a)
+        ratio = bfg.utils.bispectrum_bihalofit(cosmo, k, k, k, a) / bfg.utils.bispectrum_tree(cosmo, k, k, k, a)
         np.testing.assert_allclose(ratio, 1, rtol = 3e-2)

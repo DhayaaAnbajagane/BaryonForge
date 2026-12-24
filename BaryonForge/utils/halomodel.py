@@ -6,7 +6,7 @@ from pyccl.halos.halo_model import HMCalculator
 from pyccl import unlock_instance
 
 __all__ = ['FlexibleHMCalculator', 'HaloBias2Lazeyras16', 'bispectrum_tree', 'halomod_bispectrum', 'halomod_large_scale_bias',
-           'bihalofit_bispectrum']
+           'bispectrum_bihalofit']
 
 class FlexibleHMCalculator(HMCalculator):
 
@@ -536,7 +536,7 @@ def _bihalofit_ingredients(cosmo, a):
                 kh = kh, pkh = pkh)
 
 
-def bihalofit_bispectrum(cosmo, k1, k2, k3, a):
+def bispectrum_bihalofit(cosmo, k1, k2, k3, a):
 
     """Nonlinear matter bispectrum (without baryons) from the BiHalofit fitting
     formula of Takahashi et al. (2020, arXiv:1911.07886). This is a transcription of
