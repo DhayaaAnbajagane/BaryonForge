@@ -42,8 +42,7 @@ class FlexibleHMCalculator(HMCalculator):
     mass_def : str or :class:`~pyccl.halos.massdef.MassDef`
         the halo mass definition to use
     log10M_min : float
-        lower bound of the mass integration range (base-10 logarithmic). Default is 9 (CCL's is 8), since
-        some Schneider19 profiles are not accurate for masses near :math:`10^8 M_\\odot`.
+        lower bound of the mass integration range (base-10 logarithmic).
     log10M_max : float
         upper bound of the mass integration range (base-10 logarithmic).
     nM : int
@@ -53,7 +52,7 @@ class FlexibleHMCalculator(HMCalculator):
     """ # noqa
 
     def __init__(self, *, mass_function, halo_bias, halo_m_to_mtot, mass_def = None,
-                 log10M_min = 9., log10M_max = 16., nM = 128,
+                 log10M_min = 8., log10M_max = 16., nM = 128,
                  integration_method_M = 'simpson',):
 
         self.halo_m_to_mtot = halo_m_to_mtot
