@@ -838,12 +838,17 @@ class CollisionlessMatter(SchneiderProfiles):
         #Offset required so that the integrated array has the same size as the profile array
         dlnr  = np.log(r_integral[1]) - np.log(r_integral[0])
         dV    = 4 * np.pi * r_integral**3 * dlnr
-        M_i   = integrate.cumulative_simpson(dV * rho_i  , axis = -1, initial = 0) + dV[0] * rho_i[:, [0]]
-        M_cga = integrate.cumulative_simpson(dV * rho_cga, axis = -1, initial = 0) + dV[0] * rho_cga[:, [0]]
-        M_gas = integrate.cumulative_simpson(dV * rho_gas, axis = -1, initial = 0) + dV[0] * rho_gas[:, [0]]
+
+        #The mass within the first radius, for a power-law density. It sets the slope of ln(M) at the edge of the grid, which
+        #is then extrapolated. If this mass is too small, the slope is very steep and the extrapolation can diverge. The density
+        #is at most as steep as r^-2 (the center of the stars), since the stars are cut off within the first radius if it is large.
+        M_0   = lambda rho : 4 * np.pi * r_integral[0]**3 * rho[:, [0]] / np.maximum(3 + np.log(rho[:, [1]] / rho[:, [0]]) / dlnr, 1)
+        M_i   = integrate.cumulative_simpson(dV * rho_i  , axis = -1, initial = 0) + M_0(rho_i)
+        M_cga = integrate.cumulative_simpson(dV * rho_cga, axis = -1, initial = 0) + M_0(rho_cga)
+        M_gas = integrate.cumulative_simpson(dV * rho_gas, axis = -1, initial = 0) + M_0(rho_gas)
 
         #We intentionally set Extrapolate = True. This is to handle behavior at extreme small-scales (due to stellar profile)
-        #and radius limits at largest scales. Using extrapolate=True does not introduce numerical artifacts into predictions
+        #and radius limits at largest scales.
         ln_M_NFW = [interpolate.PchipInterpolator(np.log(r_integral), np.log(M_i[m_i]),   extrapolate = True) for m_i in range(M_i.shape[0])]
         ln_M_cga = [interpolate.PchipInterpolator(np.log(r_integral), np.log(M_cga[m_i]), extrapolate = True) for m_i in range(M_i.shape[0])]
         ln_M_gas = [interpolate.PchipInterpolator(np.log(r_integral), np.log(M_gas[m_i]), extrapolate = True) for m_i in range(M_i.shape[0])]
