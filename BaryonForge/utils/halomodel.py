@@ -336,9 +336,9 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
         whether to extrapolate ``p_of_k_a`` outside its support in scale factor.
     low_mem : bool
         if ``True`` (default), the triangles are processed in batches if they have many different
-        wavenumbers (more than about :math:`4 \\times 10^6 / N_M`), e.g. when bin-averaging. This limits
-        the memory to about 0.5 GB. The result is identical, but the Fourier profiles are recomputed for
-        each batch, so ``False`` can be faster if they are slow and memory is not a concern. A
+        wavenumbers (more than about :math:`4 \\times 10^6 / N_M`). This limits the memory to about 0.5 GB.
+        The result is identical, but the Fourier profiles are recomputed for each batch, so ``False`` can be
+        faster if they are slow and memory is not a concern. A
         :class:`~BaryonForge.utils.Cache.CachedProfile` also keeps the profiles of its last ``maxsize``
         (64 by default) batches, of about 30 MB each, so use a small ``maxsize`` in this case.
 

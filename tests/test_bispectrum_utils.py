@@ -277,7 +277,7 @@ def test_non_limber_large_scale_amplitudes(cosmo):
 
 
 def test_wigner3j_000():
-    sympy = pytest.importorskip("sympy")
+    pytest.importorskip("sympy")
     from sympy.physics.wigner import wigner_3j
     for l in [(1, 1, 0), (2, 2, 2), (1, 2, 3), (3, 4, 5), (10, 12, 14), (2, 3, 4), (5, 5, 11)]:
         ref = float(wigner_3j(*l, 0, 0, 0))**2
@@ -443,7 +443,7 @@ def test_halomod_bispectrum_response(cosmo, two_fields):
     np.testing.assert_allclose(R(*k, 0.7, c, prof2 = p[0], prof3 = p[0]), R(*k, 0.7, p[0]) - b * B, rtol = 1e-10)
 
 
-def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
+def test_angular_bispectrum_cov_SSC(cosmo):
     #With a third leg that does not depend on k and has a kernel chi^2, the bispectrum is a power spectrum, and the
     #covariance is the one of pyccl
     a     = np.linspace(0.3, 1, 40)
@@ -469,6 +469,9 @@ def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
     np.testing.assert_allclose(f(sigma2_B = s2B), cov, rtol = 3e-3)
     np.testing.assert_allclose(f(fsky = 0.2, tracers_b = [T3, T, T], db_of_k_a_b = lambda k1, k2, k3, a : 2 * resp(k3, a),
                                  l1_b = 2, l3_b = ell), 2 * cov, rtol = 1e-10)
+    #A second bispectrum with only another response, or only other multipoles
+    np.testing.assert_allclose(f(fsky = 0.2, db_of_k_a_b = lambda k1, k2, k3, a : 2 * resp(k1, a)), 2 * cov, rtol = 1e-10)
+    np.testing.assert_allclose(f(fsky = 0.2, l1_b = ell[1:], l2_b = ell[1:]), cov[:, 1:], rtol = 1e-10)
     with pytest.raises(ValueError):
         f(sigma2_B = (a[-3:], np.ones(3)))
 

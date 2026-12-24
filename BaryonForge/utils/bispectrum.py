@@ -592,12 +592,6 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     return out
 
 
-def _c_wigner(n_max):
-    #c(n) = (2n)!/(n! 2^n)^2, for n = 0, ..., n_max. See _wigner3j_000_sq
-    n = np.arange(1, n_max + 1)
-    return np.cumprod(np.r_[1, 1 - 1 / (2 * n)])
-
-
 def _wigner3j_000_sq(l1, l2, l3):
     #The squared Wigner 3j symbol (l1 l2 l3; 0 0 0) for integer multipoles, which vanishes unless
     #l1 + l2 + l3 is even and the multipoles close a triangle (e.g. Edmonds 1957, eq. 3.7.17).
@@ -605,7 +599,7 @@ def _wigner3j_000_sq(l1, l2, l3):
     g  = (l1 + l2 + l3) // 2
     ok = ((l1 + l2 + l3) % 2 == 0) & (l3 >= np.abs(l1 - l2)) & (l3 <= l1 + l2)
     #In terms of c(n) = (2n)!/(n! 2^n)^2, it is c(g - l1) c(g - l2) c(g - l3) / [(2g + 1) c(g)], with g = (l1 + l2 + l3)/2
-    c  = _c_wigner(np.max(g, initial = 0))
+    c  = np.cumprod(np.r_[1, 1 - 1 / (2 * np.arange(1, np.max(g, initial = 0) + 1))])
     l1, l2, l3 = [np.where(ok, l, 0) for l in (l1, l2, l3)]
     g  = np.where(ok, g, 0)
     return np.where(ok, c[g - l1] * c[g - l2] * c[g - l3] / ((2 * g + 1) * c[g]), 0.0)
