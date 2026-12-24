@@ -42,8 +42,7 @@ class FlexibleHMCalculator(HMCalculator):
     mass_def : str or :class:`~pyccl.halos.massdef.MassDef`
         the halo mass definition to use
     log10M_min : float
-        lower bound of the mass integration range (base-10 logarithmic). Default is 9 (CCL's is 8), since
-        some Schneider19 profiles are not accurate for masses near :math:`10^8 M_\\odot`.
+        lower bound of the mass integration range (base-10 logarithmic).
     log10M_max : float
         upper bound of the mass integration range (base-10 logarithmic).
     nM : int
@@ -53,7 +52,7 @@ class FlexibleHMCalculator(HMCalculator):
     """ # noqa
 
     def __init__(self, *, mass_function, halo_bias, halo_m_to_mtot, mass_def = None,
-                 log10M_min = 9., log10M_max = 16., nM = 128,
+                 log10M_min = 8., log10M_max = 16., nM = 128,
                  integration_method_M = 'simpson',):
 
         self.halo_m_to_mtot = halo_m_to_mtot
@@ -123,13 +122,30 @@ class HaloBias2Lazeyras16(object):
 #Wavenumbers [1/Mpc] always included when evaluating Fourier profiles (see halomod_bispectrum)
 _K_ANCHORS = np.array([1e-4, 1e2])
 
-#Approximate number of (triangle, mass) elements per array, for calculations in batches of triangles (see low_mem)
-_LOW_MEM_SIZE = 10_000_000
+#Approximate number of (wavenumber, mass) and (triangle, mass) elements per array
+_LOW_MEM_SIZE = 4_000_000
 
 
-def _batch_size(hmc):
-    #The number of triangles in each batch
-    return max(1, _LOW_MEM_SIZE // hmc._mass.size)
+def _batches(hmc, n_tri, n_k):
+    #Slices of the triangles, so that the Fourier profiles are not evaluated for too many wavenumbers at once. There is a
+    #single one if there are few different wavenumbers, whatever the number of triangles.
+    n = max(1, _LOW_MEM_SIZE // hmc._mass.size)
+    if n_k <= n: return [slice(0, n_tri)]
+    n = max(1, n // 3) #Each triangle has up to three new wavenumbers
+    return [slice(i, i + n) for i in range(0, max(n_tri, 1), n)]
+
+
+def _integrate_legs(integrate, u, inv):
+    #The mass integral of the product of the profiles of one or several legs, for every triangle. Here u has the profile of
+    #each leg, with shape (N_k, N_M), and inv has the indices of the triangles in N_k.
+    if len(u) == 1: return integrate(u[0])[inv[0]]
+    n   = max(1, _LOW_MEM_SIZE // u[0].shape[1])
+    out = []
+    for i in range(0, max(inv[0].size, 1), n):
+        p = u[0][inv[0][i:i + n]]
+        for x, j in zip(u[1:], inv[1:]): p *= x[j[i:i + n]]
+        out.append(integrate(p))
+    return np.concatenate(out)
 
 
 def _check_triangles(k1, k2, k3):
@@ -333,11 +349,10 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     extrap_pk : bool
         whether to extrapolate ``p_of_k_a`` outside its support in scale factor.
     low_mem : bool
-        if ``True`` (default), the triangles are processed in batches so that the internal arrays,
-        of shape ``(N_triangles, N_M)`` per profile, hold about :math:`10^7` elements each.
-        This only matters for many triangles (about :math:`10^5`), e.g. when bin-averaging. The result
-        is identical, but the Fourier profiles are recomputed for each batch, so ``False`` can be faster
-        if they are slow and memory is not a concern. A :class:`~BaryonForge.utils.Cache.CachedProfile`
+        if ``True`` (default), the triangles are processed in batches if they have many different
+        wavenumbers (more than about :math:`4 \\times 10^6 / N_M`), e.g. when bin-averaging. This limits
+        the memory to about 0.5 GB. The result is identical, but the Fourier profiles are recomputed for
+        each batch, so ``False`` can be faster if they are slow and memory is not a concern. A :class:`~BaryonForge.utils.Cache.CachedProfile`
         keeps up to ``maxsize`` batches, so reduce ``maxsize`` if memory is a concern.
 
     Returns
@@ -355,16 +370,18 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     K1, K2, K3 = _check_triangles(k1, k2, k3)
     a_use = np.atleast_1d(a).astype(float)
 
-    Nbatch = _batch_size(hmc)
-    if low_mem and (K1.size > Nbatch):
+    k_unique, inv = np.unique(np.concatenate([K1, K2, K3, _K_ANCHORS]), return_inverse = True)
+    inv     = np.ravel(inv)[:3 * K1.size].reshape(3, K1.size)
+    batches = _batches(hmc, K1.size, k_unique.size)
+    if low_mem and (len(batches) > 1):
         #Every batch includes the anchor wavenumbers, so the batches are
         #independent and the result does not depend on the batch size.
         kwargs = dict(prof2 = prof2, prof3 = prof3, p_of_k_a = p_of_k_a, halo_bias_2 = halo_bias_2,
                       get_1h = get_1h, get_2h = get_2h, get_3h = get_3h,
                       smooth_transition = smooth_transition, suppress_1h = suppress_1h,
                       suppress_2h = suppress_2h, extrap_pk = extrap_pk)
-        out    = [halomod_bispectrum(cosmo, hmc, K1[i:i + Nbatch], K2[i:i + Nbatch], K3[i:i + Nbatch], a_use, prof, **kwargs)
-                  for i in range(0, K1.size, Nbatch)]
+        out    = [halomod_bispectrum(cosmo, hmc, K1[s], K2[s], K3[s], a_use, prof, low_mem = False, **kwargs)
+                  for s in batches]
         return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
 
     if smooth_transition is not None:
@@ -386,21 +403,18 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     pk2d   = cosmo.parse_pk(p_of_k_a)
     extrap = cosmo if extrap_pk else None
 
-    #Evaluate every profile once on the unique wavenumbers, then index into the triangles.
-    #The anchors keep the FFTLog grid wide even if only a narrow range of k is requested.
-    k_unique, inv = np.unique(np.concatenate([K1, K2, K3, _K_ANCHORS]), return_inverse = True)
-    inv = inv[:3 * K1.size].reshape(3, K1.size)
-
     terms = {t : np.zeros([a_use.size, K1.size]) for t in ['1h', '2h', '3h']}
     for ia, aa in enumerate(a_use):
 
         hmc._get_ingredients(cosmo, aa, get_bf = True)
 
-        #Fourier profiles (normalized) for each leg, shape (N_triangles, N_M)
-        u = [uk[i] for uk, i in zip(_fourier_profiles(cosmo, hmc, profs, k_unique, aa), inv)]
+        #Every profile (normalized) is evaluated once on the unique wavenumbers, and then indexed into the triangles.
+        #The anchors keep the FFTLog grid wide even if only a narrow range of k is requested.
+        u    = _fourier_profiles(cosmo, hmc, profs, k_unique, aa)
+        legs = lambda integrate, *n : _integrate_legs(integrate, [u[i] for i in n], [inv[i] for i in n])
 
         if get_1h:
-            B1h = hmc._integrate_over_mf(u[0] * u[1] * u[2])
+            B1h = legs(hmc._integrate_over_mf, 0, 1, 2)
             if suppress_1h is not None:
                 ks   = suppress_1h(aa)
                 keff = (K1 * K2 * K3)**(1/3)
@@ -411,14 +425,14 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
             continue
 
         P  = [pk2d(k, aa, cosmo = extrap) for k in (K1, K2, K3)]
-        I1 = [hmc._integrate_over_mbf(ui) for ui in u]
+        I1 = [legs(hmc._integrate_over_mbf, i) for i in range(3)]
 
         if get_2h:
             #Leg i is in one halo, legs (j, l) are in the other
             K = (K1, K2, K3)
             B2h = 0
             for i, j, l in [(0, 1, 2), (1, 0, 2), (2, 0, 1)]:
-                term = P[i] * I1[i] * hmc._integrate_over_mbf(u[j] * u[l])
+                term = P[i] * I1[i] * legs(hmc._integrate_over_mbf, j, l)
                 if suppress_2h is not None:
                     ks    = suppress_2h(aa)
                     keff  = np.sqrt(K[j] * K[l])
@@ -431,7 +445,7 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
 
             if halo_bias_2 is not None:
                 integrate_b2 = _integrator_b2(cosmo, hmc, halo_bias_2, aa)
-                I2    = [integrate_b2(ui) for ui in u]
+                I2    = [legs(integrate_b2, i) for i in range(3)]
                 B3h  += (I2[0] * I1[1] * I1[2] * P[1] * P[2] +
                          I1[0] * I2[1] * I1[2] * P[0] * P[2] +
                          I1[0] * I1[1] * I2[2] * P[0] * P[1])

@@ -9,8 +9,8 @@ from scipy.signal import lfilter
 from scipy.integrate import simpson, trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix, diags
-from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _batch_size, _fourier_profiles,
-                        _integrator_b2, halomod_bispectrum, halomod_large_scale_bias)
+from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _batches, _fourier_profiles,
+                        _integrate_legs, _integrator_b2, halomod_bispectrum, halomod_large_scale_bias)
 
 __all__ = ['triangle_bins', 'bin_averaged_bispectrum', 'angular_bispectrum',
            'bin_averaged_angular_bispectrum', 'angular_bispectrum_cov_G', 'angular_bispectrum_cov_NG',
@@ -1774,31 +1774,30 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
     hmc._check_mass_def(*profs)
     pk2d  = cosmo.parse_pk(p_of_k_a)
 
-    #Batches of triangles, as in halomod_bispectrum
-    Nbatch = _batch_size(hmc)
-    if K[0].size > Nbatch:
-        out = [halomod_bispectrum_response(cosmo, hmc, *[k[i:i + Nbatch] for k in K], a_use, prof, prof2 = prof2, prof3 = prof3,
-                                           p_of_k_a = p_of_k_a, halo_bias_2 = halo_bias_2)
-               for i in range(0, K[0].size, Nbatch)]
-        return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
-
     k_unique, inv = np.unique(np.concatenate([*K, _K_ANCHORS]), return_inverse = True)
-    inv = np.ravel(inv)[:3 * K[0].size].reshape(3, -1)
+    inv   = np.ravel(inv)[:3 * K[0].size].reshape(3, K[0].size)
     perms = [(0, 1, 2), (1, 0, 2), (2, 0, 1)]
+
+    #Batches of triangles, as in halomod_bispectrum
+    batches = _batches(hmc, K[0].size, k_unique.size)
+    if len(batches) > 1:
+        out = [halomod_bispectrum_response(cosmo, hmc, *[k[s] for k in K], a_use, prof, prof2 = prof2, prof3 = prof3,
+                                           p_of_k_a = p_of_k_a, halo_bias_2 = halo_bias_2) for s in batches]
+        return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
 
     out = np.zeros([a_use.size, K[0].size])
     for ia, aa in enumerate(a_use):
 
         hmc._get_ingredients(cosmo, aa, get_bf = True)
-        u = [uk[i] for uk, i in zip(_fourier_profiles(cosmo, hmc, profs, k_unique, aa), inv)]
+        u    = _fourier_profiles(cosmo, hmc, profs, k_unique, aa)
+        legs = lambda integrate, n : _integrate_legs(integrate, [u[i] for i in n], [inv[i] for i in n])
 
         #The integrals I_1 and I_2 for the legs (key i) and pairs of legs (key (j, l))
-        integrate_b2 = (lambda f : 0) if halo_bias_2 is None else _integrator_b2(cosmo, hmc, halo_bias_2, aa)
+        if halo_bias_2 is not None: integrate_b2 = _integrator_b2(cosmo, hmc, halo_bias_2, aa)
         I1, I2 = {}, {}
         for n in [0, 1, 2, *[(j, l) for _, j, l in perms]]:
-            p     = u[n] if np.ndim(n) == 0 else u[n[0]] * u[n[1]]
-            I1[n] = hmc._integrate_over_mbf(p)
-            I2[n] = integrate_b2(p)
+            I1[n] = legs(hmc._integrate_over_mbf, np.atleast_1d(n))
+            I2[n] = 0 if halo_bias_2 is None else legs(integrate_b2, np.atleast_1d(n))
 
         #Logarithmic derivatives with respect to the size of the triangle, from a small dilation of all sides
         eps    = 1e-3
@@ -1808,9 +1807,8 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
         Bt     = _Btree(*K, *P)
         dBt    = (_Btree(*K, *Pp) - _Btree(*K, *Pm)) / (2 * eps)
 
-        p   = u[0] * u[1] * u[2]
-        B1h = hmc._integrate_over_mf(p)
-        dB  = hmc._integrate_over_mbf(p)
+        B1h = legs(hmc._integrate_over_mf, (0, 1, 2))
+        dB  = legs(hmc._integrate_over_mbf, (0, 1, 2))
         B2h = 0
         for i, j, l in perms:
             B2h = B2h + P[i] * I1[i] * I1[(j, l)]
