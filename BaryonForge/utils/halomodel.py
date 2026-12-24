@@ -5,7 +5,7 @@ from scipy.integrate import simpson
 from pyccl.halos.halo_model import HMCalculator
 from pyccl import unlock_instance
 
-__all__ = ['FlexibleHMCalculator', 'HaloBias2Lazeyras16', 'bispectrum_tree', 'halomod_bispectrum', 'halomod_large_scale_bias',
+__all__ = ['FlexibleHMCalculator', 'HaloBias2Lazeyras16', 'bispectrum_tree', 'halomod_bispectrum',
            'bispectrum_bihalofit']
 
 class FlexibleHMCalculator(HMCalculator):
@@ -443,53 +443,6 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
             alpha   = smooth_transition(aa)
             out[ia] = (terms['1h'][ia]**alpha + terms['2h'][ia]**alpha + terms['3h'][ia]**alpha)**(1 / alpha)
     return _squeeze_output(out, a, k1, k2, k3)
-
-
-def halomod_large_scale_bias(cosmo, hmc, a, prof):
-
-    """The large-scale, bias-weighted amplitude of the quantity described by a halo profile,
-
-    .. math::
-       b_u(a) = \\lim_{k \\rightarrow 0} \\int dM\\,n(M)\\,b_1(M)\\,u(k|M),
-
-    so that the 3-halo term of :func:`halomod_bispectrum` approaches
-    :math:`b_{u_1} b_{u_2} b_{u_3} B_{\\rm tree}` on large scales. It is 1 for (normalized) matter
-    profiles, up to the numerical accuracy of the profiles (e.g. 3% for Schneider25 at :math:`z = 3`), and the
-    bias-weighted mean pressure for a
-    pressure profile. It is the large-scale limit of :func:`pyccl.halos.halomod_bias_1pt`, but evaluated
-    on a wide range of wavenumbers, as in :func:`halomod_bispectrum`, since
-    requesting a single small wavenumber from CCL's FFTLog is inaccurate. Use it for the ``b_lin``
-    argument of :func:`~BaryonForge.utils.bispectrum.angular_bispectrum`, e.g.
-    ``b_lin = [lambda a, p = p : halomod_large_scale_bias(cosmo, hmc, a, p) for p in (prof1, prof2, prof3)]``
-    (with ``None`` instead for CMB lensing, whose kernel extends to redshifts where the halo model is not valid).
-
-    Parameters
-    ----------
-    cosmo : :class:`~pyccl.cosmology.Cosmology`
-        a Cosmology object.
-    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
-        a halo model calculator (e.g. :class:`FlexibleHMCalculator`).
-    a : float or array_like
-        scale factor(s).
-    prof : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
-        the halo profile, normalized by its ``get_normalization`` as in :func:`halomod_bispectrum`.
-
-    Returns
-    -------
-    b : float or ndarray
-        the amplitude for each scale factor, in the Fourier-space units of the profile
-        times :math:`{\\rm Mpc}^{-3}`.
-    """
-
-    a_use = np.atleast_1d(a).astype(float)
-    out   = np.zeros(a_use.size)
-    for ia, aa in enumerate(a_use):
-        hmc._get_ingredients(cosmo, aa, get_bf = True)
-        #At k = 0.01/Mpc, since the FFTLog of steep profiles (e.g. Schneider25 matter) is inaccurate for smaller wavenumbers
-        u, = _fourier_profiles(cosmo, hmc, [prof], np.sort(np.append(_K_ANCHORS, 1e-2)), aa)
-        out[ia] = hmc._integrate_over_mbf(u)[1]
-
-    return out[0] if np.ndim(a) == 0 else out
 
 
 def _bihalofit_ingredients(cosmo, a):

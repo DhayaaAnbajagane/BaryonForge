@@ -10,7 +10,7 @@ from scipy.integrate import simpson, trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix, diags
 from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _in_batches, _fourier_profiles,
-                        _integrate_legs, _integrator_b2, halomod_bispectrum, halomod_large_scale_bias)
+                        _integrate_legs, _integrator_b2, halomod_bispectrum)
 
 __all__ = ['triangle_bins', 'bin_averaged_bispectrum', 'angular_bispectrum',
            'bin_averaged_angular_bispectrum', 'angular_bispectrum_cov_G', 'angular_bispectrum_cov_NG',
@@ -726,8 +726,9 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     number counts with the bias in the kernel). For other fields, such as the pressure probed by the tSZ effect,
     pass the large-scale amplitude of each field with ``b_lin``, so that
     :math:`B_{\\rm tree} \\rightarrow b_1 b_2 b_3 B_{\\rm tree}`, with each :math:`b_i` evaluated at the distance of
-    its own leg. For halo-model bispectra, use :func:`~BaryonForge.utils.halomodel.halomod_large_scale_bias`, which
-    gives the large-scale limit of the 3-halo term. The second-order bias terms are not included in the correction.
+    its own leg. For halo-model bispectra, use :func:`pyccl.halos.halomod_bias_1pt` at a small wavenumber
+    (see ``b_lin``), which gives the large-scale limit of the 3-halo term. The second-order bias terms are not
+    included in the correction.
 
     The 3D bispectrum must be in the units expected by the tracers, as for the power spectrum
     used in :func:`pyccl.cells.angular_cl`. For example, the matter bispectrum is used with
@@ -780,9 +781,11 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     b_lin : callable, list of callables, or None
         the large-scale amplitudes :math:`b_i(a)` of the fields of the three legs, for the non-Limber correction.
         Either one callable for all legs, or a list of three (with ``None`` for matter, :math:`b = 1`), e.g.
-        ``[None, None, lambda a : halomod_large_scale_bias(cosmo, hmc, a, prof3)]`` for two matter legs and a
-        pressure leg. Each is evaluated at 64 scale factors spanning its leg's kernel and interpolated, so it may
-        be expensive. Use ``None`` for CMB lensing, since the halo model is not valid over its whole kernel. Default is
+        ``[None, None, lambda a : ccl.halos.halomod_bias_1pt(cosmo, hmc, [1e-4, 1e-2, 1e2], a, prof3)[..., 1]]`` for
+        two matter legs and a pressure leg. This is the amplitude at :math:`k = 0.01\\,{\\rm Mpc}^{-1}`. The other two
+        wavenumbers are not used, but must be included since CCL's FFTLog is inaccurate for a single wavenumber.
+        Each function is evaluated at 64 scale factors spanning its leg's kernel and interpolated, so it may be
+        expensive. Use ``None`` for CMB lensing, since the halo model is not valid over its whole kernel. Default is
         ``None`` (all legs are matter).
     fkem_chi_min : float
         the kernels in the non-Limber correction are smoothly suppressed below
@@ -1829,7 +1832,9 @@ def _bispectrum_response(cosmo, hmc, K, a_use, profs, pk2d, halo_bias_2):
 
         for p in profs:
             if getattr(p, 'is_number_counts', False):
-                dB = dB - halomod_large_scale_bias(cosmo, hmc, aa, p) * (B1h + B2h + B3h)
+                #The large-scale bias, at k = 0.01/Mpc. The anchors keep the grid of CCL's FFTLog wide.
+                b  = ccl.halos.halomod_bias_1pt(cosmo, hmc, np.insert(_K_ANCHORS, 1, 1e-2), aa, p)[1]
+                dB = dB - b * (B1h + B2h + B3h)
         out[ia] = dB
 
     return out

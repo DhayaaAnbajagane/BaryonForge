@@ -19,7 +19,6 @@ Test index:
     test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
     test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
     test_low_mem_batches_match: checks the bispectrum and its response do not depend on the batches of triangles.
-    test_large_scale_bias: checks the large-scale amplitude is 1 for matter and matches pyccl's I_1_1 for pressure.
     test_calculator_follows_parameter_updates: checks a reused FlexibleHMCalculator after set_parameter on its profile.
     test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
     test_bihalofit_matches_reference_code: checks the BiHalofit port against the C reference (z = 0, 1).
@@ -32,7 +31,7 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from defaults import ccl_dict, bpar_S19, bpar_S25
+from defaults import ccl_dict, bpar_S19
 
 
 @pytest.fixture(scope="module")
@@ -313,27 +312,6 @@ def test_low_mem_batches_match(cosmo, hmc, monkeypatch):
     q    = np.array(list(itertools.product(np.linspace(1, 2, 6), repeat = 3))).T
     B    = bfg.utils.halomod_bispectrum(cosmo, hmc, *q, 1.0, prof)
     np.testing.assert_allclose([bfg.utils.halomod_bispectrum(cosmo, hmc, *t, 1.0, prof) for t in q.T[::25]], B[::25], rtol = 1e-10)
-
-
-def test_large_scale_bias(cosmo, hmc):
-    a = np.array([0.5, 1.0])
-    np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, hmc, a, _nfw()), 1, rtol = 1e-3)
-
-    #For pressure, the same as pyccl when the anchor wavenumbers are requested too
-    prs = ccl.halos.HaloProfilePressureGNFW(mass_def = ccl.halos.massdef.MassDef200c)
-    ref = [ccl.halos.halomod_bias_1pt(cosmo, hmc, np.array([1e-4, 1e-2, 1e2]), aa, prs)[1] for aa in a]
-    np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, hmc, a, prs), ref, rtol = 1e-10)
-    assert np.ndim(bfg.utils.halomod_large_scale_bias(cosmo, hmc, 1.0, prs)) == 0
-
-    #Steep matter profiles, for which CCL's FFTLog is inaccurate at very small wavenumbers
-    par  = {**bpar_S25, 'r_steps' : 200}
-    rho  = ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)
-    DMB  = bfg.Profiles.Schneider25.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par) / rho
-    DMB.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 1000)
-    Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(bfg.Profiles.Schneider25.DarkMatter(**par), r_min = 1e-6, r_max = 1e2, N_int = 500)
-    flex = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', mass_def = ccl.halos.massdef.MassDef200c,
-                                          log10M_min = 9, log10M_max = 16, nM = 48, halo_m_to_mtot = Mtot)
-    np.testing.assert_allclose(bfg.utils.halomod_large_scale_bias(cosmo, flex, a, DMB), 1, atol = 0.03)
 
 
 def test_calculator_follows_parameter_updates(cosmo):

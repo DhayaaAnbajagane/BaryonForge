@@ -564,7 +564,7 @@ def test_halomod_bispectrum_response(cosmo, two_fields):
         is_number_counts = True
     c = Counts(mass_def = hmc.mass_def, concentration = p[0].concentration, fourier_analytic = True)
     B = bfg.utils.halomod_bispectrum(cosmo, hmc, *k, 0.7, p[0])
-    b = bfg.utils.halomod_large_scale_bias(cosmo, hmc, 0.7, p[0])
+    b = ccl.halos.halomod_bias_1pt(cosmo, hmc, np.array([1e-4, 1e-2, 1e2]), 0.7, p[0])[1]
     np.testing.assert_allclose(R(*k, 0.7, c, prof2 = p[0], prof3 = p[0]), R(*k, 0.7, p[0]) - b * B, rtol = 1e-10)
 
 
