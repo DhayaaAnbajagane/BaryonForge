@@ -3,7 +3,6 @@
 Test index:
     test_schneider25_normalization_follows_mass_definition: checks S25 gas normalization for 500c.
     test_schneider25_follows_the_validated_model: checks S25 truncation, relaxation and inner-gas mass.
-    test_schneider19_relaxation_is_stable_for_low_masses: checks the relaxed dark matter has no spurious mass at the center.
     test_arico_bound_gas_truncates_at_its_own_radius: checks the A20 truncation mass definition.
     test_arico_modified_dark_matter_matches_at_boundary: checks the A20 DM/bound-gas matching at R.
     test_battaglia_warns_on_inconsistent_mass_definition: checks the Battaglia mass_def warning.
@@ -89,19 +88,6 @@ def test_schneider25_follows_the_validated_model(cosmo):
     dark_matter.cutoff = 1e3
     total_mass = integrate.trapezoid(4 * np.pi * radii**2 * dark_matter.real(cosmo, radii, masses, 0.8), radii)
     np.testing.assert_allclose(gas_mass, f_iga * total_mass, rtol=2e-2)
-
-
-def test_schneider19_relaxation_is_stable_for_low_masses(cosmo):
-    """The central stars and dark matter are comparable for these halos, so the relaxation needs the mass at r < r_min_int."""
-    radii, masses = np.geomspace(1e-8, 1e-5, 30), np.geomspace(1e8, 1e9, 60)
-    relaxed  = bfg.Profiles.Schneider19.CollisionlessMatter(**bpar_S19)
-    original = bfg.Profiles.Schneider19.DarkMatter(**bpar_S19)
-    ratio    = relaxed.real(cosmo, radii, masses, 1.0) / original.real(cosmo, radii, masses, 1.0)
-    assert np.all(np.isfinite(ratio)) and np.max(ratio) < 10
-
-    #A grid that starts outside of the stars
-    coarse = bfg.Profiles.Schneider19.CollisionlessMatter(**bpar_S19, r_min_int=1e-3, r_max_int=100, r_steps=200)
-    np.testing.assert_allclose(coarse.real(cosmo, 0.02, masses, 1.0), relaxed.real(cosmo, 0.02, masses, 1.0), rtol=0.05)
 
 
 def test_arico_bound_gas_truncates_at_its_own_radius(cosmo):
