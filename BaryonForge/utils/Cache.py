@@ -354,6 +354,14 @@ class CachedProfile(BaseBFGProfiles):
         return self.Profile.is_number_counts
 
 
+    def __eq__(self, other):
+        #CCL compares profiles in its halo model functions. Its own comparison would use the attributes of one input
+        #profile for the other, which may not have them.
+        return (self is other) or ((type(self) is type(other)) and (self.Profile == other.Profile))
+
+    __hash__ = BaseBFGProfiles.__hash__
+
+
     def clear_cache(self):
         """Remove all cached evaluations, e.g. after the input profile was modified directly."""
         for m in self.methods:
@@ -393,9 +401,13 @@ class CachedProfile(BaseBFGProfiles):
 
     def __str_prf__(self):
 
-        return f"Cached[{self.Profile.__str_prf__()}]"
+        #CCL profiles do not have these methods, only a name
+        name = self.Profile.__str_prf__() if isinstance(self.Profile, BaseBFGProfiles) else type(self.Profile).__name__
+        return f"Cached[{name}]"
     
-    def __str_par__(self): return self.Profile.__str_par__()
+    def __str_par__(self):
+
+        return self.Profile.__str_par__() if isinstance(self.Profile, BaseBFGProfiles) else ""
 
 
 class CachedHODProfile(CachedProfile, ccl.halos.profiles.hod.HaloProfileHOD):

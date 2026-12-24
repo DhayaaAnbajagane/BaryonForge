@@ -989,6 +989,18 @@ def test_cached_ccl_profiles_in_halo_model(cosmo):
         rtol=1e-12,
     )
 
+    #CCL compares the two profiles of a cross-spectrum, also if they are of different types
+    pressure = ccl.halos.HaloProfilePressureGNFW(mass_def=mass_def)
+    np.testing.assert_allclose(
+        ccl.halos.halomod_power_spectrum(cosmo, hmc, k, 0.8, CachedProfile(nfw), prof2=CachedProfile(pressure)),
+        ccl.halos.halomod_power_spectrum(cosmo, hmc, k, 0.8, nfw, prof2=pressure),
+        rtol=1e-12,
+    )
+    assert CachedProfile(nfw) == CachedProfile(nfw)
+    assert CachedProfile(nfw) != CachedProfile(pressure)
+    assert str(CachedProfile(nfw)) == "Cached[HaloProfileNFW]"
+    assert hash(CachedProfile(nfw)) == hash(CachedProfile(nfw))
+
 
 def test_cached_profile_update_parameters_clears_cache(cosmo):
     mass_def = ccl.halos.massdef.MassDef200c
@@ -1024,6 +1036,13 @@ def test_cached_profile_set_parameter_clears_cache(cosmo):
     #A profile that holds the cached profile also clears its cache when setting parameters
     holder = cached * 2
     holder.set_parameter("theta_ej", 8)
+    np.testing.assert_allclose(cached.real(cosmo, radii, 1.0e14, 0.8), gas(theta_ej=8).real(cosmo, radii, 1.0e14, 0.8))
+
+    #Restoring the parameters after building a table, in the same way
+    records = bfg.utils.Tabulate._record_parameters(holder, ["theta_ej"])
+    holder.set_parameter("theta_ej", 5)
+    cached.real(cosmo, radii, 1.0e14, 0.8)
+    bfg.utils.Tabulate._restore_parameters(records)
     np.testing.assert_allclose(cached.real(cosmo, radii, 1.0e14, 0.8), gas(theta_ej=8).real(cosmo, radii, 1.0e14, 0.8))
 
     #Modifying the input profile directly requires clear_cache

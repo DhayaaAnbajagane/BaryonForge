@@ -36,7 +36,9 @@ class FlexibleHMCalculator(HMCalculator):
         the halo bias function to use
     halo_m_to_mtot : function
         A function that converts M_delta mass to M_tot (latter integrated to r = infinity).
-        Use an instance of the :class:`~BaryonForge.Profiles.misc.Mdelta_to_Mtot` class.
+        Use an instance of the :class:`~BaryonForge.Profiles.misc.Mdelta_to_Mtot` class. It is called
+        every time a halo model quantity is computed, so if its profile is slow to evaluate (not tabulated), wrap the
+        profile in :class:`~BaryonForge.utils.Cache.CachedProfile`.
     mass_def : str or :class:`~pyccl.halos.massdef.MassDef`
         the halo mass definition to use
     log10M_min : float
@@ -269,7 +271,8 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     profiles, so it is three times more sensitive than the power spectrum to the FFTLog accuracy of
     :math:`u(k|M)`. CCL's FFTLog overestimates the profiles by a constant fraction of roughly
     :math:`(3 + q)\\ln(10) / n` (``q = plaw_fourier``, ``n = n_per_decade``), e.g. about 0.7% in the
-    bispectrum for ``n_per_decade = 1000`` and ``plaw_fourier = -2``.
+    bispectrum for ``n_per_decade = 1000`` and ``plaw_fourier = -2``. The error is larger for the matter profiles of
+    Schneider25 at high redshift and small wavenumbers, so use at least 1000 for these.
 
     For the matter bispectrum, the 1-halo term and the pair integral of the 2-halo term do not vanish
     on large scales, while the true bispectrum approaches tree level. Use ``suppress_1h`` and
@@ -449,7 +452,8 @@ def halomod_large_scale_bias(cosmo, hmc, a, prof):
 
     so that the 3-halo term of :func:`halomod_bispectrum` approaches
     :math:`b_{u_1} b_{u_2} b_{u_3} B_{\\rm tree}` on large scales. It is 1 for (normalized) matter
-    profiles, up to the FFTLog accuracy of the profiles, and the bias-weighted mean pressure for a
+    profiles, up to the numerical accuracy of the profiles (e.g. 3% for Schneider25 at :math:`z = 3`), and the
+    bias-weighted mean pressure for a
     pressure profile. It is the large-scale limit of :func:`pyccl.halos.halomod_bias_1pt`, but evaluated
     as in :func:`halomod_bispectrum` (with the same anchor wavenumbers, see its documentation), since
     requesting a single small wavenumber from CCL's FFTLog is inaccurate. Use it for the ``b_lin``

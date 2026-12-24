@@ -32,7 +32,7 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _angular_triplets
+from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _AngularTriplets
 from scipy.integrate import quad, trapezoid
 from scipy.special import spherical_jn
 from defaults import ccl_dict, bpar_S19
@@ -351,10 +351,10 @@ def test_triangle_bins():
     assert len(b1) == count
 
     #Multipoles: every bin triplet has an integer triangle with an even sum, and none is missed
-    for ordered in (True, False):
-        m = bfg.utils.triangle_bins([2, 6, 11, 17], ordered = ordered, multipoles = True)
-        c = bfg.utils.triangle_bins([2, 6, 11, 17], ordered = ordered)
-        nonempty = [_angular_triplets(c[0][i], c[1][i], c[2][i])[1].size > 0 for i in range(len(c[0]))]
+    for ordered, edges in itertools.product((True, False), ([2, 6, 11, 17], [1, 2, 3, 4, 6])):
+        m = bfg.utils.triangle_bins(edges, ordered = ordered, multipoles = True)
+        c = bfg.utils.triangle_bins(edges, ordered = ordered)
+        nonempty = [_AngularTriplets(c[0][i], c[1][i], c[2][i]).size > 0 for i in range(len(c[0]))]
         assert len(m[0]) == sum(nonempty) < len(c[0])
 
     #Round-off: bins that only touch do not contain closed triangles
@@ -362,11 +362,21 @@ def test_triangle_bins():
     assert len(b[0]) == len(bfg.utils.triangle_bins(np.arange(1, 11))[0])
     assert np.all(bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : k1, *b) > 0)
 
+    #For 10 bins per decade, 10^0.3 is just below 2, so some of the bins only have a few closed triangles in a corner
+    b = bfg.utils.triangle_bins(np.geomspace(0.01, 0.1, 11))
+    k = bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : np.stack([k1, k2, k3]), *b)
+    for x, bi in zip(k, b): assert np.all((x > bi[:, 0]) & (x < bi[:, 1]))
+    assert np.all(2 * k.max(axis = 0) < k.sum(axis = 0))
+    f = lambda k1, k2, k3 : (k1 * k2 * k3)**-1.5
+    np.testing.assert_allclose(bfg.utils.bin_averaged_bispectrum(f, *b), bfg.utils.bin_averaged_bispectrum(f, *b, n_quad = 24), rtol = 2e-3)
+    with pytest.raises(ValueError):
+        bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : k1, (1, 2), (1, 2), (4, 5))
+
     with pytest.raises(ValueError):
         bfg.utils.triangle_bins([10, 5, 20])
 
 
-def test_bin_averaged_angular_bispectrum():
+def test_bin_averaged_angular_bispectrum(monkeypatch):
     f = lambda l1, l2, l3 : np.stack([l1 * l2 + l3, np.ones_like(l1)])
     b = ((2, 6), (3, 8), (4, 9))
 
@@ -386,8 +396,13 @@ def test_bin_averaged_angular_bispectrum():
     samp = bfg.utils.bin_averaged_angular_bispectrum(f, *b, max_triplets = 20000, seed = 1)
     np.testing.assert_allclose(samp, full, rtol = 1e-2)
 
+    #The results do not depend on the size of the blocks in which the triplets are computed
+    monkeypatch.setattr(_AngularTriplets, 'SIZE', 50_000)
+    np.testing.assert_allclose(bfg.utils.bin_averaged_angular_bispectrum(f, *b), full, rtol = 1e-12)
+    np.testing.assert_allclose(bfg.utils.bin_averaged_angular_bispectrum(f, *b, max_triplets = 20000, seed = 1), samp, rtol = 1e-12)
 
-def test_angular_bispectrum_cov_G():
+
+def test_angular_bispectrum_cov_G(monkeypatch):
     rng  = np.random.default_rng(0)
     ell  = np.arange(60)
     #A positive-definite 3x3 matrix of spectra for three tracers
@@ -408,24 +423,39 @@ def test_angular_bispectrum_cov_G():
     cov  = bfg.utils.angular_bispectrum_cov_G(diag, (16, 17), (16, 17), (16, 17))
     np.testing.assert_allclose(cov[0, 0], cls[0, 0, 16] * cls[1, 1, 16] * cls[2, 2, 16] / N, rtol = 1e-12)
 
-    #Binned covariance against a direct double sum over the triplets of the two bins
+    #Binned covariance against a direct double sum over the triplets of the two bins. The spectra between the legs of two
+    #different bispectra are not symmetric
+    cls = cls * rng.uniform(0.5, 1.5, cls.shape)
     b1, b2, b3 = bfg.utils.triangle_bins([2, 6, 11, 17], ordered = False, multipoles = True)
     cov = bfg.utils.angular_bispectrum_cov_G(cls, b1, b2, b3)
-    trips = [_angular_triplets(b1[i], b2[i], b3[i]) for i in range(len(b1))]
+    trips = [next(_AngularTriplets(b1[i], b2[i], b3[i]).blocks()) for i in range(len(b1))]
     perms = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]
-    for A, B in [(0, 0), (1, 3), (4, 9), (7, 2), (len(b1) - 1, len(b1) - 2)]:
-        (tA, NA), (tB, NB) = trips[A], trips[B]
+    def reference(A, B):
+        (tA, NA), (tB, NB) = A, B
         ref = 0
         for t, n in zip(tA, NA):
             for tp, n_p in zip(tB, NB):
                 #Wick pairings of leg i (first) with leg s[i] (second): needs equal multipoles
                 c = sum(np.prod([cls[i, s[i], t[i]] for i in range(3)]) for s in perms if all(tp[s[i]] == t[i] for i in range(3)))
                 ref += n * n_p * c / n  #Cov(b_t, b_t') = Cov(B_t, B_t') / N_t for t' a permutation of t
-        np.testing.assert_allclose(cov[A, B], ref / NA.sum() / NB.sum(), rtol = 1e-12, atol = 1e-30)
+        return ref / NA.sum() / NB.sum()
+
+    for A, B in [(0, 0), (1, 3), (4, 9), (7, 2), (len(b1) - 1, len(b1) - 2)]:
+        np.testing.assert_allclose(cov[A, B], reference(trips[A], trips[B]), rtol = 1e-12, atol = 1e-30)
+
+    #Different bins for the second bispectrum, that partially overlap those of the first
+    b = [(2, 9), (2, 8), (2, 13)]
+    covAB = bfg.utils.angular_bispectrum_cov_G(cls, b1, b2, b3, l1_bins_b = b[0], l2_bins_b = b[1], l3_bins_b = b[2])
+    for A in range(0, len(b1), 2):
+        np.testing.assert_allclose(covAB[A, 0], reference(trips[A], next(_AngularTriplets(*b).blocks())), rtol = 1e-12)
 
     #Swapping the two bispectra transposes the covariance
     covT = bfg.utils.angular_bispectrum_cov_G(np.swapaxes(cls, 0, 1), b1, b2, b3)
     np.testing.assert_allclose(covT, cov.T, rtol = 1e-12)
+
+    #The triplets are computed in blocks for wide bins
+    monkeypatch.setattr(_AngularTriplets, 'SIZE', 50)
+    np.testing.assert_allclose(bfg.utils.angular_bispectrum_cov_G(cls, b1, b2, b3), cov, rtol = 1e-12)
 
     with pytest.raises(ValueError):
         bfg.utils.angular_bispectrum_cov_G(cls[:2], b1, b2, b3)

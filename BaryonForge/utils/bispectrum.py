@@ -8,7 +8,6 @@ from scipy.signal import lfilter
 from scipy.integrate import simpson, trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix, diags
-from scipy.special import gammaln
 from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _fourier_profiles, _integrator_b2,
                         halomod_bispectrum, halomod_large_scale_bias)
 
@@ -103,19 +102,25 @@ def _check_bins(bins, name):
 
 
 def _continuum_triangles(b1, b2, b3, n_quad):
-    #Gauss-Legendre quadrature of int dk1 dk2 dk3 k1 k2 k3 over the bin, where the k3
-    #interval is clipped to the triangle inequality |k1 - k2| <= k3 <= k1 + k2.
+    #Gauss-Legendre quadrature of int dk1 dk2 dk3 k1 k2 k3 over the bin. The k3 interval is clipped to the triangle
+    #inequality |k1 - k2| <= k3 <= k1 + k2, and those of k1 and k2 to the values for which some k3 in the bin closes.
     x, w = np.polynomial.legendre.leggauss(n_quad)
     x, w = (x + 1) / 2, w / 2
 
-    k1 = b1[0] + (b1[1] - b1[0]) * x
-    k2 = b2[0] + (b2[1] - b2[0]) * x
-    k1, k2 = np.meshgrid(k1, k2, indexing = 'ij')
-    w12    = np.outer(w * (b1[1] - b1[0]), w * (b2[1] - b2[0]))
+    lo = max(b1[0], b3[0] - b2[1], b2[0] - b3[1])
+    hi = max(min(b1[1], b2[1] + b3[1]), lo)
+    k1 = (lo + (hi - lo) * x)[:, None]
+    w1 = (w * (hi - lo))[:, None]
+
+    lo  = np.maximum(b2[0], np.maximum(b3[0] - k1, k1 - b3[1]))
+    hi  = np.maximum(np.minimum(b2[1], k1 + b3[1]), lo)
+    k2  = lo + (hi - lo) * x
+    w12 = w1 * (hi - lo) * w
+    k1  = np.broadcast_to(k1, k2.shape)
 
     lo = np.maximum(b3[0], np.abs(k1 - k2))
     hi = np.minimum(b3[1], k1 + k2)
-    ok = hi > lo
+    ok = (hi > lo) & (w12 > 0)
 
     k1, k2, w12, lo, hi = k1[ok], k2[ok], w12[ok], lo[ok], hi[ok]
     k3  = lo[:, None] + (hi - lo)[:, None] * x[None, :]
@@ -211,8 +216,8 @@ def bin_averaged_bispectrum(b_of_k, k1_bins, k2_bins, k3_bins, *, method = 'cont
 
     - ``'continuum'``: the infinite-volume limit, where the density of triangles is
       :math:`8\\pi^2 k_1 k_2 k_3\\,dk_1\\,dk_2\\,dk_3`. The average is computed with Gauss-Legendre
-      quadrature in :math:`k_1, k_2` and in :math:`k_3`, with the :math:`k_3` interval clipped
-      to the triangle inequality, :math:`|k_1 - k_2| \\leq k_3 \\leq k_1 + k_2`.
+      quadrature in :math:`k_1, k_2` and in :math:`k_3`, with the intervals clipped to the triangle
+      inequality, :math:`|k_1 - k_2| \\leq k_3 \\leq k_1 + k_2`.
     - ``'discrete'``: the average over the discrete modes :math:`\\mathbf{q} = k_f\\mathbf{n}` of a
       periodic box of side ``boxsize``, with :math:`k_f = 2\\pi/L` and integer :math:`\\mathbf{n}`,
       as measured by FFT-based estimators. The average is estimated from ``n_samples`` triangles
@@ -238,8 +243,8 @@ def bin_averaged_bispectrum(b_of_k, k1_bins, k2_bins, k3_bins, *, method = 'cont
         either ``'continuum'`` (default) or ``'discrete'``.
     n_quad : int
         number of Gauss-Legendre nodes along each of the three sides, for the ``'continuum'`` method.
-        Default is 8. The error can be several percent for wide bins where only a small fraction of the triangles close
-        (up to 7% for 5 logarithmic bins per decade), and 32 nodes reduce it to 0.1%.
+        Default is 8, for which the error is below 0.5% for 3 to 10 logarithmic bins per decade. It is below 0.1% for 16
+        nodes.
     boxsize : float
         side of the box in comoving Mpc, required for the ``'discrete'`` method.
     n_samples : int
@@ -768,7 +773,8 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
         the kernels in the non-Limber correction are smoothly suppressed below
         :math:`\\chi_t = {\\rm max}[{\\tt fkem\\_chi\\_min}, (\\ell + 1/2) / (10\\,{\\rm Mpc}^{-1})]`, in comoving Mpc,
         in both its exact and Limber parts, so this only removes the region where the Limber approximation
-        is accurate. Default is 1.
+        is accurate. Default is 1. With three tSZ legs and :math:`\\ell = 2`, the low redshifts matter more, and the
+        correction changes by about 10% for smaller values (0.25 is converged).
     fkem_Nchi : int
         number of samples of the logarithmic grid (from :math:`10^{-2}` to :math:`10^6` Mpc) used by FFTLog in
         the non-Limber correction. Default is :math:`2^{14}`. A kernel with sharp edges that is only :math:`0.01` wide in
@@ -846,25 +852,67 @@ def _wigner3j_000_sq(l1, l2, l3):
     #The squared Wigner 3j symbol (l1 l2 l3; 0 0 0) for integer multipoles, which vanishes unless
     #l1 + l2 + l3 is even and the multipoles close a triangle (e.g. Edmonds 1957, eq. 3.7.17).
     l1, l2, l3 = [np.asarray(l, dtype = int) for l in (l1, l2, l3)]
-    L  = l1 + l2 + l3
-    g  = L // 2
-    ok = (L % 2 == 0) & (l3 >= np.abs(l1 - l2)) & (l3 <= l1 + l2)
-    tab = gammaln(np.arange(np.max(L, initial = 0) + 2) + 1.0)    #ln(n!)
-    lf  = lambda n : tab[np.where(ok, n, 0)]
-    out = (lf(L - 2 * l1) + lf(L - 2 * l2) + lf(L - 2 * l3) - lf(L + 1)
-           + 2 * (lf(g) - lf(g - l1) - lf(g - l2) - lf(g - l3)))
-    return np.where(ok, np.exp(out), 0.0)
+    g  = (l1 + l2 + l3) // 2
+    ok = ((l1 + l2 + l3) % 2 == 0) & (l3 >= np.abs(l1 - l2)) & (l3 <= l1 + l2)
+    #In terms of c(n) = (2n)!/(n! 2^n)^2, it is c(g - l1) c(g - l2) c(g - l3) / [(2g + 1) c(g)], with g = (l1 + l2 + l3)/2
+    n  = np.arange(1, np.max(g, initial = 0) + 1)
+    c  = np.cumprod(np.r_[1, 1 - 1 / (2 * n)])
+    l1, l2, l3 = [np.where(ok, l, 0) for l in (l1, l2, l3)]
+    g  = np.where(ok, g, 0)
+    return np.where(ok, c[g - l1] * c[g - l2] * c[g - l3] / ((2 * g + 1) * c[g]), 0.0)
 
 
-def _angular_triplets(b1, b2, b3):
-    #The integer triplets (l1, l2, l3) in a bin (each with lo <= l < hi) that close and have an even sum,
-    #and their number of full-sky modes N = (2 l1 + 1)(2 l2 + 1)(2 l3 + 1)/(4 pi) (l1 l2 l3; 0 0 0)^2
-    ax = [np.arange(int(np.ceil(b[0])), int(np.ceil(b[1]))) for b in (b1, b2, b3)]
-    L  = np.meshgrid(*ax, indexing = 'ij', sparse = True)
-    ok = ((L[0] + L[1] + L[2]) % 2 == 0) & (L[2] >= np.abs(L[0] - L[1])) & (L[2] <= L[0] + L[1])
-    t  = np.stack([a[n] for a, n in zip(ax, np.nonzero(ok))], axis = -1)
-    N  = np.prod(2.0 * t + 1, axis = -1) / (4 * np.pi) * _wigner3j_000_sq(*t.T)
-    return t, N
+class _AngularTriplets(object):
+    """The integer triplets (l1, l2, l3) in a bin (each with lo <= l < hi) that close and have an even sum, and their number
+    of full-sky modes N = (2 l1 + 1)(2 l2 + 1)(2 l3 + 1)/(4 pi) (l1 l2 l3; 0 0 0)^2.
+
+    A wide bin at large multipoles has too many triplets (10^9 or more) to keep in memory, so they are computed in blocks of
+    l1, and only stored if there is a single block."""
+
+    #Approximate number of (l1, l2, l3) in each block
+    SIZE = 2_000_000
+
+    def __init__(self, b1, b2, b3):
+
+        self.ax = [np.arange(int(np.ceil(b[0])), int(np.ceil(b[1]))) for b in (b1, b2, b3)]
+        self.n  = max(1, self.SIZE // max(self.ax[1].size * self.ax[2].size, 1))
+        self.stored = None
+
+        #The number of triplets, the largest multipole, and the sum of N in each block
+        self.size, self.lmax, sums = 0, 0, []
+        for t, N in self.blocks():
+            self.size += N.size
+            self.lmax  = max(self.lmax, np.max(t, initial = 0))
+            sums.append(np.sum(N))
+        self.cdf = np.cumsum(sums)
+        self.sum = self.cdf[-1] if len(sums) > 0 else 0
+        if len(sums) == 1: self.stored = (t, N)
+
+
+    def blocks(self):
+        """The triplets, with shape (N_triplets, 3), and their number of modes, for every block."""
+        if self.stored is not None:
+            yield self.stored
+            return
+        for i in range(0, self.ax[0].size, self.n):
+            ax = [self.ax[0][i:i + self.n], *self.ax[1:]]
+            L  = np.meshgrid(*ax, indexing = 'ij', sparse = True)
+            ok = ((L[0] + L[1] + L[2]) % 2 == 0) & (L[2] >= np.abs(L[0] - L[1])) & (L[2] <= L[0] + L[1])
+            t  = np.stack([a[n] for a, n in zip(ax, np.nonzero(ok))], axis = -1)
+            yield t, (2.0 * t[:, 0] + 1) * (2 * t[:, 1] + 1) * (2 * t[:, 2] + 1) / (4 * np.pi) * _wigner3j_000_sq(*t.T)
+
+
+    def draw(self, n, rng):
+        """n random triplets, with replacement and a probability proportional to N."""
+        x   = rng.random(n) * self.sum
+        b   = np.minimum(np.searchsorted(self.cdf, x, side = 'right'), self.cdf.size - 1)
+        out = np.zeros([n, 3], dtype = int)
+        for i, (t, N) in enumerate(self.blocks()):
+            m = b == i
+            if not np.any(m): continue
+            j = np.searchsorted(np.cumsum(N), x[m] - (self.cdf[i - 1] if i > 0 else 0), side = 'right')
+            out[m] = t[np.minimum(j, N.size - 1)]
+        return out
 
 
 def _check_angular_bins(l1_bins, l2_bins, l3_bins):
@@ -876,9 +924,9 @@ def _check_angular_bins(l1_bins, l2_bins, l3_bins):
 
 
 def _bin_triplets(bins):
-    #The triplets of every bin and their number of modes (see _angular_triplets)
-    out   = [_angular_triplets(*[b[i] for b in bins]) for i in range(bins[0].shape[0])]
-    empty = [i for i, (_, N) in enumerate(out) if N.size == 0]
+    #The triplets of every bin and their number of modes
+    out   = [_AngularTriplets(*[b[i] for b in bins]) for i in range(bins[0].shape[0])]
+    empty = [i for i, trip in enumerate(out) if trip.size == 0]
     if len(empty) > 0:
         raise ValueError(f"Bins {empty} contain no closed multipole triangles with an even sum.")
     return out
@@ -888,10 +936,11 @@ def _sample_triplets(triplets, max_triplets, rng):
     #Flattens the triplets of all bins, as (triplets, bin index, weight), with weights that sum to 1 in each bin.
     #Bins with more than max_triplets triplets are replaced by that many mode-weighted random draws.
     t, w = [], []
-    for ti, N in triplets:
-        if (max_triplets is not None) and (N.size > max_triplets):
-            ti = ti[rng.choice(N.size, size = max_triplets, p = N / N.sum())]
-            N  = np.ones(max_triplets)
+    for trip in triplets:
+        if (max_triplets is not None) and (trip.size > max_triplets):
+            ti, N = trip.draw(max_triplets, rng), np.ones(max_triplets)
+        else:
+            ti, N = [np.concatenate(x) for x in zip(*trip.blocks())]
         t.append(ti)
         w.append(N / N.sum())
     ind = np.repeat(np.arange(len(t)), [wi.size for wi in w])
@@ -1019,25 +1068,27 @@ def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None
 
     tripA  = _bin_triplets(binsA)
     tripB  = tripA if binsB is binsA else _bin_triplets(binsB)
-    WA, WB = [np.array([np.sum(N) for _, N in trip]) for trip in (tripA, tripB)]
-    cls = _check_cls(cls, max(np.max(t) for t, _ in tripA + tripB))
+    WA, WB = [np.array([t.sum for t in trip]) for trip in (tripA, tripB)]
+    cls = _check_cls(cls, max(t.lmax for t in tripA + tripB))
 
     loB = np.stack([b[:, 0] for b in binsB], axis = 1)
     hiB = np.stack([b[:, 1] for b in binsB], axis = 1)
 
     cov = np.zeros([len(tripA), len(tripB)])
-    for a, (t, N) in enumerate(tripA):
-        for s in itertools.permutations(range(3)):
-            #Leg i of the first bispectrum is paired with leg s[i] of the second, which then has multipole t[:, i]
-            tp = np.empty_like(t)
-            tp[:, list(s)] = t
-            w  = N * cls[0, s[0], t[:, 0]] * cls[1, s[1], t[:, 1]] * cls[2, s[2], t[:, 2]]
+    for a, t, N in ((a, t, N) for a, trip in enumerate(tripA) for t, N in trip.blocks() if N.size > 0):
+        tmin, tmax = t.min(axis = 0), t.max(axis = 0)
+        for p in itertools.permutations(range(3)):
+            #Leg i of the first bispectrum is paired with leg p[i] of the second, which then has multipole t[:, i]
+            lo, hi = loB[:, list(p)], hiB[:, list(p)]
 
-            #Only the bins that overlap the range of the paired triplets
-            cand = np.flatnonzero(np.all((loB <= tp.max(axis = 0)) & (hiB > tp.min(axis = 0)), axis = 1))
+            #Only the bins that overlap the range of the triplets
+            cand = np.flatnonzero(np.all((lo <= tmax) & (hi > tmin), axis = 1))
+            if cand.size == 0: continue
+
+            w = N * cls[0, p[0], t[:, 0]] * cls[1, p[1], t[:, 1]] * cls[2, p[2], t[:, 2]]
             for b in cand:
-                m = np.all((tp >= loB[b]) & (tp < hiB[b]), axis = 1)
-                cov[a, b] += np.sum(w[m])
+                inside     = np.all((lo[b] <= tmin) & (hi[b] > tmax))
+                cov[a, b] += np.sum(w if inside else w[np.all((t >= lo[b]) & (t < hi[b]), axis = 1)])
 
     return cov / np.outer(WA, WB) / fsky
 
@@ -1535,7 +1586,7 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
     if get_CT:
         if cls is None:
             raise ValueError("cls must be provided if get_CT is True.")
-        cls = _check_cls(cls, max(np.max(t) for t, _ in tripA + tripB))
+        cls = _check_cls(cls, max(t.lmax for t in tripA + tripB))
 
     #A single grid for all of the terms. In a bispectrum of get_BB, one leg has the field of a leg from the other bispectrum,
     #and the trispectra do not have the kernels of the two legs that are paired.
@@ -1759,7 +1810,8 @@ def angular_bispectrum_cov_SSC(cosmo, tracers, l1_bins, l2_bins, l3_bins, db_of_
         Default is 64.
     max_triplets, seed : int or None
         maximum number of triplets for the average of the response in each bin, and the seed of their random selection, see
-        :func:`bin_averaged_angular_bispectrum`.
+        :func:`bin_averaged_angular_bispectrum`. For the default of 300, the sampling noise of the variance is about 2% for
+        narrow bins (7 per decade) and 6% for wide ones (3 per decade).
 
     Returns
     -------
