@@ -297,7 +297,8 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     a : float or array_like
         scale factor(s).
     prof : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
-        profile for the leg with wavenumber ``k1``.
+        profile for the leg with wavenumber ``k1``. BaryonForge matter profiles should be divided by
+        the mean matter density first.
     prof2, prof3 : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
         profiles for the legs with wavenumbers ``k2`` and ``k3``. Default to ``prof``.
     p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
