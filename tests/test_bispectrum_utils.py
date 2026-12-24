@@ -1,14 +1,11 @@
 """Tests for the bispectrum binning and projection utilities in ``BaryonForge.utils.bispectrum``.
 
-The discrete bin averages are compared against a brute-force enumeration of all triangles of
-integer wavevectors, and the Limber projection against pyccl's ``angular_cl`` (using a third
-tracer whose kernel cancels the extra 1/chi^2 of the bispectrum). The exact (non-Limber) projection
+The Limber projection is compared against pyccl's ``angular_cl`` (using a third tracer whose kernel
+cancels the extra 1/chi^2 of the bispectrum). The exact (non-Limber) projection
 of the tree-level bispectrum is compared against an independent derivation, in which F_2 is written
 as a polynomial in k_c^2 and the powers of k_c act on the kernel through the radial Laplacian.
 
 Test index:
-    test_discrete_average_matches_enumeration: checks the 'discrete' average against all triangles of a small box.
-    test_continuum_average: checks the 'continuum' average against simple limits and the discrete one for k >> k_f.
     test_angular_bispectrum_matches_angular_cl: checks the Limber conventions against pyccl's angular_cl.
     test_green_function_matches_quadrature: checks the radial Green's function used for der_bessel = -1 legs.
     test_exact_tree_matches_independent_derivation: checks the exact tree-level projection at low multipoles.
@@ -19,7 +16,7 @@ Test index:
     test_wigner3j_000: checks the squared 3j symbols against sympy and the orthogonality relation.
     test_triangle_bins: checks the bin triplets close, and the ordered/unordered selections.
     test_bin_averaged_angular_bispectrum: checks the mode-weighted bin average and its sampled approximation.
-    test_angular_bispectrum_cov_G: checks the Gaussian covariance against symmetry factors and a direct double sum.
+    test_angular_bispectrum_cov_G: checks the Gaussian covariance against symmetry factors and the direct sum over pairings.
     test_default_limber_grid: checks the default distances of the integrals for mixes of narrow and broad kernels.
     test_halomod_bispectrum_response: checks the response against a separate universe, and the legs with number counts.
     test_angular_bispectrum_cov_SSC: checks the super-sample covariance against pyccl's angular_cl_cov_SSC.
@@ -41,47 +38,6 @@ from defaults import ccl_dict, bpar_S19
 @pytest.fixture(scope="module")
 def cosmo():
     return ccl.Cosmology(**ccl_dict)
-
-
-def _integer_grid(nmax):
-    ax = np.arange(-nmax, nmax + 1)
-    return np.stack(np.meshgrid(ax, ax, ax, indexing = 'ij'), axis = -1).reshape(-1, 3)
-
-
-def _test_fn(k1, k2, k3):
-    return np.stack([k1 * k2 + k3**2, 1 / (k1 * k2 * k3)])
-
-
-def test_discrete_average_matches_enumeration():
-    n  = _integer_grid(10)
-    n2 = np.sum(n**2, axis = -1)
-    L  = 2 * np.pi #So k_f = 1
-    for b in [((1, 2), (1, 2), (1, 2)), ((4, 5), (4, 5), (0.5, 2))]:
-        s1 = n[(n2 >= b[0][0]**2) & (n2 < b[0][1]**2)]
-        s2 = n[(n2 >= b[1][0]**2) & (n2 < b[1][1]**2)]
-        q3 = np.sum((s1[:, None] + s2[None, :])**2, axis = -1)
-        ok = (q3 >= b[2][0]**2) & (q3 < b[2][1]**2)
-        i, j = np.nonzero(ok)
-        ref  = _test_fn(np.linalg.norm(s1[i], axis = -1), np.linalg.norm(s2[j], axis = -1), np.sqrt(q3[ok])).mean(axis = -1)
-
-        B = bfg.utils.bin_averaged_bispectrum(_test_fn, *b, method = 'discrete', boxsize = L, n_samples = 200_000, seed = 1)
-        np.testing.assert_allclose(B[:, 0], ref, rtol = 3e-3)
-
-
-def test_continuum_average():
-    #A constant is unchanged, and the mean sides of a thin equilateral bin are its center
-    b = (0.1, 0.11)
-    np.testing.assert_allclose(bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : np.ones_like(k1), b, b, b), [1], rtol = 1e-12)
-    kmean = bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : np.stack([k1, k2, k3]), b, b, b)
-    np.testing.assert_allclose(kmean, 0.105, rtol = 2e-3)
-
-    #The quadrature converges, and agrees with the discrete average once k >> k_f
-    b  = ((0.05, 0.1), (0.2, 0.3), (0.2, 0.35))
-    B8 = bfg.utils.bin_averaged_bispectrum(_test_fn, *b, n_quad = 8)
-    B16 = bfg.utils.bin_averaged_bispectrum(_test_fn, *b, n_quad = 16)
-    Bd = bfg.utils.bin_averaged_bispectrum(_test_fn, *b, method = 'discrete', boxsize = 3000, n_samples = 200_000, seed = 2)
-    np.testing.assert_allclose(B8, B16, rtol = 1e-3)
-    np.testing.assert_allclose(Bd, B16, rtol = 2e-3)
 
 
 def test_angular_bispectrum_matches_angular_cl(cosmo):
@@ -358,19 +314,7 @@ def test_triangle_bins():
         assert len(m[0]) == sum(nonempty) < len(c[0])
 
     #Round-off: bins that only touch do not contain closed triangles
-    b = bfg.utils.triangle_bins(np.linspace(0.01, 0.1, 10))
-    assert len(b[0]) == len(bfg.utils.triangle_bins(np.arange(1, 11))[0])
-    assert np.all(bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : k1, *b) > 0)
-
-    #For 10 bins per decade, 10^0.3 is just below 2, so some of the bins only have a few closed triangles in a corner
-    b = bfg.utils.triangle_bins(np.geomspace(0.01, 0.1, 11))
-    k = bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : np.stack([k1, k2, k3]), *b)
-    for x, bi in zip(k, b): assert np.all((x > bi[:, 0]) & (x < bi[:, 1]))
-    assert np.all(2 * k.max(axis = 0) < k.sum(axis = 0))
-    f = lambda k1, k2, k3 : (k1 * k2 * k3)**-1.5
-    np.testing.assert_allclose(bfg.utils.bin_averaged_bispectrum(f, *b), bfg.utils.bin_averaged_bispectrum(f, *b, n_quad = 24), rtol = 2e-3)
-    with pytest.raises(ValueError):
-        bfg.utils.bin_averaged_bispectrum(lambda k1, k2, k3 : k1, (1, 2), (1, 2), (4, 5))
+    assert len(bfg.utils.triangle_bins(np.linspace(0.01, 0.1, 10))[0]) == len(bfg.utils.triangle_bins(np.arange(1, 11))[0])
 
     with pytest.raises(ValueError):
         bfg.utils.triangle_bins([10, 5, 20])
@@ -413,50 +357,38 @@ def test_angular_bispectrum_cov_G():
     auto = np.broadcast_to(cls[0, 0], (3, 3, ell.size))
     for l, Delta in [((10, 10, 10), 6), ((10, 10, 12), 2), ((10, 12, 14), 1)]:
         N   = np.prod(2 * np.array(l) + 1) / (4 * np.pi) * _wigner3j_000_sq(*l)
-        bin = [(li, li + 1) for li in l]
-        cov = bfg.utils.angular_bispectrum_cov_G(auto, *bin, fsky = 0.5)
+        cov = bfg.utils.angular_bispectrum_cov_G(auto, *l, fsky = 0.5)
+        assert cov.shape == (1, 1)
         np.testing.assert_allclose(cov[0, 0], Delta * np.prod([cls[0, 0, li] for li in l]) / N / 0.5, rtol = 1e-12)
 
     #Three uncorrelated tracers: only the pairing of each leg with itself contributes, even for equilateral triangles
     diag = cls * np.eye(3)[:, :, None]
     N    = 33**3 / (4 * np.pi) * _wigner3j_000_sq(16, 16, 16)
-    cov  = bfg.utils.angular_bispectrum_cov_G(diag, (16, 17), (16, 17), (16, 17))
+    cov  = bfg.utils.angular_bispectrum_cov_G(diag, 16, 16, 16)
     np.testing.assert_allclose(cov[0, 0], cls[0, 0, 16] * cls[1, 1, 16] * cls[2, 2, 16] / N, rtol = 1e-12)
 
-    #Binned covariance against a direct double sum over the triplets of the two bins. The spectra between the legs of two
-    #different bispectra are not symmetric
-    cls = cls * rng.uniform(0.5, 1.5, cls.shape)
-    b1, b2, b3 = bfg.utils.triangle_bins([2, 6, 11, 17], ordered = False, multipoles = True)
-    cov = bfg.utils.angular_bispectrum_cov_G(cls, b1, b2, b3)
-    trips = [next(_AngularTriplets(b1[i], b2[i], b3[i]).blocks()) for i in range(len(b1))]
-    perms = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]
-    def reference(A, B):
-        (tA, NA), (tB, NB) = A, B
-        ref = 0
-        for t, n in zip(tA, NA):
-            for tp, n_p in zip(tB, NB):
-                #Wick pairings of leg i (first) with leg s[i] (second): needs equal multipoles
-                c = sum(np.prod([cls[i, s[i], t[i]] for i in range(3)]) for s in perms if all(tp[s[i]] == t[i] for i in range(3)))
-                ref += n * n_p * c / n  #Cov(b_t, b_t') = Cov(B_t, B_t') / N_t for t' a permutation of t
-        return ref / NA.sum() / NB.sum()
+    #All of the closed triangles with a few multipoles, against the sum over the Wick pairings of leg i (first) with leg s[i]
+    #(second), which need equal multipoles. The spectra between the legs of two different bispectra are not symmetric
+    cls   = cls * rng.uniform(0.5, 1.5, cls.shape)
+    trips = np.array([t for t in itertools.product((4, 5, 6, 9), repeat = 3) if _wigner3j_000_sq(*t) > 0])
+    cov   = bfg.utils.angular_bispectrum_cov_G(cls, *trips.T)
+    def reference(t, tp):
+        return sum(np.prod([cls[i, s[i], t[i]] for i in range(3)]) for s in itertools.permutations(range(3))
+                   if all(tp[s[i]] == t[i] for i in range(3))) / (np.prod(2 * t + 1) / (4 * np.pi) * _wigner3j_000_sq(*t))
+    np.testing.assert_allclose(cov, [[reference(t, tp) for tp in trips] for t in trips], rtol = 1e-12)
 
-    for A, B in [(0, 0), (1, 3), (4, 9), (7, 2), (len(b1) - 1, len(b1) - 2)]:
-        np.testing.assert_allclose(cov[A, B], reference(trips[A], trips[B]), rtol = 1e-12, atol = 1e-30)
-
-    #Different bins for the second bispectrum, that partially overlap those of the first
-    b = [(2, 9), (2, 8), (2, 13)]
-    covAB = bfg.utils.angular_bispectrum_cov_G(cls, b1, b2, b3, l1_bins_b = b[0], l2_bins_b = b[1], l3_bins_b = b[2])
-    for A in range(0, len(b1), 2):
-        np.testing.assert_allclose(covAB[A, 0], reference(trips[A], next(_AngularTriplets(*b).blocks())), rtol = 1e-12)
-
-    #Swapping the two bispectra transposes the covariance
-    covT = bfg.utils.angular_bispectrum_cov_G(np.swapaxes(cls, 0, 1), b1, b2, b3)
-    np.testing.assert_allclose(covT, cov.T, rtol = 1e-12)
+    #A block of the matrix, and swapping the two bispectra
+    block = bfg.utils.angular_bispectrum_cov_G(cls, *trips[3:9].T, **dict(zip(('l1_b', 'l2_b', 'l3_b'), trips[5:].T)))
+    np.testing.assert_allclose(block, cov[3:9, 5:], rtol = 1e-12)
+    np.testing.assert_allclose(bfg.utils.angular_bispectrum_cov_G(np.swapaxes(cls, 0, 1), *trips.T), cov.T, rtol = 1e-12)
 
     with pytest.raises(ValueError):
-        bfg.utils.angular_bispectrum_cov_G(cls[:2], b1, b2, b3)
+        bfg.utils.angular_bispectrum_cov_G(cls[:2], *trips.T)
     with pytest.raises(ValueError):
-        bfg.utils.angular_bispectrum_cov_G(cls[..., :10], b1, b2, b3)
+        bfg.utils.angular_bispectrum_cov_G(cls[..., :8], *trips.T)
+    for bad in ((10, 11, 12), (10, 10, 22), (10.5, 10, 10), (0, 10, 10)):   #Odd sum, open, not integers, too small
+        with pytest.raises(ValueError):
+            bfg.utils.angular_bispectrum_cov_G(cls, *bad)
 
 
 def test_default_limber_grid(cosmo):
@@ -583,8 +515,7 @@ def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
     ell   = np.array([40, 100, 300])
     s2B   = (a, ccl.sigma2_B_disc(cosmo, a_arr = a, fsky = 0.2))
     ref   = ccl.angular_cl_cov_SSC(cosmo, T, T, ell = ell, t_of_kk_a = tk, sigma2_B = s2B)
-    bins  = [np.stack([l, l + 1], axis = 1) for l in (ell, ell, np.full(3, 2))]
-    f     = lambda **kw : bfg.utils.angular_bispectrum_cov_SSC(cosmo, [T, T, T3], *bins, lambda k1, k2, k3, a : resp(k1, a), **kw)
+    f     = lambda **kw : bfg.utils.angular_bispectrum_cov_SSC(cosmo, [T, T, T3], ell, ell, 2, lambda k1, k2, k3, a : resp(k1, a), **kw)
     cov   = f(fsky = 0.2)
     np.testing.assert_allclose(cov, ref, rtol = 3e-3)
 
@@ -594,14 +525,14 @@ def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
     #A given sigma2_B, and a second bispectrum with other fields
     np.testing.assert_allclose(f(sigma2_B = s2B), cov, rtol = 3e-3)
     np.testing.assert_allclose(f(fsky = 0.2, tracers_b = [T3, T, T], db_of_k_a_b = lambda k1, k2, k3, a : 2 * resp(k3, a),
-                                 l1_bins_b = bins[2], l3_bins_b = bins[0]), 2 * cov, rtol = 1e-10)
+                                 l1_b = 2, l3_b = ell), 2 * cov, rtol = 1e-10)
     with pytest.raises(ValueError):
         f(sigma2_B = (a[-3:], np.ones(3)))
 
 
 def test_covariance_with_baryonforge_profiles(cosmo, monkeypatch):
     #A run of the three covariances as they would be used: BaryonForge profiles that extend past R200c, a mix of fields and
-    #tracers, damped large-scale terms, and bins that share one, several or no multipoles
+    #tracers, damped large-scale terms, and triangles that share one, several or no multipoles
     par  = {**bpar_S19, 'r_steps' : 64}
     DMO  = bfg.Profiles.Schneider19.DarkMatter(**par)
     DMB  = bfg.Profiles.Schneider19.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par)
@@ -625,39 +556,33 @@ def test_covariance_with_baryonforge_profiles(cosmo, monkeypatch):
         Pk[i, j] = Pk[j, i] = ccl.angular_cl(cosmo, [WL, tSZ][i], [WL, tSZ][j], ell, p_of_k_a = P)
     cls   = np.array([[np.r_[0, Pk[i // 2, j // 2]] for j in range(3)] for i in range(3)])
 
-    bins  = bfg.utils.triangle_bins([20, 40, 100], ordered = False, multipoles = True)
-    G     = bfg.utils.angular_bispectrum_cov_G(cls, *bins, fsky = 0.3)
-    NG    = [bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, fsky = 0.3,
-                                                 max_triplets = 100, max_triplets_mixed = 30,
+    L     = np.array([[20, 30, 40], [30, 40, 20], [30, 30, 40], [30, 40, 50], [50, 50, 50], [30, 90, 100], [80, 90, 100]]).T
+    G     = bfg.utils.angular_bispectrum_cov_G(cls, *L, fsky = 0.3)
+    NG    = [bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *L, fsky = 0.3,
                                                  suppress_1h = lambda a : 0.03, suppress_2h = lambda a : 0.03,
                                                  **{f'get_{y}' : x == y for y in ('BB', 'CT', 'P6')}, **kw) for x in ('BB', 'CT', 'P6')]
     dB    = lambda k1, k2, k3, a : bfg.utils.halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, m, prof2 = m, prof3 = y)
-    SSC   = bfg.utils.angular_bispectrum_cov_SSC(cosmo, trs, *bins, dB, fsky = 0.3, max_triplets = 50, **kw)
+    SSC   = bfg.utils.angular_bispectrum_cov_SSC(cosmo, trs, *L, dB, fsky = 0.3, **kw)
 
-    n = bins[0].shape[0]
     for C in (G, *NG, SSC):
-        assert C.shape == (n, n) and np.all(np.isfinite(C)) and np.all(np.diag(C) > 0)
+        assert C.shape == (7, 7) and np.all(np.isfinite(C)) and np.all(np.diag(C) > 0)
         np.testing.assert_allclose(C, C.T, rtol = 1e-10)
-    #The first two legs have the same field, so exchanging them only repeats some of the bins. The covariance of the rest
-    #should be positive-definite
-    keep  = bins[0][:, 0] <= bins[1][:, 0]
-    total = (G + sum(NG) + SSC)[np.ix_(keep, keep)]
+    total = G + sum(NG) + SSC
     s     = np.sqrt(np.diag(total))
     assert np.linalg.eigvalsh(total / np.outer(s, s)).min() > 0
 
     #Values saved when the terms were validated against direct calculations and simulations, to catch unintended changes
-    saved = [[4.17860e-36, 2.13796e-37, 0.00000e+00],
-             [3.11636e-38, 2.79790e-39, 1.83670e-38],
-             [2.39452e-37, 1.83623e-38, 1.38797e-38],
-             [4.57860e-38, 9.50048e-39, 2.07066e-38],
-             [1.13322e-39, 2.72559e-40, 5.55380e-40]]
+    saved = [[2.68662e-32, 4.64235e-34, 7.41915e-33],
+             [5.20631e-37, 5.03250e-39, 8.24677e-37],
+             [4.30386e-36, 7.38174e-38, 1.88930e-36],
+             [7.71145e-38, 2.83794e-39, 6.08892e-38],
+             [1.75683e-39, 6.96663e-41, 1.58710e-39]]
     for C, ref in zip((G, *NG, SSC), saved):
-        np.testing.assert_allclose([C[1, 1], C[-2, -2], C[1, -2]], ref, rtol = 5e-3)
+        np.testing.assert_allclose([C[0, 0], C[-1, -1], C[0, 1]], ref, rtol = 1e-3)
 
-    #The distances, and the bins of the six-point terms, are split if the profiles take too much memory
-    f = lambda : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, get_BB = False,
-                                                     max_triplets = 20, max_triplets_mixed = 10, **kw)
+    #A block of the matrix. The distances are also split if the profiles take too much memory
+    f = lambda **k : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *L, **k, **kw)
     C = f()
+    np.testing.assert_allclose(f(l1_b = L[0][3:], l2_b = L[1][3:], l3_b = L[2][3:]), C[:, 3:], rtol = 1e-10)
     monkeypatch.setattr(_BispectrumCovNG, 'SIZE_LEGS', 1)
-    monkeypatch.setattr(_BispectrumCovNG, 'N_BINS', 3)
     np.testing.assert_allclose(f(), C, rtol = 1e-10)
