@@ -3,13 +3,14 @@ import itertools
 from contextlib import contextmanager
 import numpy as np
 import pyccl as ccl
+from numba import njit
 from scipy.fft import fht
 from scipy.signal import lfilter
 from scipy.integrate import simpson, trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix, diags
-from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _fourier_profiles, _integrator_b2,
-                        halomod_bispectrum, halomod_large_scale_bias)
+from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _batch_size, _fourier_profiles,
+                        _integrator_b2, halomod_bispectrum, halomod_large_scale_bias)
 
 __all__ = ['triangle_bins', 'bin_averaged_bispectrum', 'angular_bispectrum',
            'bin_averaged_angular_bispectrum', 'angular_bispectrum_cov_G', 'angular_bispectrum_cov_NG',
@@ -234,7 +235,7 @@ def bin_averaged_bispectrum(b_of_k, k1_bins, k2_bins, k3_bins, *, method = 'cont
         the bispectrum, with signature ``b_of_k(k1, k2, k3)`` for 1D arrays of triangle sides in
         comoving :math:`{\\rm Mpc}^{-1}`. The output can have any shape, as long as its last axis
         runs over the triangles, e.g.
-        ``lambda k1, k2, k3 : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, low_mem = True)``.
+        ``lambda k1, k2, k3 : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof)``.
         All samples of all bins are passed in a single call.
     k1_bins, k2_bins, k3_bins : array_like
         the edges :math:`[k_{\\rm lo}, k_{\\rm hi})` of each leg, in comoving :math:`{\\rm Mpc}^{-1}`,
@@ -476,6 +477,9 @@ class _FKEMBispectrum(object):
     Hankel transforms is not if the multipoles are very different.
     """
 
+    #Largest number of legs whose radial functions (about 1 MB each) are kept
+    MAX_CACHE = 1000
+
     def __init__(self, cosmo, tracers, p_of_k_a_lin, chi_min, n_grid):
 
         self.cosmo   = cosmo
@@ -576,7 +580,9 @@ class _FKEMBispectrum(object):
     def leg(self, tracer, ell, b = None):
         """Radial functions of a leg at integer multipole ell, with large-scale amplitude b(a)."""
         key = (id(tracer), id(b), ell)
-        if key in self.cache: return self.cache[key]
+        if key in self.cache:
+            self.cache[key] = self.cache.pop(key) #The most recently used ones are last
+            return self.cache[key]
 
         K, der = self._kernel(tracer, b)
         f   = tracer.get_f_ell(np.array([float(ell)]))[:, 0]
@@ -604,6 +610,7 @@ class _FKEMBispectrum(object):
             F[(L, q)] = (2 / np.pi * self._hankel(self.k**(2 + q) * PT, L, forward = False))[self.xmask]
 
         out = dict(F = F, u = u[self.xmask], W = W[self.xmask])
+        if len(self.cache) >= self.MAX_CACHE: del self.cache[next(iter(self.cache))]
         self.cache[key] = out
         return out
 
@@ -848,6 +855,12 @@ def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_
     return out
 
 
+def _c_wigner(n_max):
+    #c(n) = (2n)!/(n! 2^n)^2, for n = 0, ..., n_max. See _wigner3j_000_sq
+    n = np.arange(1, n_max + 1)
+    return np.cumprod(np.r_[1, 1 - 1 / (2 * n)])
+
+
 def _wigner3j_000_sq(l1, l2, l3):
     #The squared Wigner 3j symbol (l1 l2 l3; 0 0 0) for integer multipoles, which vanishes unless
     #l1 + l2 + l3 is even and the multipoles close a triangle (e.g. Edmonds 1957, eq. 3.7.17).
@@ -855,47 +868,98 @@ def _wigner3j_000_sq(l1, l2, l3):
     g  = (l1 + l2 + l3) // 2
     ok = ((l1 + l2 + l3) % 2 == 0) & (l3 >= np.abs(l1 - l2)) & (l3 <= l1 + l2)
     #In terms of c(n) = (2n)!/(n! 2^n)^2, it is c(g - l1) c(g - l2) c(g - l3) / [(2g + 1) c(g)], with g = (l1 + l2 + l3)/2
-    n  = np.arange(1, np.max(g, initial = 0) + 1)
-    c  = np.cumprod(np.r_[1, 1 - 1 / (2 * n)])
+    c  = _c_wigner(np.max(g, initial = 0))
     l1, l2, l3 = [np.where(ok, l, 0) for l in (l1, l2, l3)]
     g  = np.where(ok, g, 0)
     return np.where(ok, c[g - l1] * c[g - l2] * c[g - l3] / ((2 * g + 1) * c[g]), 0.0)
+
+
+@njit(nogil = True, cache = True)
+def _l3_range(l1, l2, lo3, hi3):
+    #The first and last l3 in [lo3, hi3) that close a triangle and have an even l1 + l2 + l3 (none if last < first)
+    first = max(lo3, abs(l1 - l2))
+    last  = min(hi3 - 1, l1 + l2)
+    return first + (l1 + l2 + first) % 2, last - (l1 + l2 + last) % 2
+
+
+@njit(nogil = True, cache = True)
+def _sum_modes(lo, hi, c, f1, f2, f3):
+    """The sum of N f1(l1) f2(l2) f3(l3) over the triplets with lo <= l < hi, for every l1, without storing the triplets.
+    Here c is c(n) of _wigner3j_000_sq. Also returns the number of triplets and their largest multipole."""
+    out, size, lmax = np.zeros(max(hi[0] - lo[0], 0)), 0, 0
+    for l1 in range(lo[0], hi[0]):
+        for l2 in range(lo[1], hi[1]):
+            first, last = _l3_range(l1, l2, lo[2], hi[2])
+            if last < first: continue
+            size += (last - first) // 2 + 1
+            lmax  = max(lmax, l1, l2, last)
+            row   = 0.0
+            for l3 in range(first, last + 1, 2):
+                g    = (l1 + l2 + l3) // 2
+                row += (2 * l3 + 1) * f3[l3] * c[g - l1] * c[g - l2] * c[g - l3] / ((2 * g + 1) * c[g])
+            out[l1 - lo[0]] += (2 * l1 + 1) * (2 * l2 + 1) * f1[l1] * f2[l2] * row
+    return out / (4 * np.pi), size, lmax
+
+
+@njit(nogil = True, cache = True)
+def _find_modes(lo, hi, c, l1s, x):
+    """For every l1 and x, the first triplet with this l1 for which the cumulative sum of N exceeds x. Both arrays must be
+    sorted, by l1 and then x."""
+    out, n = np.zeros((x.size, 3), dtype = np.int64), 0
+    while n < x.size:
+        l1, total = l1s[n], 0.0
+        for l2 in range(lo[1], hi[1]):
+            first, last = _l3_range(l1, l2, lo[2], hi[2])
+            for l3 in range(first, last + 1, 2):
+                g      = (l1 + l2 + l3) // 2
+                total += ((2 * l1 + 1) * (2 * l2 + 1) * (2 * l3 + 1) / (4 * np.pi)
+                          * c[g - l1] * c[g - l2] * c[g - l3] / ((2 * g + 1) * c[g]))
+                m = (l1, l2, l3)
+                while (n < x.size) and (l1s[n] == l1) and (x[n] < total):
+                    out[n, 0], out[n, 1], out[n, 2] = m
+                    n += 1
+            if (n == x.size) or (l1s[n] != l1): break
+        #Round-off in the total
+        while (n < x.size) and (l1s[n] == l1):
+            out[n, 0], out[n, 1], out[n, 2] = m
+            n += 1
+    return out
 
 
 class _AngularTriplets(object):
     """The integer triplets (l1, l2, l3) in a bin (each with lo <= l < hi) that close and have an even sum, and their number
     of full-sky modes N = (2 l1 + 1)(2 l2 + 1)(2 l3 + 1)/(4 pi) (l1 l2 l3; 0 0 0)^2.
 
-    A wide bin at large multipoles has too many triplets (10^9 or more) to keep in memory, so they are computed in blocks of
-    l1, and only stored if there is a single block."""
+    A wide bin at large multipoles has too many triplets (10^9 or more) to keep in memory, so they are never stored. Sums and
+    random draws use compiled loops, and the list of triplets is given in blocks."""
 
     #Approximate number of (l1, l2, l3) in each block
     SIZE = 2_000_000
 
     def __init__(self, b1, b2, b3):
 
-        self.ax = [np.arange(int(np.ceil(b[0])), int(np.ceil(b[1]))) for b in (b1, b2, b3)]
-        self.n  = max(1, self.SIZE // max(self.ax[1].size * self.ax[2].size, 1))
-        self.stored = None
+        self.lo, self.hi = [np.array([int(np.ceil(b[i])) for b in (b1, b2, b3)]) for i in range(2)]
+        self.c = _c_wigner(np.sum(self.hi) // 2)
+        one    = np.ones(np.max(self.hi))
 
-        #The number of triplets, the largest multipole, and the sum of N in each block
-        self.size, self.lmax, sums = 0, 0, []
-        for t, N in self.blocks():
-            self.size += N.size
-            self.lmax  = max(self.lmax, np.max(t, initial = 0))
-            sums.append(np.sum(N))
-        self.cdf = np.cumsum(sums)
-        self.sum = self.cdf[-1] if len(sums) > 0 else 0
-        if len(sums) == 1: self.stored = (t, N)
+        #The sum of N for every l1, the number of triplets, and the largest multipole
+        self.sums, self.size, self.lmax = _sum_modes(self.lo, self.hi, self.c, one, one, one)
+        self.sum = np.sum(self.sums)
+
+
+    def weighted_sum(self, f1, f2, f3, lo, hi):
+        """The sum of N f1(l1) f2(l2) f3(l3) over the triplets that are also within lo <= l < hi, for three functions given
+        as arrays for l = 0, 1, ..."""
+        lo, hi = np.maximum(self.lo, np.ceil(lo).astype(int)), np.minimum(self.hi, np.ceil(hi).astype(int))
+        if np.any(hi <= lo): return 0
+        return np.sum(_sum_modes(lo, hi, self.c, f1, f2, f3)[0])
 
 
     def blocks(self):
-        """The triplets, with shape (N_triplets, 3), and their number of modes, for every block."""
-        if self.stored is not None:
-            yield self.stored
-            return
-        for i in range(0, self.ax[0].size, self.n):
-            ax = [self.ax[0][i:i + self.n], *self.ax[1:]]
+        """The triplets, with shape (N_triplets, 3), and their number of modes, in blocks of l1."""
+        n = max(1, self.SIZE // max(np.prod(self.hi[1:] - self.lo[1:]), 1))
+        for i in range(self.lo[0], self.hi[0], n):
+            ax = [np.arange(i, min(i + n, self.hi[0])), *[np.arange(self.lo[x], self.hi[x]) for x in (1, 2)]]
             L  = np.meshgrid(*ax, indexing = 'ij', sparse = True)
             ok = ((L[0] + L[1] + L[2]) % 2 == 0) & (L[2] >= np.abs(L[0] - L[1])) & (L[2] <= L[0] + L[1])
             t  = np.stack([a[n] for a, n in zip(ax, np.nonzero(ok))], axis = -1)
@@ -904,14 +968,13 @@ class _AngularTriplets(object):
 
     def draw(self, n, rng):
         """n random triplets, with replacement and a probability proportional to N."""
+        cdf = np.cumsum(self.sums)
         x   = rng.random(n) * self.sum
-        b   = np.minimum(np.searchsorted(self.cdf, x, side = 'right'), self.cdf.size - 1)
+        i   = np.minimum(np.searchsorted(cdf, x, side = 'right'), np.flatnonzero(self.sums)[-1])
+        x   = x - np.r_[0, cdf][i]
+        o   = np.lexsort([x, i])
         out = np.zeros([n, 3], dtype = int)
-        for i, (t, N) in enumerate(self.blocks()):
-            m = b == i
-            if not np.any(m): continue
-            j = np.searchsorted(np.cumsum(N), x[m] - (self.cdf[i - 1] if i > 0 else 0), side = 'right')
-            out[m] = t[np.minimum(j, N.size - 1)]
+        out[o] = _find_modes(self.lo, self.hi, self.c, self.lo[0] + i[o], x[o])
         return out
 
 
@@ -932,19 +995,28 @@ def _bin_triplets(bins):
     return out
 
 
-def _sample_triplets(triplets, max_triplets, rng):
-    #Flattens the triplets of all bins, as (triplets, bin index, weight), with weights that sum to 1 in each bin.
+def _triplet_blocks(triplets, max_triplets, rng):
+    #The triplets of all bins in blocks, as (triplets, bin index, weight), with weights that sum to 1 in each bin.
     #Bins with more than max_triplets triplets are replaced by that many mode-weighted random draws.
-    t, w = [], []
-    for trip in triplets:
+    out, size = [], 0
+    for i, trip in enumerate(triplets):
         if (max_triplets is not None) and (trip.size > max_triplets):
-            ti, N = trip.draw(max_triplets, rng), np.ones(max_triplets)
+            new = [(trip.draw(max_triplets, rng), np.full(max_triplets, 1 / max_triplets))]
         else:
-            ti, N = [np.concatenate(x) for x in zip(*trip.blocks())]
-        t.append(ti)
-        w.append(N / N.sum())
-    ind = np.repeat(np.arange(len(t)), [wi.size for wi in w])
-    return np.concatenate(t), ind, np.concatenate(w)
+            new = ((t, N / trip.sum) for t, N in trip.blocks())
+        for t, w in new:
+            #Small blocks are merged
+            if (size > 0) and (size + w.size > trip.SIZE):
+                yield [np.concatenate(x) for x in zip(*out)]
+                out, size = [], 0
+            out.append((t, np.full(w.size, i), w))
+            size += w.size
+    yield [np.concatenate(x) for x in zip(*out)]
+
+
+def _sample_triplets(triplets, max_triplets, rng):
+    #All of the blocks of _triplet_blocks
+    return tuple(np.concatenate(x) for x in zip(*_triplet_blocks(triplets, max_triplets, rng)))
 
 
 def bin_averaged_angular_bispectrum(b_of_ell, l1_bins, l2_bins, l3_bins, *, max_triplets = None, seed = None):
@@ -971,7 +1043,7 @@ def bin_averaged_angular_bispectrum(b_of_ell, l1_bins, l2_bins, l3_bins, *, max_
         the reduced angular bispectrum, with signature ``b_of_ell(l1, l2, l3)`` for 1D arrays of integer
         multipoles, returning an array whose last axis runs over the triplets, e.g.
         ``lambda l1, l2, l3 : angular_bispectrum(cosmo, t1, t2, t3, l1, l2, l3, b_of_k_a)``.
-        All triplets of all bins are passed in a single call.
+        The triplets of all bins are passed in a single call, unless there are more than about :math:`10^6`.
     l1_bins, l2_bins, l3_bins : array_like
         the edges :math:`[\\ell_{\\rm lo}, \\ell_{\\rm hi})` of each leg, with shape ``(N_bins, 2)``, or ``(2,)``
         for a single bin (see :func:`triangle_bins` with ``multipoles = True``). The bins must start at
@@ -993,13 +1065,10 @@ def bin_averaged_angular_bispectrum(b_of_ell, l1_bins, l2_bins, l3_bins, *, max_
     bins = _check_angular_bins(l1_bins, l2_bins, l3_bins)
     Nbin = bins[0].shape[0]
 
-    t, ind, w = _sample_triplets(_bin_triplets(bins), max_triplets, np.random.default_rng(seed))
-
-    b   = np.asarray(b_of_ell(*t.T.astype(float)))
-    out = np.zeros(b.shape[:-1] + (Nbin,))
-    for i in range(Nbin):
-        m = ind == i
-        out[..., i] = np.sum(b[..., m] * w[m], axis = -1)
+    out = 0
+    for t, ind, w in _triplet_blocks(_bin_triplets(bins), max_triplets, np.random.default_rng(seed)):
+        b   = np.asarray(b_of_ell(*t.T.astype(float)))
+        out = out + np.stack([np.sum(b[..., m] * w[m], axis = -1) for m in (ind == i for i in range(Nbin))], axis = -1)
 
     return out
 
@@ -1075,20 +1144,11 @@ def angular_bispectrum_cov_G(cls, l1_bins, l2_bins, l3_bins, *, l1_bins_b = None
     hiB = np.stack([b[:, 1] for b in binsB], axis = 1)
 
     cov = np.zeros([len(tripA), len(tripB)])
-    for a, t, N in ((a, t, N) for a, trip in enumerate(tripA) for t, N in trip.blocks() if N.size > 0):
-        tmin, tmax = t.min(axis = 0), t.max(axis = 0)
-        for p in itertools.permutations(range(3)):
-            #Leg i of the first bispectrum is paired with leg p[i] of the second, which then has multipole t[:, i]
-            lo, hi = loB[:, list(p)], hiB[:, list(p)]
-
-            #Only the bins that overlap the range of the triplets
-            cand = np.flatnonzero(np.all((lo <= tmax) & (hi > tmin), axis = 1))
-            if cand.size == 0: continue
-
-            w = N * cls[0, p[0], t[:, 0]] * cls[1, p[1], t[:, 1]] * cls[2, p[2], t[:, 2]]
-            for b in cand:
-                inside     = np.all((lo[b] <= tmin) & (hi[b] > tmax))
-                cov[a, b] += np.sum(w if inside else w[np.all((t >= lo[b]) & (t < hi[b]), axis = 1)])
+    for (a, trip), p in itertools.product(enumerate(tripA), itertools.permutations(range(3))):
+        #Leg i of the first bispectrum is paired with leg p[i] of the second, which then has multipole l_i
+        lo, hi = loB[:, list(p)], hiB[:, list(p)]
+        for b in np.flatnonzero(np.all((lo < trip.hi) & (hi > trip.lo), axis = 1)):
+            cov[a, b] += trip.weighted_sum(*[cls[i, p[i]] for i in range(3)], lo[b], hi[b])
 
     return cov / np.outer(WA, WB) / fsky
 
@@ -1164,8 +1224,8 @@ class _BispectrumCovNG(object):
     #the six-point terms where two halos both host legs of the two triangles
     N_PHI, N_GROUP = 129, 128
 
-    #Approximate number of elements in the internal arrays
-    SIZE = 4_000_000
+    #Approximate number of elements in the internal arrays, and in the profiles at all distances
+    SIZE, SIZE_LEGS = 4_000_000, 50_000_000
 
     def __init__(self, cosmo, hmc, fields, ells, chi, wchi, p_of_k_a):
 
@@ -1233,19 +1293,21 @@ class _BispectrumCovNG(object):
                               for l, sA, sB in _shared(gA[i][0], gB[m][0])]
 
         for j in range(self.chi.size):
-            QA = [self._pair_profiles(j, sampA, g, i, 0) for i, g in enumerate(gA)]
-            QB = [self._pair_profiles(j, sampB, g, i, 3) for i, g in enumerate(gB)]
+            #The sum over the columns of left * right is the 1-halo term, plus the 2-halo ones with a leg of the first
+            #triangle, a leg of the second, or both legs of each in the other halo
             wf, wb = self.wf[j], self.wb[j]
-            for i, m in itertools.product(range(3), range(3)):
-                #The sum over the columns of left * right is the 1-halo term, plus the 2-halo ones with a leg of the first
-                #triangle, a leg of the second, or both legs of each in the other halo
-                (A, A1), (B, B1) = QA[i], QB[m]
-                PL    = self.P[j][gA[i][0]]
+            rights = []
+            for m, g in enumerate(gB):
+                B, B1 = self._pair_profiles(j, sampB, g, m, 3)
+                rights.append(np.concatenate([B, B1, (B @ wb)[:, None]], axis = 1))
+            for i, g in enumerate(gA):
+                A, A1 = self._pair_profiles(j, sampA, g, i, 0)
+                PL    = self.P[j][g[0]]
                 left  = np.concatenate([A * wf + A1 * wb, A * wb, (PL * (A @ wb))[:, None]], axis = 1)
-                right = np.concatenate([B, B1, (B @ wb)[:, None]], axis = 1)
                 left *= self.wchi[j] / self.chi[j]**6
-                for c, sA, sB, ix in common[(i, m)]:
-                    cov[ix] += c * left[sA] @ right[sB].T
+                for m, right in enumerate(rights):
+                    for c, sA, sB, ix in common[(i, m)]:
+                        cov[ix] += c * left[sA] @ right[sB].T
         return cov
 
 
@@ -1288,7 +1350,7 @@ class _BispectrumCovNG(object):
             c, d = [n for n in range(3) if n != m]
             for l, rA, rB in _shared(tA[:, i], tB[:, m]):
                 L    = self.ells[l]
-                n    = max(1, self.SIZE // self.chi.size // (rB.stop - rB.start))
+                n    = max(1, self.SIZE // self.chi.size // max(rB.stop - rB.start, self.wb.shape[1]))
                 for start in range(rA.start, rA.stop, n):
                     r = slice(start, min(start + n, rA.stop))
                     T = self._mixed_trispectrum(L, tA[r, a], tA[r, b], tB[rB, c], tB[rB, d], (a, b, 3 + c, 3 + d))
@@ -1611,7 +1673,7 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
             (t1, p1), (t2, p2), (t3, p3) = f
             B = lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, p1, prof2 = p2, prof3 = p3,
                                                           p_of_k_a = p_of_k_a, suppress_1h = suppress_1h,
-                                                          suppress_2h = suppress_2h, low_mem = True)
+                                                          suppress_2h = suppress_2h)
             return [t1, t2, t3], list(samp[0].T), B
 
         #Each distinct one is computed once
@@ -1634,9 +1696,13 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1_bins, l2_bins,
         #The multipoles of the samples as indices of ells
         sA, sB, mA, mB, s6 = [(np.searchsorted(ells, s[0]),) + s[1:] for s in (sA, sB, mA, mB, s6)]
 
-        model = _BispectrumCovNG(cosmo, hmc, fields, ells, chi, wchi, p_of_k_a)
-        if get_CT: cov += model.cov_CT(sA, sB, cls, shape) + model.cov_CT_mixed(mA, mB, cls, shape)
-        if get_P6: cov += model.cov_P6(sA, s6, shape)
+        #All terms are sums over the distances, so these are split if the profiles for all of them take too much memory
+        size = len({(id(t), id(p)) for t, p in fields}) * ells.size * hmc._mass.size
+        n    = max(1, _BispectrumCovNG.SIZE_LEGS // size)
+        for i in range(0, chi.size, n):
+            model = _BispectrumCovNG(cosmo, hmc, fields, ells, chi[i:i + n], wchi[i:i + n], p_of_k_a)
+            if get_CT: cov += model.cov_CT(sA, sB, cls, shape) + model.cov_CT_mixed(mA, mB, cls, shape)
+            if get_P6: cov += model.cov_P6(sA, s6, shape)
 
     if same: cov = (cov + cov.T) / 2
     return cov / fsky
@@ -1708,6 +1774,14 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
     hmc._check_mass_def(*profs)
     pk2d  = cosmo.parse_pk(p_of_k_a)
 
+    #Batches of triangles, as in halomod_bispectrum
+    Nbatch = _batch_size(hmc)
+    if K[0].size > Nbatch:
+        out = [halomod_bispectrum_response(cosmo, hmc, *[k[i:i + Nbatch] for k in K], a_use, prof, prof2 = prof2, prof3 = prof3,
+                                           p_of_k_a = p_of_k_a, halo_bias_2 = halo_bias_2)
+               for i in range(0, K[0].size, Nbatch)]
+        return _squeeze_output(np.concatenate(out, axis = -1), a, k1, k2, k3)
+
     k_unique, inv = np.unique(np.concatenate([*K, _K_ANCHORS]), return_inverse = True)
     inv = np.ravel(inv)[:3 * K[0].size].reshape(3, -1)
     perms = [(0, 1, 2), (1, 0, 2), (2, 0, 1)]
@@ -1719,13 +1793,12 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
         u = [uk[i] for uk, i in zip(_fourier_profiles(cosmo, hmc, profs, k_unique, aa), inv)]
 
         #The integrals I_1 and I_2 for the legs (key i) and pairs of legs (key (j, l))
-        prod = {**{i : u[i] for i in range(3)}, **{(j, l) : u[j] * u[l] for _, j, l in perms}}
-        I1   = {n : hmc._integrate_over_mbf(p) for n, p in prod.items()}
-        if halo_bias_2 is None:
-            I2 = {n : 0 for n in prod}
-        else:
-            integrate_b2 = _integrator_b2(cosmo, hmc, halo_bias_2, aa)
-            I2 = {n : integrate_b2(p) for n, p in prod.items()}
+        integrate_b2 = (lambda f : 0) if halo_bias_2 is None else _integrator_b2(cosmo, hmc, halo_bias_2, aa)
+        I1, I2 = {}, {}
+        for n in [0, 1, 2, *[(j, l) for _, j, l in perms]]:
+            p     = u[n] if np.ndim(n) == 0 else u[n[0]] * u[n[1]]
+            I1[n] = hmc._integrate_over_mbf(p)
+            I2[n] = integrate_b2(p)
 
         #Logarithmic derivatives with respect to the size of the triangle, from a small dilation of all sides
         eps    = 1e-3
@@ -1735,8 +1808,9 @@ def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None
         Bt     = _Btree(*K, *P)
         dBt    = (_Btree(*K, *Pp) - _Btree(*K, *Pm)) / (2 * eps)
 
-        B1h = hmc._integrate_over_mf(u[0] * u[1] * u[2])
-        dB  = hmc._integrate_over_mbf(u[0] * u[1] * u[2])
+        p   = u[0] * u[1] * u[2]
+        B1h = hmc._integrate_over_mf(p)
+        dB  = hmc._integrate_over_mbf(p)
         B2h = 0
         for i, j, l in perms:
             B2h = B2h + P[i] * I1[i] * I1[(j, l)]

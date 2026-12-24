@@ -18,7 +18,7 @@ Test index:
     test_second_order_bias_counterterm: checks the b2 term vanishes at low k and the Lazeyras+16 polynomial.
     test_large_scale_damping: checks suppress_1h / suppress_2h damp only the intended (large-scale) pieces.
     test_result_independent_of_other_triangles: checks a low-k-only call matches the same triangle in a wide call.
-    test_low_mem_batches_match: checks low_mem = True (batches of triangles) gives the same result and shapes.
+    test_low_mem_batches_match: checks the bispectrum and its response do not depend on the batches of triangles.
     test_large_scale_bias: checks the large-scale amplitude is 1 for matter and matches pyccl's I_1_1 for pressure.
     test_calculator_follows_parameter_updates: checks a reused FlexibleHMCalculator after set_parameter on its profile.
     test_smooth_transition: checks the HMCode-style alpha(a) smoothing of the 1h/2h/3h terms and its input checks.
@@ -288,13 +288,16 @@ def test_low_mem_batches_match(cosmo, hmc, monkeypatch):
     kw   = dict(halo_bias_2 = bfg.utils.HaloBias2Lazeyras16(hmc.halo_bias),
                 suppress_1h = lambda a : 0.03, suppress_2h = lambda a : 0.03)
     prof = _nfw()
-    B    = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, **kw)
+    B    = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, low_mem = False, **kw)
+    dB   = bfg.utils.halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, halo_bias_2 = kw['halo_bias_2'])
 
     #Batches of 40 triangles, so the last batch is incomplete
     monkeypatch.setattr(bfg.utils.halomodel, '_LOW_MEM_SIZE', 40 * hmc._mass.size)
-    Blm  = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, low_mem = True, **kw)
+    Blm  = bfg.utils.halomod_bispectrum(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, **kw)
     np.testing.assert_allclose(Blm, B, rtol = 1e-12)
-    assert np.shape(bfg.utils.halomod_bispectrum(cosmo, hmc, 0.1, 0.1, 0.1, 1.0, prof, low_mem = True)) == ()
+    assert np.shape(bfg.utils.halomod_bispectrum(cosmo, hmc, 0.1, 0.1, 0.1, 1.0, prof)) == ()
+    dBlm = bfg.utils.halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, [0.5, 1.0], prof, halo_bias_2 = kw['halo_bias_2'])
+    np.testing.assert_allclose(dBlm, dB, rtol = 1e-12)
 
 
 def test_large_scale_bias(cosmo, hmc):

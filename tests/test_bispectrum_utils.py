@@ -32,7 +32,7 @@ import pyccl as ccl
 import pytest
 
 import BaryonForge as bfg
-from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _AngularTriplets
+from BaryonForge.utils.bispectrum import _FKEMBispectrum, _wigner3j_000_sq, _AngularTriplets, _BispectrumCovNG
 from scipy.integrate import quad, trapezoid
 from scipy.special import spherical_jn
 from defaults import ccl_dict, bpar_S19
@@ -402,7 +402,7 @@ def test_bin_averaged_angular_bispectrum(monkeypatch):
     np.testing.assert_allclose(bfg.utils.bin_averaged_angular_bispectrum(f, *b, max_triplets = 20000, seed = 1), samp, rtol = 1e-12)
 
 
-def test_angular_bispectrum_cov_G(monkeypatch):
+def test_angular_bispectrum_cov_G():
     rng  = np.random.default_rng(0)
     ell  = np.arange(60)
     #A positive-definite 3x3 matrix of spectra for three tracers
@@ -452,10 +452,6 @@ def test_angular_bispectrum_cov_G(monkeypatch):
     #Swapping the two bispectra transposes the covariance
     covT = bfg.utils.angular_bispectrum_cov_G(np.swapaxes(cls, 0, 1), b1, b2, b3)
     np.testing.assert_allclose(covT, cov.T, rtol = 1e-12)
-
-    #The triplets are computed in blocks for wide bins
-    monkeypatch.setattr(_AngularTriplets, 'SIZE', 50)
-    np.testing.assert_allclose(bfg.utils.angular_bispectrum_cov_G(cls, b1, b2, b3), cov, rtol = 1e-12)
 
     with pytest.raises(ValueError):
         bfg.utils.angular_bispectrum_cov_G(cls[:2], b1, b2, b3)
@@ -603,7 +599,7 @@ def test_angular_bispectrum_cov_SSC(cosmo, two_fields):
         f(sigma2_B = (a[-3:], np.ones(3)))
 
 
-def test_covariance_with_baryonforge_profiles(cosmo):
+def test_covariance_with_baryonforge_profiles(cosmo, monkeypatch):
     #A run of the three covariances as they would be used: BaryonForge profiles that extend past R200c, a mix of fields and
     #tracers, damped large-scale terms, and bins that share one, several or no multipoles
     par  = {**bpar_S19, 'r_steps' : 64}
@@ -657,3 +653,10 @@ def test_covariance_with_baryonforge_profiles(cosmo):
              [1.13322e-39, 2.72559e-40, 5.55380e-40]]
     for C, ref in zip((G, *NG, SSC), saved):
         np.testing.assert_allclose([C[1, 1], C[-2, -2], C[1, -2]], ref, rtol = 5e-3)
+
+    #The profiles are computed for a few distances at a time if they take too much memory
+    f = lambda : bfg.utils.angular_bispectrum_cov_NG(cosmo, hmc, trs, profs, cls, *bins, get_BB = False,
+                                                     max_triplets = 20, max_triplets_mixed = 10, **kw)
+    C = f()
+    monkeypatch.setattr(_BispectrumCovNG, 'SIZE_LEGS', 1)
+    np.testing.assert_allclose(f(), C, rtol = 1e-10)
