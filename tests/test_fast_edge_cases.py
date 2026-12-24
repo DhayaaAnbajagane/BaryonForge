@@ -49,12 +49,14 @@ Test index:
     test_cached_profiles_in_halo_model: checks cached (HOD) profiles inside CCL halo-model calls.
     test_cached_profile_forwards_normalization: checks normalization and is_number_counts come from the input profile.
     test_cached_ccl_profiles_in_halo_model: checks cached CCL matter profiles in P(k) and B(k) calls.
+    test_cached_profile_can_be_copied_after_use: checks pickle and deepcopy of a cached profile that was evaluated.
     test_cached_profile_update_parameters_clears_cache: checks update_parameters reaches the input profile.
     test_cached_profile_set_parameter_clears_cache: checks set_parameter, clear_cache and update_precision_fftlog (incl. nested).
 """
 
 from collections import Counter
 from types import SimpleNamespace
+import copy
 import pickle
 
 import numpy as np
@@ -1000,6 +1002,21 @@ def test_cached_ccl_profiles_in_halo_model(cosmo):
     assert CachedProfile(nfw) != CachedProfile(pressure)
     assert str(CachedProfile(nfw)) == "Cached[HaloProfileNFW]"
     assert hash(CachedProfile(nfw)) == hash(CachedProfile(nfw))
+
+
+def test_cached_profile_can_be_copied_after_use(cosmo):
+    radii = np.array([0.1, 1.0])
+    parameters = {**bpar_S19, "r_steps": 64, "cutoff": 1000}
+    cached = CachedProfile(bfg.Profiles.Schneider19.Gas(**parameters))
+    before = cached.real(cosmo, radii, 1.0e14, 0.8)
+
+    for copied in (copy.deepcopy(cached), pickle.loads(pickle.dumps(cached))):
+        np.testing.assert_array_equal(copied.real(cosmo, radii, 1.0e14, 0.8), before)
+
+        #The copy is independent of the original
+        copied.set_parameter("theta_ej", 6)
+        assert not np.allclose(copied.real(cosmo, radii, 1.0e14, 0.8), before)
+        np.testing.assert_array_equal(cached.real(cosmo, radii, 1.0e14, 0.8), before)
 
 
 def test_cached_profile_update_parameters_clears_cache(cosmo):

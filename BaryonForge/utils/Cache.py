@@ -285,6 +285,12 @@ class SimpleArrayCache:
             pass #Another thread evicted/emptied entries in the meantime
 
 
+    def __getstate__(self):
+        #Copies (pickle, deepcopy) start empty. The keys hold the inputs, e.g. a cosmology, which cannot always be pickled,
+        #and identify them by their id, which is different in the copy.
+        return {**self.__dict__, '_store' : OrderedDict()}
+
+
     def __call__(self, func):
         return _CachedFunction(self, func)
         
