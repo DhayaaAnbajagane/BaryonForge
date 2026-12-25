@@ -14,6 +14,606 @@ from .halomodel import (_check_triangles, _squeeze_output, _Btree, _K_ANCHORS, _
 __all__ = ['angular_bispectrum', 'angular_bispectrum_cov_G', 'angular_bispectrum_cov_NG',
            'halomod_bispectrum_response', 'angular_bispectrum_cov_SSC']
 
+
+def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_k_a, *,
+                       chi_min = None, chi_max = None, n_chi = 256,
+                       l_limber = -1, limber_max_error = 0.01,
+                       p_of_k_a_lin = 'linear', b_lin = None, fkem_chi_min = 1, fkem_Nchi = 2**14,
+                       return_meta = False):
+
+    """Computes the angular (harmonic-space) bispectrum of three tracers in the
+    Limber approximation, with an optional non-Limber correction for small multipoles,
+    following the conventions of :func:`pyccl.cells.angular_cl`,
+
+    .. math::
+       b_{\\ell_1\\ell_2\\ell_3} = \\int \\frac{d\\chi}{\\chi^4}\\,
+       \\prod_{i = 1}^{3} W_i(\\ell_i, \\chi)\\;B\\left(k_i = \\frac{\\ell_i + 1/2}{\\chi}, a(\\chi)\\right),
+
+    where :math:`W_i` is the same factor that tracer :math:`i` contributes to the power spectrum,
+    :math:`C_\\ell = \\int d\\chi/\\chi^2\\,W_1 W_2\\,P`. That is, each of the tracer's contributions
+    gives its radial kernel, times its :math:`\\ell`-dependent prefactor (``get_f_ell``) and
+    its transfer function at :math:`(k_i, a)`, and contributions with ``der_bessel = -1``
+    (e.g. weak lensing) are further divided by :math:`(\\ell_i + 1/2)^2`. Contributions with ``der_bessel`` of 1 or 2
+    (redshift-space distortions) are not supported, and raise an error.
+    Here :math:`b_{\\ell_1\\ell_2\\ell_3}` is the reduced (or flat-sky) bispectrum. The full-sky,
+    angle-averaged bispectrum is
+    :math:`B_{\\ell_1\\ell_2\\ell_3} = \\sqrt{(2\\ell_1 + 1)(2\\ell_2 + 1)(2\\ell_3 + 1)/4\\pi}
+    \\begin{pmatrix}\\ell_1 & \\ell_2 & \\ell_3\\\\ 0 & 0 & 0\\end{pmatrix} b_{\\ell_1\\ell_2\\ell_3}`.
+
+    The Limber approximation is inaccurate for triangles with a small multipole, especially for narrow
+    kernels. As for the power spectrum in :func:`pyccl.cells.angular_cl` (the ``'FKEM'`` method), triangles
+    whose smallest multipole is below ``l_limber`` receive a non-Limber correction,
+
+    .. math::
+       b_{\\ell_1\\ell_2\\ell_3} = b^{\\rm Limber}_{\\ell_1\\ell_2\\ell_3}[B] +
+       b^{\\rm exact}_{\\ell_1\\ell_2\\ell_3}[B_{\\rm tree}] - b^{\\rm Limber}_{\\ell_1\\ell_2\\ell_3}[B_{\\rm tree}],
+
+    where :math:`B_{\\rm tree}` is the tree-level matter bispectrum of the linear power spectrum
+    ``p_of_k_a_lin`` (see :func:`~BaryonForge.utils.halomodel.bispectrum_tree`), which dominates on the
+    large scales where the Limber approximation fails. Its exact full-sky projection accounts for the
+    unequal-time growth of each leg, :math:`D(\\chi_a) D(\\chi_b) D(\\chi_c)^2` for the term with
+    :math:`F_2(\\mathbf{k}_a, \\mathbf{k}_b)`, and is computed with FFTLog. The correction requires
+    integer multipoles :math:`\\geq 2`, tracer contributions with ``der_bessel`` of 0 or -1 (e.g. number counts
+    without redshift-space distortions, weak lensing, CMB lensing, tSZ), and transfer functions that do not
+    depend on :math:`k`. By default, every leg traces the matter field on large scales (as for weak lensing, or
+    number counts with the bias in the kernel). For other fields, such as the pressure probed by the tSZ effect,
+    pass the large-scale amplitude of each field with ``b_lin``, so that
+    :math:`B_{\\rm tree} \\rightarrow b_1 b_2 b_3 B_{\\rm tree}`, with each :math:`b_i` evaluated at the distance of
+    its own leg. For halo-model bispectra, use :func:`pyccl.halos.halomod_bias_1pt` at a small wavenumber
+    (see ``b_lin``), which gives the large-scale limit of the 3-halo term. The second-order bias terms are not
+    included in the correction.
+
+    The 3D bispectrum must be in the units expected by the tracers, as for the power spectrum
+    used in :func:`pyccl.cells.angular_cl`. For example, the matter bispectrum is used with
+    lensing or number-count tracers, and :class:`pyccl.tracers.tSZTracer` expects the physical
+    electron pressure in :math:`{\\rm eV\\,cm^{-3}}`.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    tracer1, tracer2, tracer3 : :class:`~pyccl.tracers.Tracer`
+        the tracers of the legs with multipoles ``ell1``, ``ell2`` and ``ell3``. These follow the
+        order of the profiles in the 3D bispectrum, e.g. ``prof``, ``prof2`` and ``prof3`` in
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`.
+    ell1, ell2, ell3 : float or array_like
+        multipoles of the triangles, one entry per triangle. They must form closed triangles.
+    b_of_k_a : callable
+        the 3D bispectrum, with signature ``b_of_k_a(k1, k2, k3, a)`` for 1D arrays of triangle
+        sides in comoving :math:`{\\rm Mpc}^{-1}` and a scalar scale factor, returning an array
+        with one entry per triangle, e.g.
+        ``lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof)``.
+        It is called once for every :math:`\\chi` sample where the kernels do not vanish.
+    chi_min, chi_max : float or None
+        integration range of the Limber integral in comoving Mpc. The default is the range where the product of the
+        kernels of the three tracers is not negligible (larger than :math:`10^{-6}` of its maximum), with ``chi_min`` at
+        least :math:`(\\ell_{\\rm min} + 1/2) / (100\\,{\\rm Mpc}^{-1})`. Unless both are given, the range is split where the
+        contributions to the tracers (e.g. density and magnification) start and end, so that each one is resolved.
+        Set ``chi_max`` to exclude redshifts where ``b_of_k_a`` is not valid (e.g. the halo model at the very high redshifts
+        of the CMB lensing kernel). The non-Limber correction always uses the full kernels, so it should not be combined with
+        a ``chi_max`` that removes a significant part of them.
+    n_chi : int
+        number of samples of the integral across the kernel of each contribution to the tracers, for Simpson's rule on
+        logarithmic grids in :math:`\\chi`. The total number is larger if the kernels have different ranges. Default is 256.
+        If both ``chi_min`` and ``chi_max`` are given, it is the number of samples of a single grid, so the range should not
+        be much wider than the narrowest kernel.
+    l_limber : int, float or 'auto'
+        triangles whose smallest multipole is below ``l_limber`` receive the non-Limber correction.
+        If ``'auto'``, the triangles are corrected in increasing order of their smallest multipole, until the
+        correction of all the triangles with the same smallest multipole is smaller than ``limber_max_error`` (relative
+        to the Limber result) for three consecutive values of it; the remaining triangles use the Limber approximation.
+        Default is -1 (Limber for all triangles).
+        With tSZ or any other field that is not matter, ``b_lin`` is also needed, otherwise the result is wrong.
+    limber_max_error : float
+        the fractional size of the non-Limber correction below which ``l_limber = 'auto'`` stops. The correction usually
+        decreases with the smallest multipole, but it also depends on the others, so this is not a strict bound on the
+        error of the triangles that are not corrected.
+    p_of_k_a_lin : str or :class:`~pyccl.pk2d.Pk2D`
+        linear power spectrum for the non-Limber correction, used at :math:`a = 1` and scaled with the
+        linear growth factor. Default is ``'linear'``.
+    b_lin : callable, list of callables, or None
+        the large-scale amplitudes :math:`b_i(a)` of the fields of the three legs, for the non-Limber correction.
+        Either one callable for all legs, or a list of three (with ``None`` for matter, :math:`b = 1`), e.g.
+        ``[None, None, lambda a : ccl.halos.halomod_bias_1pt(cosmo, hmc, [1e-4, 1e-2, 1e2], a, prof3)[..., 1]]`` for
+        two matter legs and a pressure leg. This is the amplitude at :math:`k = 0.01\\,{\\rm Mpc}^{-1}`. The other two
+        wavenumbers are not used, but must be included since CCL's FFTLog is inaccurate for a single wavenumber.
+        Each function is evaluated at 64 scale factors spanning its leg's kernel and interpolated, so it may be
+        expensive. Use ``None`` for CMB lensing, since the halo model is not valid over its whole kernel. Default is
+        ``None`` (all legs are matter).
+    fkem_chi_min : float
+        the kernels in the non-Limber correction are smoothly suppressed below
+        :math:`\\chi_t = {\\rm max}[{\\tt fkem\\_chi\\_min}, (\\ell + 1/2) / (10\\,{\\rm Mpc}^{-1})]`, in comoving Mpc,
+        in both its exact and Limber parts, so this only removes the region where the Limber approximation
+        is accurate. Default is 1. With three tSZ legs and :math:`\\ell = 2`, the low redshifts matter more, and the
+        correction changes by about 10% for smaller values (0.25 is converged).
+    fkem_Nchi : int
+        number of samples of the logarithmic grid (from :math:`10^{-2}` to :math:`10^6` Mpc) used by FFTLog in
+        the non-Limber correction. Default is :math:`2^{14}`. A kernel with sharp edges that is only :math:`0.01` wide in
+        redshift has errors of about 3%, which decrease slowly with this number.
+    return_meta : bool
+        if ``True``, also return a dictionary with the ``l_limber`` that was used. For ``'auto'``, this is the largest
+        value of the smallest multipole that was corrected (so for the same result, pass this value plus one).
+
+    Returns
+    -------
+    b : float or ndarray
+        reduced angular bispectrum, one entry per triangle.
+    meta : dict
+        only if ``return_meta`` is ``True``.
+    """
+
+    L1, L2, L3 = _check_triangles(ell1, ell2, ell3)
+    tracers    = [tracer1, tracer2, tracer3]
+    ells       = [L1, L2, L3]
+
+    #As in pyccl.angular_cl, l_limber is a number or 'auto'
+    if isinstance(l_limber, str):
+        if l_limber != 'auto':
+            raise ValueError(f"l_limber must be a number or 'auto', not '{l_limber}'.")
+    elif not isinstance(l_limber, numbers.Real):
+        raise ValueError(f"l_limber must be a number or 'auto', not {l_limber!r}.")
+
+    if (b_lin is None) or callable(b_lin):
+        b_lin = [b_lin] * 3
+    if (len(b_lin) != 3) or any((b is not None) and (not callable(b)) for b in b_lin):
+        raise ValueError("b_lin must be None, a callable, or a list of three callables (or None).")
+
+    chi, w = _limber_grid(cosmo, [(tracers, 4)], np.min(ells), np.max(ells), chi_min, chi_max, n_chi)
+    out,   = _limber_projections(cosmo, [(tracers, ells, b_of_k_a)], chi, w)
+
+    #Non-Limber correction for the triangles with a small multipole
+    lmin = np.min(ells, axis = 0)
+    if l_limber == 'auto':
+        order = np.argsort(lmin, kind = 'stable')
+    elif l_limber > 0:
+        order = np.flatnonzero(lmin < l_limber)
+    else:
+        order = []
+
+    l_used = l_limber
+    if len(order) > 0:
+        fkem = _FKEMBispectrum(cosmo, tracers, p_of_k_a_lin, fkem_chi_min, fkem_Nchi)
+        small, n_small = True, 0
+        for n, i in enumerate(order):
+            #Only the triangles that are corrected need integer multipoles
+            e = np.array([L[i] for L in ells])
+            if np.any(np.abs(e - np.round(e)) > 1e-8) or np.any(e < 2):
+                raise ValueError(f"The non-Limber correction requires integer multipoles >= 2, not {tuple(e)}.")
+            e    = [int(round(l)) for l in e]
+            corr = fkem.exact(tracers, e, b_lin) - fkem.limber(tracers, e, b_lin)
+            small  = small and (np.abs(corr) < limber_max_error * np.abs(out[i]))
+            out[i] += corr
+
+            #With 'auto', stop once the corrections are small for all of the triangles with the same smallest multipole, for
+            #several consecutive values of it, since the correction can change sign
+            if (l_limber == 'auto') and ((n == len(order) - 1) or (lmin[order[n + 1]] > lmin[i])):
+                l_used  = lmin[i]
+                n_small = n_small + 1 if small else 0
+                if n_small == _N_SMALL: break
+                small   = True
+
+    if (np.ndim(ell1) == 0) and (np.ndim(ell2) == 0) and (np.ndim(ell3) == 0):
+        out = out[0]
+    if return_meta:
+        return out, {'l_limber' : l_used}
+    return out
+
+
+def angular_bispectrum_cov_G(cls, l1, l2, l3, *, l1_b = None, l2_b = None, l3_b = None, fsky = 1.0):
+
+    """Gaussian covariance of reduced angular bispectra, for individual triangles of multipoles,
+
+    .. math::
+       {\\rm Cov}(\\hat{b}_{\\ell_1\\ell_2\\ell_3}, \\hat{b}'_{\\ell'_1\\ell'_2\\ell'_3}) =
+       \\frac{1}{f_{\\rm sky}\\,N_{\\ell_1\\ell_2\\ell_3}} \\sum_{\\sigma}
+       \\delta_{\\ell_1\\ell'_{\\sigma_1}} \\delta_{\\ell_2\\ell'_{\\sigma_2}} \\delta_{\\ell_3\\ell'_{\\sigma_3}}\\,
+       C^{1\\sigma_1}_{\\ell_1} C^{2\\sigma_2}_{\\ell_2} C^{3\\sigma_3}_{\\ell_3}, \\qquad
+       N_{\\ell_1\\ell_2\\ell_3} = \\frac{(2\\ell_1 + 1)(2\\ell_2 + 1)(2\\ell_3 + 1)}{4\\pi}
+       \\begin{pmatrix}\\ell_1 & \\ell_2 & \\ell_3\\\\ 0 & 0 & 0\\end{pmatrix}^2,
+
+    where :math:`N` is the number of full-sky modes of the triangle, and :math:`\\sigma` runs over the six ways of pairing
+    the legs of the first bispectrum with those of the second. Leg :math:`i` of the first is paired with leg
+    :math:`\\sigma_i` of the second, which must have the same multipole, and :math:`C^{ij}` are the
+    power spectra between the paired legs. For an auto-bispectrum, the variance is
+    :math:`\\Delta\\,C_{\\ell_1}C_{\\ell_2}C_{\\ell_3}/(f_{\\rm sky} N_{\\ell_1\\ell_2\\ell_3})`, with :math:`\\Delta = 1, 2, 6` for
+    scalene, isosceles and equilateral triangles. The power spectra should include noise. This is the
+    disconnected (Gaussian) part of the covariance, with the usual :math:`1/f_{\\rm sky}` scaling for partial skies. The
+    other parts are given by :func:`angular_bispectrum_cov_NG` and :func:`angular_bispectrum_cov_SSC`.
+
+    Parameters
+    ----------
+    cls : array_like
+        the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
+        ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second,
+        for :math:`\\ell = 0, \\ldots, \\ell_{\\rm max}`. For an auto-covariance, this is the matrix of spectra of the
+        three tracers, e.g. ``[[angular_cl(cosmo, ti, tj, ell) + noise_ij for tj in tracers] for ti in tracers]``.
+    l1, l2, l3 : int or array_like
+        the multipoles of the triangles of the first bispectrum, with one entry per triangle. They must be integers that
+        close a triangle and have an even sum, since the full-sky bispectrum vanishes otherwise.
+    l1_b, l2_b, l3_b : int, array_like or None
+        the multipoles of the triangles of the second bispectrum. Default to those of the first.
+    fsky : float
+        sky fraction. Default is 1.
+
+    Returns
+    -------
+    cov : ndarray
+        the covariance of the reduced bispectra, with shape ``(N_triangles, N_triangles_b)``.
+    """
+
+    tA, tB = _covariance_multipoles(l1, l2, l3, l1_b, l2_b, l3_b)
+    cls    = _check_cls(cls, max(tA.max(initial = 0), tB.max(initial = 0)))
+
+    cov = np.zeros([tA.shape[0], tB.shape[0]])
+    for p in itertools.permutations(range(3)):
+        #Leg i of the first bispectrum is paired with leg p[i] of the second
+        a, b = np.nonzero(np.all(tA[:, None, :] == tB[None, :, list(p)], axis = -1))
+        cov[a, b] += np.prod([cls[i, p[i], tA[a, i]] for i in range(3)], axis = 0)
+
+    return cov / _number_of_modes(*tA.T)[:, None] / fsky
+
+
+def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1, l2, l3, *,
+                              tracers_b = None, profs_b = None, l1_b = None, l2_b = None, l3_b = None,
+                              fsky = 1.0, get_BB = True, get_CT = True, get_P6 = True,
+                              p_of_k_a = 'linear', suppress_1h = None, suppress_2h = None,
+                              chi_min = None, chi_max = None, n_chi = 64):
+
+    """Non-Gaussian covariance of reduced angular bispectra, for individual triangles of multipoles, in the halo model and the
+    Limber approximation, as :func:`pyccl.covariances.angular_cl_cov_cNG` does for power spectra. It contains
+    the leading halo model terms other than the Gaussian part (:func:`angular_bispectrum_cov_G`) and the super-sample
+    covariance (:func:`angular_bispectrum_cov_SSC`), and all three should be summed. The terms that are left out are listed
+    below.
+
+    Label the legs of the first bispectrum :math:`a_1 a_2 a_3` and those of the second :math:`b_1 b_2 b_3`. For the
+    triangles :math:`t = (\\ell_1\\ell_2\\ell_3)` and :math:`t' = (\\ell'_1\\ell'_2\\ell'_3)`, there are three terms,
+
+    .. math::
+       {\\rm Cov}_{BB} = \\frac{1}{f_{\\rm sky}} \\sum_{ij} \\frac{\\delta_{\\ell_i\\ell'_j}}{2\\ell_i + 1}
+       b^{(a_i \\rightarrow b_j)}_t\\; b^{(b_j \\rightarrow a_i)}_{t'}
+
+    .. math::
+       {\\rm Cov}_{CT} = \\frac{1}{f_{\\rm sky}} \\sum_{ij} \\frac{\\delta_{\\ell_i\\ell'_j}}{2\\ell_i + 1}
+       C^{a_i b_j}_{\\ell_i}\\; T^{a_k a_l b_m b_n}
+
+    .. math::
+       {\\rm Cov}_{P_6} = \\frac{1}{4\\pi f_{\\rm sky}} \\int \\frac{d\\chi}{\\chi^{10}}
+       \\prod_{i = 1}^{3} W_{a_i} W_{b_i}\\; P_6(t, t')
+
+    where :math:`a_i \\rightarrow b_j` replaces the field of leg :math:`i`, the trispectrum :math:`T` is that of the
+    four legs other than :math:`a_i` and :math:`b_j`, and :math:`W` are the kernels of the tracers (see
+    :func:`angular_bispectrum`). The first two require a multipole that is common to the two triangles, but the last one
+    correlates all of the triangles. The 3D spectra are:
+
+    - the bispectrum of :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`, with all of its terms (without
+      second-order bias).
+    - the trispectrum with its 1-halo term, 2-halo terms (three legs in a halo and one in another, or two in each), and
+      the 4-halo term with the tree-level matter trispectrum. The 3-halo term is not included.
+    - the six-point function in a "dressed halo" form,
+      :math:`P_6 = \\int dM\\,n(M)\\,\\tilde{U}_t(M)\\,\\tilde{U}_{t'}(M)`, with
+
+      .. math::
+         \\tilde{U}_t = u_1 u_2 u_3 + b_1(M) \\sum_{x \\in t} \\left[P(k_x)\\left(I^x_1 u_y u_z + I^{yz}_1 u_x\\right)
+         + I^y_1 I^z_1 B_{\\rm tree}(k_x, k_y, k_z)\\,u_x\\right],
+
+      where :math:`y, z` are the other two legs of the triangle, and :math:`I_1` are the bias-weighted mass integrals of
+      :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`. This has the 1-halo term, and those where halos of the same
+      triangle are correlated with the one that the two triangles share. It is positive semi-definite by construction,
+      which is not the case for a sum of the individual terms. The 2-halo terms where both halos have legs from the two
+      triangles are added to it. For a leg :math:`x` of :math:`t` and :math:`x'` of :math:`t'`, with :math:`y, z` and
+      :math:`y', z'` the other legs, these are
+
+      .. math::
+         \\sum_{x \\in t,\\, x' \\in t'} \\left\\langle P(|{\\bf k}_x + {\\bf k}_{x'}|) \\right\\rangle_{\\rm angle}
+         \\left[I^{x x'}_1 I^{y z y' z'}_1 + I^{y z x'}_1 I^{x y' z'}_1\\right].
+
+    The following terms of the six-point function are not included:
+
+    - the 2-halo term with one triangle in each halo. The halos are only connected by a large-scale mode, so this is part of
+      the super-sample covariance.
+    - the 3-halo terms other than those in the square of :math:`\\tilde{U}` (which are approximate). For the matter field and
+      the wide bins of the comparison below, they would add at most :math:`\\sim 2\\%` to the variance on average, or
+      :math:`\\sim 5\\%` with second-order halo bias. The effect is largest for triangles with a largest multipole of about
+      150 to 300. With second-order bias, adding them also makes the covariance not positive definite.
+    - the terms with four or more halos that are not in the square. Their size has not been computed.
+
+    The matrix can be computed in blocks, by passing some of the triangles of each bispectrum in every call. The distances of
+    the integrals depend on the range of the multipoles, unless both ``chi_min`` and ``chi_max`` are given, so set these to
+    the same values for all blocks (and use a larger ``n_chi`` if the kernels are narrow compared to this range).
+
+    This model, averaged over wide bins of multipoles, was compared to the covariance measured in 2700 simulations of the
+    matter field, for a wide shell at :math:`z < 0.2` and :math:`\\ell < 1000`. The variance is accurate to
+    :math:`\\sim 10\\%` on the resolved scales, including where it is much larger than the Gaussian one, but a few combinations of bins are wrong by more than a factor of 2.
+    The variance is overestimated by 5-30% for a thinner shell. Other fields have not been compared to simulations.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
+        a halo model calculator (e.g. :class:`~BaryonForge.utils.halomodel.FlexibleHMCalculator`). A large part of
+        the covariance of bispectra with tSZ legs comes from the most massive halos, including some too rare to be in the
+        survey. It therefore depends on ``log10M_max``, which should reflect any masking of clusters.
+    tracers : :class:`~pyccl.tracers.Tracer` or list
+        the tracers of the three legs of the first bispectrum, or a single one for all legs.
+    profs : :class:`~pyccl.halos.profiles.profile_base.HaloProfile` or list
+        the halo profiles of the three legs, or a single one for all legs. See
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization. They must be
+        in the units expected by the tracers. For :class:`~pyccl.tracers.tSZTracer`, this is the physical electron pressure in
+        :math:`{\\rm eV\\,cm^{-3}}`, but the pressure profiles of BaryonForge are comoving and in erg. Convert the electron
+        pressure with ``bfg.Profiles.misc.ComovingToPhysical(6.242e11 * prof, factor = -6)``: this multiplies the Fourier
+        profile by :math:`a^{-3}`, while a factor of -3 leaves it unchanged. The products of profiles in a halo use the mean
+        profiles, so this is not adequate for discrete tracers such as HOD galaxies.
+    cls : array_like
+        the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
+        ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second, as in
+        :func:`angular_bispectrum_cov_G`. Only used if ``get_CT`` is ``True``, and can be ``None`` otherwise.
+    l1, l2, l3 : int or array_like
+        the multipoles of the triangles of the first bispectrum, with one entry per triangle. They must be integers that
+        close a triangle and have an even sum, since the full-sky bispectrum vanishes otherwise.
+    tracers_b, profs_b : object, list or None
+        the tracers and profiles of the second bispectrum. Default to those of the first.
+    l1_b, l2_b, l3_b : int, array_like or None
+        the multipoles of the triangles of the second bispectrum. Default to those of the first.
+    fsky : float
+        sky fraction. Default is 1.
+    get_BB, get_CT, get_P6 : bool
+        whether to include each of the three terms.
+    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
+        power spectrum used in the terms with two or more halos. Default is ``'linear'``.
+    suppress_1h, suppress_2h : callable or None
+        damping of the large-scale 1-halo and 2-halo terms of the bispectra in ``get_BB``, see
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`.
+    chi_min, chi_max : float or None
+        integration range of all the Limber integrals in comoving Mpc. The default is chosen as in :func:`angular_bispectrum`,
+        and covers the kernels of all the bispectra and trispectra in the covariance. These include combinations of tracers
+        other than those of the two bispectra: for example, the covariance of a galaxy-CMB lensing-CMB lensing bispectrum has
+        the trispectrum of CMB lensing, so ``chi_max`` is needed to exclude redshifts where the halo model is not valid.
+    n_chi : int
+        number of samples across the kernel of each contribution to the tracers, see :func:`angular_bispectrum`. Default is
+        64, which is accurate to about 1% for the variances of lensing bispectra, 1-3% for those with tSZ, and 4% for all of
+        the elements.
+
+    Returns
+    -------
+    cov : ndarray
+        the covariance of the reduced bispectra, with shape ``(N_triangles, N_triangles_b)``.
+    """
+
+    LA, LB = _covariance_multipoles(l1, l2, l3, l1_b, l2_b, l3_b)
+    ells   = np.unique(np.concatenate([LA.ravel(), LB.ravel()]))
+    tracers, profs = _per_leg(tracers, 'tracers'), _per_leg(profs, 'profs')
+    tracers_b = tracers if tracers_b is None else _per_leg(tracers_b, 'tracers_b')
+    profs_b   = profs   if profs_b   is None else _per_leg(profs_b, 'profs_b')
+    fields    = list(zip(tracers + tracers_b, profs + profs_b))
+    hmc._check_mass_def(*profs, *profs_b)
+
+    cov = np.zeros([LA.shape[0], LB.shape[0]])
+    if cov.size == 0: return cov
+
+    if get_CT:
+        if cls is None:
+            raise ValueError("cls must be provided if get_CT is True.")
+        cls = _check_cls(cls, ells[-1])
+
+    #A single grid for all of the terms. In a bispectrum of get_BB, one leg has the field of a leg from the other bispectrum,
+    #and the trispectra do not have the kernels of the two legs that are paired.
+    def swap(i, j):
+        fA, fB = fields[:3], fields[3:]
+        fA[i], fB[j] = fields[3 + j], fields[i]
+        return fA, fB
+
+    pairs = list(itertools.product(range(3), range(3)))
+    terms = []
+    if get_BB: terms += [(f, 4) for i, j in pairs for f in swap(i, j)]
+    if get_CT: terms += [([fields[n] for n in range(6) if n not in (i, 3 + j)], 6) for i, j in pairs]
+    if get_P6: terms += [(fields, 10)]
+    if len(terms) == 0: return cov
+    terms     = [([t for t, _ in f], power) for f, power in terms]
+    chi, wchi = _limber_grid(cosmo, terms, ells[0], ells[-1], chi_min, chi_max, n_chi)
+
+    if get_BB:
+        #Bispectra where one leg of a triangle has the field of a leg from the other one
+        def integral(L, f):
+            (t1, p1), (t2, p2), (t3, p3) = f
+            B = lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, p1, prof2 = p2, prof3 = p3,
+                                                          p_of_k_a = p_of_k_a, suppress_1h = suppress_1h,
+                                                          suppress_2h = suppress_2h)
+            return [t1, t2, t3], list(L.T), B
+
+        #Each distinct one is computed once
+        same  = np.array_equal(LA, LB)
+        key   = lambda n, f : (n * (not same),) + tuple((id(t), id(p)) for t, p in f)
+        todo  = {key(n, f) : integral(L, f) for i, j in pairs for n, L, f in zip((0, 1), (LA, LB), swap(i, j))}
+        b_ell = dict(zip(todo, _limber_projections(cosmo, list(todo.values()), chi, wchi)))
+        for i, j in pairs:
+            bA, bB = [b_ell[key(n, f)] for n, f in enumerate(swap(i, j))]
+            cov   += (LA[:, i][:, None] == LB[:, j]) * np.outer(bA / (2 * LA[:, i] + 1), bB)
+
+    if get_CT or get_P6:
+        #The multipoles as indices of ells
+        tA, tB = np.searchsorted(ells, LA), np.searchsorted(ells, LB)
+
+        #All terms are sums over the distances, so these are split if the profiles for all of them take too much memory
+        size = len({(id(t), id(p)) for t, p in fields}) * ells.size * hmc._mass.size
+        n    = max(1, _BispectrumCovNG.SIZE_LEGS // size)
+        for i in range(0, chi.size, n):
+            model = _BispectrumCovNG(cosmo, hmc, fields, ells, chi[i:i + n], wchi[i:i + n], p_of_k_a)
+            if get_CT: cov += model.cov_CT(tA, tB, cls) + model.cov_CT_mixed(tA, tB, cls)
+            if get_P6: cov += model.cov_P6(tA, tB)
+
+    return cov / fsky
+
+
+def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 = None,
+                                p_of_k_a = 'linear', halo_bias_2 = None):
+
+    """Response of the halo model bispectrum to a long-wavelength density mode,
+    :math:`\\partial B(k_1, k_2, k_3) / \\partial \\delta_L`, for the super-sample covariance
+    (:func:`angular_bispectrum_cov_SSC`). This is the equivalent for the bispectrum of the power spectrum response in
+    :func:`pyccl.halos.halomod_Tk3D_SSC`. In the notation of :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`,
+
+    .. math::
+       \\frac{\\partial B_{\\rm 1h}}{\\partial \\delta_L} = \\int dM\\,n(M)\\,b_1(M)\\,u_1 u_2 u_3
+
+    .. math::
+       \\frac{\\partial B_{\\rm 2h}}{\\partial \\delta_L} = \\left(\\frac{47}{21} - \\frac{1}{3}
+       \\frac{d\\ln P}{d\\ln k_1}\\right) P(k_1)\\,I^{1}_{1}(k_1)\\,I^{23}_{1}(k_2, k_3)
+       + P(k_1) \\left[I^{1}_{2}(k_1)\\,I^{23}_{1}(k_2, k_3) + I^{1}_{1}(k_1)\\,I^{23}_{2}(k_2, k_3)\\right] + {\\rm 2\\ perm.}
+
+    .. math::
+       \\frac{\\partial B_{\\rm 3h}}{\\partial \\delta_L} = \\left(\\frac{73}{21} - \\frac{1}{3}
+       \\frac{d\\ln B_{\\rm tree}}{d\\ln k}\\right) B_{\\rm tree}\\,I^{1}_{1} I^{2}_{1} I^{3}_{1}
+       + B_{\\rm tree} \\left[I^{1}_{2} I^{2}_{1} I^{3}_{1} + {\\rm 2\\ perm.}\\right]
+
+    where :math:`d\\ln B_{\\rm tree}/d\\ln k` is for a change of the size of the triangle at fixed shape. The number of
+    halos and their bias change with :math:`\\delta_L`, the large-scale structure grows faster in overdense regions
+    (:math:`26/21` for the power spectrum and :math:`52/21` for the bispectrum), is relative to a different mean density
+    (:math:`1`), and scales are dilated (derivatives). As in pyccl, the profiles of the halos do not change. The terms with
+    :math:`I_2` (second-order bias) are not included by default. If a profile describes number counts (its
+    ``is_number_counts`` is ``True``), its overdensity is relative to the mean in the survey, and
+    :math:`-b_i B` is added for each of these legs, where :math:`b_i` is its large-scale bias. This is not done if galaxies are
+    described by a matter profile and a tracer that contains their bias, see :func:`angular_bispectrum_cov_SSC`.
+
+    This response was compared to simulations of the matter field at :math:`z < 0.2` and :math:`\\ell \\geq 67`. For a wide shell, it
+    is 1-14% too low without the second-order bias, and 5-16% too high with it. For a thinner shell, it is between 1% too low
+    and 16% too high without it, and 19-36% too high with it.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
+        a halo model calculator.
+    k1, k2, k3 : float or array_like
+        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`, one entry per triangle.
+    a : float or array_like
+        scale factor(s).
+    prof, prof2, prof3 : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
+        profiles of the three legs. ``prof2`` and ``prof3`` default to ``prof``. See
+        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization.
+    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
+        power spectrum used in the 2-halo and 3-halo terms. Default is ``'linear'``.
+    halo_bias_2 : callable or None
+        second-order halo bias :math:`b_2(M)`, with signature ``(cosmo, M, a)``, e.g.
+        :class:`~BaryonForge.utils.halomodel.HaloBias2Lazeyras16`. If ``None`` (default), the terms with :math:`I_2` are
+        not included.
+
+    Returns
+    -------
+    dB : float or ndarray
+        the response, with shape ``(N_a, N_triangles)``. Scalar inputs squeeze the corresponding dimension.
+    """
+
+    K     = _check_triangles(k1, k2, k3)
+    a_use = np.atleast_1d(a).astype(float)
+    profs = [prof, prof if prof2 is None else prof2, prof if prof3 is None else prof3]
+    hmc._check_mass_def(*profs)
+    pk2d  = cosmo.parse_pk(p_of_k_a)
+
+    out   = _in_batches(lambda K : _bispectrum_response(cosmo, hmc, K, a_use, profs, pk2d, halo_bias_2), hmc, K)
+    return _squeeze_output(out, a, k1, k2, k3)
+
+
+def angular_bispectrum_cov_SSC(cosmo, tracers, l1, l2, l3, db_of_k_a, *,
+                               tracers_b = None, l1_b = None, l2_b = None, l3_b = None, db_of_k_a_b = None,
+                               sigma2_B = None, fsky = 1.0, chi_min = None, chi_max = None, n_chi = 64):
+
+    """Super-sample covariance of reduced angular bispectra, from density modes larger than the survey, in the Limber
+    approximation. This follows :func:`pyccl.covariances.angular_cl_cov_SSC`,
+
+    .. math::
+       {\\rm Cov}_{\\rm SSC} = \\int \\frac{d\\chi}{\\chi^8}\\,\\sigma^2_B(\\chi)
+       \\left[ W_1 W_2 W_3\\,\\frac{\\partial B}{\\partial \\delta_L} \\right]_t
+       \\left[ W'_1 W'_2 W'_3\\,\\frac{\\partial B'}{\\partial \\delta_L} \\right]_{t'},
+
+    for the triangles of multipoles :math:`t` and :math:`t'`, where :math:`W_i` are the kernels of the tracers (see
+    :func:`angular_bispectrum`). It should be summed to the other parts of the covariance, :func:`angular_bispectrum_cov_G` and
+    :func:`angular_bispectrum_cov_NG`.
+
+    The overdensity of galaxies is measured relative to their mean in the survey, which reduces their response by
+    :math:`b_g B` for each galaxy leg. :func:`halomod_bispectrum_response` only includes this if the profile describes
+    number counts. If the galaxies are instead given by a matter profile and a number counts tracer with a bias
+    :math:`b_g(a)`, subtract it in ``db_of_k_a``. For example, for a bispectrum with two galaxy legs, it should return
+    ``halomod_bispectrum_response(...) - 2 * b_g(a) * halomod_bispectrum(...)``. Otherwise, the covariance is
+    overestimated by a factor of 2 or (much) more.
+
+    Simulations with a periodic box do not have modes larger than the box, so this part of the covariance has only been
+    tested against simulations through the response to the (small) density fluctuations of a shell.
+
+    Parameters
+    ----------
+    cosmo : :class:`~pyccl.cosmology.Cosmology`
+        a Cosmology object.
+    tracers : :class:`~pyccl.tracers.Tracer` or list
+        the tracers of the three legs of the first bispectrum, or a single one for all legs.
+    l1, l2, l3 : int or array_like
+        the multipoles of the triangles of the first bispectrum, with one entry per triangle. They must be integers that
+        close a triangle and have an even sum, since the full-sky bispectrum vanishes otherwise.
+    db_of_k_a : callable
+        the response of the 3D bispectrum to a long-wavelength density mode, with signature ``db_of_k_a(k1, k2, k3, a)``
+        as for ``b_of_k_a`` in :func:`angular_bispectrum`, e.g.
+        ``lambda k1, k2, k3, a : halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof)``.
+    tracers_b, l1_b, l2_b, l3_b, db_of_k_a_b : object or None
+        the tracers, multipoles and response of the second bispectrum. Default to those of the first.
+    sigma2_B : tuple of arrays or None
+        ``(a, sigma2_B(a))``, the variance of the projected density in the footprint as a function of the scale factor (in
+        increasing order), e.g. from :func:`pyccl.covariances.sigma2_B_from_mask`. If ``None``, a circular footprint with a sky
+        fraction ``fsky`` is assumed (:func:`pyccl.covariances.sigma2_B_disc`). It varies quickly near :math:`a = 1`, so for
+        low-redshift tracers such as tSZ use a fine grid (e.g. ``a_arr = np.linspace(0.15, 1, 300)``) and not the default
+        ``a_arr`` of pyccl, for which the errors exceed 20% at :math:`\\ell < 50`.
+    fsky : float
+        sky fraction. Only used if ``sigma2_B`` is ``None``. Default is 1.
+    chi_min, chi_max : float or None
+        integration range of the Limber integral in comoving Mpc, see :func:`angular_bispectrum`.
+    n_chi : int
+        number of samples across the kernel of each contribution to the tracers, see :func:`angular_bispectrum`.
+        Default is 64.
+
+    Returns
+    -------
+    cov : ndarray
+        the covariance of the reduced bispectra, with shape ``(N_triangles, N_triangles_b)``.
+    """
+
+    LA, LB      = _covariance_multipoles(l1, l2, l3, l1_b, l2_b, l3_b)
+    tracers     = _per_leg(tracers, 'tracers')
+    same        = (tracers_b is None) and (db_of_k_a_b is None) and np.array_equal(LA, LB)
+    tracers_b   = tracers if tracers_b is None else _per_leg(tracers_b, 'tracers_b')
+    db_of_k_a_b = db_of_k_a if db_of_k_a_b is None else db_of_k_a_b
+
+    if (LA.size == 0) or (LB.size == 0): return np.zeros([LA.shape[0], LB.shape[0]])
+    lmin, lmax = min(LA.min(), LB.min()), max(LA.max(), LB.max())
+    chi, wchi  = _limber_grid(cosmo, [(tracers + tracers_b, 8)], lmin, lmax, chi_min, chi_max, n_chi)
+    a    = ccl.scale_factor_of_chi(cosmo, chi)
+
+    if sigma2_B is None:
+        s2B = ccl.sigma2_B_disc(cosmo, a_arr = a[::-1], fsky = fsky)[::-1]
+    else:
+        a_B, s2B = [np.asarray(x, dtype = float) for x in sigma2_B]
+        if (a_B.ndim != 1) or (a_B.shape != s2B.shape) or np.any(np.diff(a_B) <= 0) or np.any(s2B <= 0):
+            raise ValueError("sigma2_B must be a tuple of two 1D arrays (a, sigma2_B(a)), with increasing a and positive "
+                             "sigma2_B.")
+        if (a.min() < a_B[0] * (1 - 1e-6)) or (a.max() > a_B[-1] * (1 + 1e-6)):
+            raise ValueError(f"sigma2_B must cover the range of the Limber integral, a = {a.min():.4f} - {a.max():.4f}.")
+        s2B = np.exp(CubicSpline(a_B, np.log(s2B))(a))
+
+    def response(tracers, L, db):
+        #The product of the kernels and the response of the bispectrum, with shape (N_chi, N_triangles)
+        out = np.zeros([chi.size, L.shape[0]])
+        for j in range(chi.size):
+            W = [_limber_weight(t, l, chi[j], a[j]) for t, l in zip(tracers, L.T)]
+            with _explain_ccl_error(a[j]):
+                out[j] = W[0] * W[1] * W[2] * np.reshape(db(*[(l + 0.5) / chi[j] for l in L.T], a[j]), L.shape[0])
+        return out
+
+    RA = response(tracers, LA, db_of_k_a)
+    RB = RA if same else response(tracers_b, LB, db_of_k_a_b)
+    return (RA.T * (wchi * s2B / chi**8)) @ RB
+
+
+#Internal settings and helper functions of the routines above
+
 #Default largest wavenumber [1/Mpc] of the Limber integral at the smallest multipole (sets the default chi_min)
 _K_MAX_LIMBER = 1e2
 
@@ -408,190 +1008,6 @@ class _FKEMBispectrum(object):
         return self._integrate(W[0] * W[1] * W[2] * _Btree(*k, *P) / x**3, ells)
 
 
-def angular_bispectrum(cosmo, tracer1, tracer2, tracer3, ell1, ell2, ell3, b_of_k_a, *,
-                       chi_min = None, chi_max = None, n_chi = 256,
-                       l_limber = -1, limber_max_error = 0.01,
-                       p_of_k_a_lin = 'linear', b_lin = None, fkem_chi_min = 1, fkem_Nchi = 2**14,
-                       return_meta = False):
-
-    """Computes the angular (harmonic-space) bispectrum of three tracers in the
-    Limber approximation, with an optional non-Limber correction for small multipoles,
-    following the conventions of :func:`pyccl.cells.angular_cl`,
-
-    .. math::
-       b_{\\ell_1\\ell_2\\ell_3} = \\int \\frac{d\\chi}{\\chi^4}\\,
-       \\prod_{i = 1}^{3} W_i(\\ell_i, \\chi)\\;B\\left(k_i = \\frac{\\ell_i + 1/2}{\\chi}, a(\\chi)\\right),
-
-    where :math:`W_i` is the same factor that tracer :math:`i` contributes to the power spectrum,
-    :math:`C_\\ell = \\int d\\chi/\\chi^2\\,W_1 W_2\\,P`. That is, each of the tracer's contributions
-    gives its radial kernel, times its :math:`\\ell`-dependent prefactor (``get_f_ell``) and
-    its transfer function at :math:`(k_i, a)`, and contributions with ``der_bessel = -1``
-    (e.g. weak lensing) are further divided by :math:`(\\ell_i + 1/2)^2`. Contributions with ``der_bessel`` of 1 or 2
-    (redshift-space distortions) are not supported, and raise an error.
-    Here :math:`b_{\\ell_1\\ell_2\\ell_3}` is the reduced (or flat-sky) bispectrum. The full-sky,
-    angle-averaged bispectrum is
-    :math:`B_{\\ell_1\\ell_2\\ell_3} = \\sqrt{(2\\ell_1 + 1)(2\\ell_2 + 1)(2\\ell_3 + 1)/4\\pi}
-    \\begin{pmatrix}\\ell_1 & \\ell_2 & \\ell_3\\\\ 0 & 0 & 0\\end{pmatrix} b_{\\ell_1\\ell_2\\ell_3}`.
-
-    The Limber approximation is inaccurate for triangles with a small multipole, especially for narrow
-    kernels. As for the power spectrum in :func:`pyccl.cells.angular_cl` (the ``'FKEM'`` method), triangles
-    whose smallest multipole is below ``l_limber`` receive a non-Limber correction,
-
-    .. math::
-       b_{\\ell_1\\ell_2\\ell_3} = b^{\\rm Limber}_{\\ell_1\\ell_2\\ell_3}[B] +
-       b^{\\rm exact}_{\\ell_1\\ell_2\\ell_3}[B_{\\rm tree}] - b^{\\rm Limber}_{\\ell_1\\ell_2\\ell_3}[B_{\\rm tree}],
-
-    where :math:`B_{\\rm tree}` is the tree-level matter bispectrum of the linear power spectrum
-    ``p_of_k_a_lin`` (see :func:`~BaryonForge.utils.halomodel.bispectrum_tree`), which dominates on the
-    large scales where the Limber approximation fails. Its exact full-sky projection accounts for the
-    unequal-time growth of each leg, :math:`D(\\chi_a) D(\\chi_b) D(\\chi_c)^2` for the term with
-    :math:`F_2(\\mathbf{k}_a, \\mathbf{k}_b)`, and is computed with FFTLog. The correction requires
-    integer multipoles :math:`\\geq 2`, tracer contributions with ``der_bessel`` of 0 or -1 (e.g. number counts
-    without redshift-space distortions, weak lensing, CMB lensing, tSZ), and transfer functions that do not
-    depend on :math:`k`. By default, every leg traces the matter field on large scales (as for weak lensing, or
-    number counts with the bias in the kernel). For other fields, such as the pressure probed by the tSZ effect,
-    pass the large-scale amplitude of each field with ``b_lin``, so that
-    :math:`B_{\\rm tree} \\rightarrow b_1 b_2 b_3 B_{\\rm tree}`, with each :math:`b_i` evaluated at the distance of
-    its own leg. For halo-model bispectra, use :func:`pyccl.halos.halomod_bias_1pt` at a small wavenumber
-    (see ``b_lin``), which gives the large-scale limit of the 3-halo term. The second-order bias terms are not
-    included in the correction.
-
-    The 3D bispectrum must be in the units expected by the tracers, as for the power spectrum
-    used in :func:`pyccl.cells.angular_cl`. For example, the matter bispectrum is used with
-    lensing or number-count tracers, and :class:`pyccl.tracers.tSZTracer` expects the physical
-    electron pressure in :math:`{\\rm eV\\,cm^{-3}}`.
-
-    Parameters
-    ----------
-    cosmo : :class:`~pyccl.cosmology.Cosmology`
-        a Cosmology object.
-    tracer1, tracer2, tracer3 : :class:`~pyccl.tracers.Tracer`
-        the tracers of the legs with multipoles ``ell1``, ``ell2`` and ``ell3``. These follow the
-        order of the profiles in the 3D bispectrum, e.g. ``prof``, ``prof2`` and ``prof3`` in
-        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`.
-    ell1, ell2, ell3 : float or array_like
-        multipoles of the triangles, one entry per triangle. They must form closed triangles.
-    b_of_k_a : callable
-        the 3D bispectrum, with signature ``b_of_k_a(k1, k2, k3, a)`` for 1D arrays of triangle
-        sides in comoving :math:`{\\rm Mpc}^{-1}` and a scalar scale factor, returning an array
-        with one entry per triangle, e.g.
-        ``lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof)``.
-        It is called once for every :math:`\\chi` sample where the kernels do not vanish.
-    chi_min, chi_max : float or None
-        integration range of the Limber integral in comoving Mpc. The default is the range where the product of the
-        kernels of the three tracers is not negligible (larger than :math:`10^{-6}` of its maximum), with ``chi_min`` at
-        least :math:`(\\ell_{\\rm min} + 1/2) / (100\\,{\\rm Mpc}^{-1})`. Unless both are given, the range is split where the
-        contributions to the tracers (e.g. density and magnification) start and end, so that each one is resolved.
-        Set ``chi_max`` to exclude redshifts where ``b_of_k_a`` is not valid (e.g. the halo model at the very high redshifts
-        of the CMB lensing kernel). The non-Limber correction always uses the full kernels, so it should not be combined with
-        a ``chi_max`` that removes a significant part of them.
-    n_chi : int
-        number of samples of the integral across the kernel of each contribution to the tracers, for Simpson's rule on
-        logarithmic grids in :math:`\\chi`. The total number is larger if the kernels have different ranges. Default is 256.
-        If both ``chi_min`` and ``chi_max`` are given, it is the number of samples of a single grid, so the range should not
-        be much wider than the narrowest kernel.
-    l_limber : int, float or 'auto'
-        triangles whose smallest multipole is below ``l_limber`` receive the non-Limber correction.
-        If ``'auto'``, the triangles are corrected in increasing order of their smallest multipole, until the
-        correction of all the triangles with the same smallest multipole is smaller than ``limber_max_error`` (relative
-        to the Limber result) for three consecutive values of it; the remaining triangles use the Limber approximation.
-        Default is -1 (Limber for all triangles).
-        With tSZ or any other field that is not matter, ``b_lin`` is also needed, otherwise the result is wrong.
-    limber_max_error : float
-        the fractional size of the non-Limber correction below which ``l_limber = 'auto'`` stops. The correction usually
-        decreases with the smallest multipole, but it also depends on the others, so this is not a strict bound on the
-        error of the triangles that are not corrected.
-    p_of_k_a_lin : str or :class:`~pyccl.pk2d.Pk2D`
-        linear power spectrum for the non-Limber correction, used at :math:`a = 1` and scaled with the
-        linear growth factor. Default is ``'linear'``.
-    b_lin : callable, list of callables, or None
-        the large-scale amplitudes :math:`b_i(a)` of the fields of the three legs, for the non-Limber correction.
-        Either one callable for all legs, or a list of three (with ``None`` for matter, :math:`b = 1`), e.g.
-        ``[None, None, lambda a : ccl.halos.halomod_bias_1pt(cosmo, hmc, [1e-4, 1e-2, 1e2], a, prof3)[..., 1]]`` for
-        two matter legs and a pressure leg. This is the amplitude at :math:`k = 0.01\\,{\\rm Mpc}^{-1}`. The other two
-        wavenumbers are not used, but must be included since CCL's FFTLog is inaccurate for a single wavenumber.
-        Each function is evaluated at 64 scale factors spanning its leg's kernel and interpolated, so it may be
-        expensive. Use ``None`` for CMB lensing, since the halo model is not valid over its whole kernel. Default is
-        ``None`` (all legs are matter).
-    fkem_chi_min : float
-        the kernels in the non-Limber correction are smoothly suppressed below
-        :math:`\\chi_t = {\\rm max}[{\\tt fkem\\_chi\\_min}, (\\ell + 1/2) / (10\\,{\\rm Mpc}^{-1})]`, in comoving Mpc,
-        in both its exact and Limber parts, so this only removes the region where the Limber approximation
-        is accurate. Default is 1. With three tSZ legs and :math:`\\ell = 2`, the low redshifts matter more, and the
-        correction changes by about 10% for smaller values (0.25 is converged).
-    fkem_Nchi : int
-        number of samples of the logarithmic grid (from :math:`10^{-2}` to :math:`10^6` Mpc) used by FFTLog in
-        the non-Limber correction. Default is :math:`2^{14}`. A kernel with sharp edges that is only :math:`0.01` wide in
-        redshift has errors of about 3%, which decrease slowly with this number.
-    return_meta : bool
-        if ``True``, also return a dictionary with the ``l_limber`` that was used. For ``'auto'``, this is the largest
-        value of the smallest multipole that was corrected (so for the same result, pass this value plus one).
-
-    Returns
-    -------
-    b : float or ndarray
-        reduced angular bispectrum, one entry per triangle.
-    meta : dict
-        only if ``return_meta`` is ``True``.
-    """
-
-    L1, L2, L3 = _check_triangles(ell1, ell2, ell3)
-    tracers    = [tracer1, tracer2, tracer3]
-    ells       = [L1, L2, L3]
-
-    #As in pyccl.angular_cl, l_limber is a number or 'auto'
-    if isinstance(l_limber, str):
-        if l_limber != 'auto':
-            raise ValueError(f"l_limber must be a number or 'auto', not '{l_limber}'.")
-    elif not isinstance(l_limber, numbers.Real):
-        raise ValueError(f"l_limber must be a number or 'auto', not {l_limber!r}.")
-
-    if (b_lin is None) or callable(b_lin):
-        b_lin = [b_lin] * 3
-    if (len(b_lin) != 3) or any((b is not None) and (not callable(b)) for b in b_lin):
-        raise ValueError("b_lin must be None, a callable, or a list of three callables (or None).")
-
-    chi, w = _limber_grid(cosmo, [(tracers, 4)], np.min(ells), np.max(ells), chi_min, chi_max, n_chi)
-    out,   = _limber_projections(cosmo, [(tracers, ells, b_of_k_a)], chi, w)
-
-    #Non-Limber correction for the triangles with a small multipole
-    lmin = np.min(ells, axis = 0)
-    if l_limber == 'auto':
-        order = np.argsort(lmin, kind = 'stable')
-    elif l_limber > 0:
-        order = np.flatnonzero(lmin < l_limber)
-    else:
-        order = []
-
-    l_used = l_limber
-    if len(order) > 0:
-        fkem = _FKEMBispectrum(cosmo, tracers, p_of_k_a_lin, fkem_chi_min, fkem_Nchi)
-        small, n_small = True, 0
-        for n, i in enumerate(order):
-            #Only the triangles that are corrected need integer multipoles
-            e = np.array([L[i] for L in ells])
-            if np.any(np.abs(e - np.round(e)) > 1e-8) or np.any(e < 2):
-                raise ValueError(f"The non-Limber correction requires integer multipoles >= 2, not {tuple(e)}.")
-            e    = [int(round(l)) for l in e]
-            corr = fkem.exact(tracers, e, b_lin) - fkem.limber(tracers, e, b_lin)
-            small  = small and (np.abs(corr) < limber_max_error * np.abs(out[i]))
-            out[i] += corr
-
-            #With 'auto', stop once the corrections are small for all of the triangles with the same smallest multipole, for
-            #several consecutive values of it, since the correction can change sign
-            if (l_limber == 'auto') and ((n == len(order) - 1) or (lmin[order[n + 1]] > lmin[i])):
-                l_used  = lmin[i]
-                n_small = n_small + 1 if small else 0
-                if n_small == _N_SMALL: break
-                small   = True
-
-    if (np.ndim(ell1) == 0) and (np.ndim(ell2) == 0) and (np.ndim(ell3) == 0):
-        out = out[0]
-    if return_meta:
-        return out, {'l_limber' : l_used}
-    return out
-
-
 def _wigner3j_000_sq(l1, l2, l3):
     #The squared Wigner 3j symbol (l1 l2 l3; 0 0 0) for integer multipoles, which vanishes unless
     #l1 + l2 + l3 is even and the multipoles close a triangle (e.g. Edmonds 1957, eq. 3.7.17).
@@ -657,60 +1073,6 @@ def _check_cls(cls, lmax):
     if cls.shape[-1] <= lmax:
         raise ValueError(f"cls must extend to ell = {lmax}, the largest multipole of the triangles.")
     return cls
-
-
-def angular_bispectrum_cov_G(cls, l1, l2, l3, *, l1_b = None, l2_b = None, l3_b = None, fsky = 1.0):
-
-    """Gaussian covariance of reduced angular bispectra, for individual triangles of multipoles,
-
-    .. math::
-       {\\rm Cov}(\\hat{b}_{\\ell_1\\ell_2\\ell_3}, \\hat{b}'_{\\ell'_1\\ell'_2\\ell'_3}) =
-       \\frac{1}{f_{\\rm sky}\\,N_{\\ell_1\\ell_2\\ell_3}} \\sum_{\\sigma}
-       \\delta_{\\ell_1\\ell'_{\\sigma_1}} \\delta_{\\ell_2\\ell'_{\\sigma_2}} \\delta_{\\ell_3\\ell'_{\\sigma_3}}\\,
-       C^{1\\sigma_1}_{\\ell_1} C^{2\\sigma_2}_{\\ell_2} C^{3\\sigma_3}_{\\ell_3}, \\qquad
-       N_{\\ell_1\\ell_2\\ell_3} = \\frac{(2\\ell_1 + 1)(2\\ell_2 + 1)(2\\ell_3 + 1)}{4\\pi}
-       \\begin{pmatrix}\\ell_1 & \\ell_2 & \\ell_3\\\\ 0 & 0 & 0\\end{pmatrix}^2,
-
-    where :math:`N` is the number of full-sky modes of the triangle, and :math:`\\sigma` runs over the six ways of pairing
-    the legs of the first bispectrum with those of the second. Leg :math:`i` of the first is paired with leg
-    :math:`\\sigma_i` of the second, which must have the same multipole, and :math:`C^{ij}` are the
-    power spectra between the paired legs. For an auto-bispectrum, the variance is
-    :math:`\\Delta\\,C_{\\ell_1}C_{\\ell_2}C_{\\ell_3}/(f_{\\rm sky} N_{\\ell_1\\ell_2\\ell_3})`, with :math:`\\Delta = 1, 2, 6` for
-    scalene, isosceles and equilateral triangles. The power spectra should include noise. This is the
-    disconnected (Gaussian) part of the covariance, with the usual :math:`1/f_{\\rm sky}` scaling for partial skies. The
-    other parts are given by :func:`angular_bispectrum_cov_NG` and :func:`angular_bispectrum_cov_SSC`.
-
-    Parameters
-    ----------
-    cls : array_like
-        the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
-        ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second,
-        for :math:`\\ell = 0, \\ldots, \\ell_{\\rm max}`. For an auto-covariance, this is the matrix of spectra of the
-        three tracers, e.g. ``[[angular_cl(cosmo, ti, tj, ell) + noise_ij for tj in tracers] for ti in tracers]``.
-    l1, l2, l3 : int or array_like
-        the multipoles of the triangles of the first bispectrum, with one entry per triangle. They must be integers that
-        close a triangle and have an even sum, since the full-sky bispectrum vanishes otherwise.
-    l1_b, l2_b, l3_b : int, array_like or None
-        the multipoles of the triangles of the second bispectrum. Default to those of the first.
-    fsky : float
-        sky fraction. Default is 1.
-
-    Returns
-    -------
-    cov : ndarray
-        the covariance of the reduced bispectra, with shape ``(N_triangles, N_triangles_b)``.
-    """
-
-    tA, tB = _covariance_multipoles(l1, l2, l3, l1_b, l2_b, l3_b)
-    cls    = _check_cls(cls, max(tA.max(initial = 0), tB.max(initial = 0)))
-
-    cov = np.zeros([tA.shape[0], tB.shape[0]])
-    for p in itertools.permutations(range(3)):
-        #Leg i of the first bispectrum is paired with leg p[i] of the second
-        a, b = np.nonzero(np.all(tA[:, None, :] == tB[None, :, list(p)], axis = -1))
-        cov[a, b] += np.prod([cls[i, p[i], tA[a, i]] for i in range(3)], axis = 0)
-
-    return cov / _number_of_modes(*tA.T)[:, None] / fsky
 
 
 def _per_leg(x, name):
@@ -997,268 +1359,6 @@ def _shared(LA, LB):
     return [(v, slice(lo[0][n], hi[0][n]), slice(lo[1][n], hi[1][n])) for n, v in enumerate(out)]
 
 
-def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1, l2, l3, *,
-                              tracers_b = None, profs_b = None, l1_b = None, l2_b = None, l3_b = None,
-                              fsky = 1.0, get_BB = True, get_CT = True, get_P6 = True,
-                              p_of_k_a = 'linear', suppress_1h = None, suppress_2h = None,
-                              chi_min = None, chi_max = None, n_chi = 64):
-
-    """Non-Gaussian covariance of reduced angular bispectra, for individual triangles of multipoles, in the halo model and the
-    Limber approximation, as :func:`pyccl.covariances.angular_cl_cov_cNG` does for power spectra. It contains
-    the leading halo model terms other than the Gaussian part (:func:`angular_bispectrum_cov_G`) and the super-sample
-    covariance (:func:`angular_bispectrum_cov_SSC`), and all three should be summed. The terms that are left out are listed
-    below.
-
-    Label the legs of the first bispectrum :math:`a_1 a_2 a_3` and those of the second :math:`b_1 b_2 b_3`. For the
-    triangles :math:`t = (\\ell_1\\ell_2\\ell_3)` and :math:`t' = (\\ell'_1\\ell'_2\\ell'_3)`, there are three terms,
-
-    .. math::
-       {\\rm Cov}_{BB} = \\frac{1}{f_{\\rm sky}} \\sum_{ij} \\frac{\\delta_{\\ell_i\\ell'_j}}{2\\ell_i + 1}
-       b^{(a_i \\rightarrow b_j)}_t\\; b^{(b_j \\rightarrow a_i)}_{t'}
-
-    .. math::
-       {\\rm Cov}_{CT} = \\frac{1}{f_{\\rm sky}} \\sum_{ij} \\frac{\\delta_{\\ell_i\\ell'_j}}{2\\ell_i + 1}
-       C^{a_i b_j}_{\\ell_i}\\; T^{a_k a_l b_m b_n}
-
-    .. math::
-       {\\rm Cov}_{P_6} = \\frac{1}{4\\pi f_{\\rm sky}} \\int \\frac{d\\chi}{\\chi^{10}}
-       \\prod_{i = 1}^{3} W_{a_i} W_{b_i}\\; P_6(t, t')
-
-    where :math:`a_i \\rightarrow b_j` replaces the field of leg :math:`i`, the trispectrum :math:`T` is that of the
-    four legs other than :math:`a_i` and :math:`b_j`, and :math:`W` are the kernels of the tracers (see
-    :func:`angular_bispectrum`). The first two require a multipole that is common to the two triangles, but the last one
-    correlates all of the triangles. The 3D spectra are:
-
-    - the bispectrum of :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`, with all of its terms (without
-      second-order bias).
-    - the trispectrum with its 1-halo term, 2-halo terms (three legs in a halo and one in another, or two in each), and
-      the 4-halo term with the tree-level matter trispectrum. The 3-halo term is not included.
-    - the six-point function in a "dressed halo" form,
-      :math:`P_6 = \\int dM\\,n(M)\\,\\tilde{U}_t(M)\\,\\tilde{U}_{t'}(M)`, with
-
-      .. math::
-         \\tilde{U}_t = u_1 u_2 u_3 + b_1(M) \\sum_{x \\in t} \\left[P(k_x)\\left(I^x_1 u_y u_z + I^{yz}_1 u_x\\right)
-         + I^y_1 I^z_1 B_{\\rm tree}(k_x, k_y, k_z)\\,u_x\\right],
-
-      where :math:`y, z` are the other two legs of the triangle, and :math:`I_1` are the bias-weighted mass integrals of
-      :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`. This has the 1-halo term, and those where halos of the same
-      triangle are correlated with the one that the two triangles share. It is positive semi-definite by construction,
-      which is not the case for a sum of the individual terms. The 2-halo terms where both halos have legs from the two
-      triangles are added to it. For a leg :math:`x` of :math:`t` and :math:`x'` of :math:`t'`, with :math:`y, z` and
-      :math:`y', z'` the other legs, these are
-
-      .. math::
-         \\sum_{x \\in t,\\, x' \\in t'} \\left\\langle P(|{\\bf k}_x + {\\bf k}_{x'}|) \\right\\rangle_{\\rm angle}
-         \\left[I^{x x'}_1 I^{y z y' z'}_1 + I^{y z x'}_1 I^{x y' z'}_1\\right].
-
-    The following terms of the six-point function are not included:
-
-    - the 2-halo term with one triangle in each halo. The halos are only connected by a large-scale mode, so this is part of
-      the super-sample covariance.
-    - the 3-halo terms other than those in the square of :math:`\\tilde{U}` (which are approximate). For the matter field and
-      the wide bins of the comparison below, they would add at most :math:`\\sim 2\\%` to the variance on average, or
-      :math:`\\sim 5\\%` with second-order halo bias. The effect is largest for triangles with a largest multipole of about
-      150 to 300. With second-order bias, adding them also makes the covariance not positive definite.
-    - the terms with four or more halos that are not in the square. Their size has not been computed.
-
-    The matrix can be computed in blocks, by passing some of the triangles of each bispectrum in every call. The distances of
-    the integrals depend on the range of the multipoles, unless both ``chi_min`` and ``chi_max`` are given, so set these to
-    the same values for all blocks (and use a larger ``n_chi`` if the kernels are narrow compared to this range).
-
-    This model, averaged over wide bins of multipoles, was compared to the covariance measured in 2700 simulations of the
-    matter field, for a wide shell at :math:`z < 0.2` and :math:`\\ell < 1000`. The variance is accurate to
-    :math:`\\sim 10\\%` on the resolved scales, including where it is much larger than the Gaussian one, but a few combinations of bins are wrong by more than a factor of 2.
-    The variance is overestimated by 5-30% for a thinner shell. Other fields have not been compared to simulations.
-
-    Parameters
-    ----------
-    cosmo : :class:`~pyccl.cosmology.Cosmology`
-        a Cosmology object.
-    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
-        a halo model calculator (e.g. :class:`~BaryonForge.utils.halomodel.FlexibleHMCalculator`). A large part of
-        the covariance of bispectra with tSZ legs comes from the most massive halos, including some too rare to be in the
-        survey. It therefore depends on ``log10M_max``, which should reflect any masking of clusters.
-    tracers : :class:`~pyccl.tracers.Tracer` or list
-        the tracers of the three legs of the first bispectrum, or a single one for all legs.
-    profs : :class:`~pyccl.halos.profiles.profile_base.HaloProfile` or list
-        the halo profiles of the three legs, or a single one for all legs. See
-        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization. They must be
-        in the units expected by the tracers. For :class:`~pyccl.tracers.tSZTracer`, this is the physical electron pressure in
-        :math:`{\\rm eV\\,cm^{-3}}`, but the pressure profiles of BaryonForge are comoving and in erg. Convert the electron
-        pressure with ``bfg.Profiles.misc.ComovingToPhysical(6.242e11 * prof, factor = -6)``: this multiplies the Fourier
-        profile by :math:`a^{-3}`, while a factor of -3 leaves it unchanged. The products of profiles in a halo use the mean
-        profiles, so this is not adequate for discrete tracers such as HOD galaxies.
-    cls : array_like
-        the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
-        ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second, as in
-        :func:`angular_bispectrum_cov_G`. Only used if ``get_CT`` is ``True``, and can be ``None`` otherwise.
-    l1, l2, l3 : int or array_like
-        the multipoles of the triangles of the first bispectrum, with one entry per triangle. They must be integers that
-        close a triangle and have an even sum, since the full-sky bispectrum vanishes otherwise.
-    tracers_b, profs_b : object, list or None
-        the tracers and profiles of the second bispectrum. Default to those of the first.
-    l1_b, l2_b, l3_b : int, array_like or None
-        the multipoles of the triangles of the second bispectrum. Default to those of the first.
-    fsky : float
-        sky fraction. Default is 1.
-    get_BB, get_CT, get_P6 : bool
-        whether to include each of the three terms.
-    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
-        power spectrum used in the terms with two or more halos. Default is ``'linear'``.
-    suppress_1h, suppress_2h : callable or None
-        damping of the large-scale 1-halo and 2-halo terms of the bispectra in ``get_BB``, see
-        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`.
-    chi_min, chi_max : float or None
-        integration range of all the Limber integrals in comoving Mpc. The default is chosen as in :func:`angular_bispectrum`,
-        and covers the kernels of all the bispectra and trispectra in the covariance. These include combinations of tracers
-        other than those of the two bispectra: for example, the covariance of a galaxy-CMB lensing-CMB lensing bispectrum has
-        the trispectrum of CMB lensing, so ``chi_max`` is needed to exclude redshifts where the halo model is not valid.
-    n_chi : int
-        number of samples across the kernel of each contribution to the tracers, see :func:`angular_bispectrum`. Default is
-        64, which is accurate to about 1% for the variances of lensing bispectra, 1-3% for those with tSZ, and 4% for all of
-        the elements.
-
-    Returns
-    -------
-    cov : ndarray
-        the covariance of the reduced bispectra, with shape ``(N_triangles, N_triangles_b)``.
-    """
-
-    LA, LB = _covariance_multipoles(l1, l2, l3, l1_b, l2_b, l3_b)
-    ells   = np.unique(np.concatenate([LA.ravel(), LB.ravel()]))
-    tracers, profs = _per_leg(tracers, 'tracers'), _per_leg(profs, 'profs')
-    tracers_b = tracers if tracers_b is None else _per_leg(tracers_b, 'tracers_b')
-    profs_b   = profs   if profs_b   is None else _per_leg(profs_b, 'profs_b')
-    fields    = list(zip(tracers + tracers_b, profs + profs_b))
-    hmc._check_mass_def(*profs, *profs_b)
-
-    cov = np.zeros([LA.shape[0], LB.shape[0]])
-    if cov.size == 0: return cov
-
-    if get_CT:
-        if cls is None:
-            raise ValueError("cls must be provided if get_CT is True.")
-        cls = _check_cls(cls, ells[-1])
-
-    #A single grid for all of the terms. In a bispectrum of get_BB, one leg has the field of a leg from the other bispectrum,
-    #and the trispectra do not have the kernels of the two legs that are paired.
-    def swap(i, j):
-        fA, fB = fields[:3], fields[3:]
-        fA[i], fB[j] = fields[3 + j], fields[i]
-        return fA, fB
-
-    pairs = list(itertools.product(range(3), range(3)))
-    terms = []
-    if get_BB: terms += [(f, 4) for i, j in pairs for f in swap(i, j)]
-    if get_CT: terms += [([fields[n] for n in range(6) if n not in (i, 3 + j)], 6) for i, j in pairs]
-    if get_P6: terms += [(fields, 10)]
-    if len(terms) == 0: return cov
-    terms     = [([t for t, _ in f], power) for f, power in terms]
-    chi, wchi = _limber_grid(cosmo, terms, ells[0], ells[-1], chi_min, chi_max, n_chi)
-
-    if get_BB:
-        #Bispectra where one leg of a triangle has the field of a leg from the other one
-        def integral(L, f):
-            (t1, p1), (t2, p2), (t3, p3) = f
-            B = lambda k1, k2, k3, a : halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, p1, prof2 = p2, prof3 = p3,
-                                                          p_of_k_a = p_of_k_a, suppress_1h = suppress_1h,
-                                                          suppress_2h = suppress_2h)
-            return [t1, t2, t3], list(L.T), B
-
-        #Each distinct one is computed once
-        same  = np.array_equal(LA, LB)
-        key   = lambda n, f : (n * (not same),) + tuple((id(t), id(p)) for t, p in f)
-        todo  = {key(n, f) : integral(L, f) for i, j in pairs for n, L, f in zip((0, 1), (LA, LB), swap(i, j))}
-        b_ell = dict(zip(todo, _limber_projections(cosmo, list(todo.values()), chi, wchi)))
-        for i, j in pairs:
-            bA, bB = [b_ell[key(n, f)] for n, f in enumerate(swap(i, j))]
-            cov   += (LA[:, i][:, None] == LB[:, j]) * np.outer(bA / (2 * LA[:, i] + 1), bB)
-
-    if get_CT or get_P6:
-        #The multipoles as indices of ells
-        tA, tB = np.searchsorted(ells, LA), np.searchsorted(ells, LB)
-
-        #All terms are sums over the distances, so these are split if the profiles for all of them take too much memory
-        size = len({(id(t), id(p)) for t, p in fields}) * ells.size * hmc._mass.size
-        n    = max(1, _BispectrumCovNG.SIZE_LEGS // size)
-        for i in range(0, chi.size, n):
-            model = _BispectrumCovNG(cosmo, hmc, fields, ells, chi[i:i + n], wchi[i:i + n], p_of_k_a)
-            if get_CT: cov += model.cov_CT(tA, tB, cls) + model.cov_CT_mixed(tA, tB, cls)
-            if get_P6: cov += model.cov_P6(tA, tB)
-
-    return cov / fsky
-
-
-def halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 = None,
-                                p_of_k_a = 'linear', halo_bias_2 = None):
-
-    """Response of the halo model bispectrum to a long-wavelength density mode,
-    :math:`\\partial B(k_1, k_2, k_3) / \\partial \\delta_L`, for the super-sample covariance
-    (:func:`angular_bispectrum_cov_SSC`). This is the equivalent for the bispectrum of the power spectrum response in
-    :func:`pyccl.halos.halomod_Tk3D_SSC`. In the notation of :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`,
-
-    .. math::
-       \\frac{\\partial B_{\\rm 1h}}{\\partial \\delta_L} = \\int dM\\,n(M)\\,b_1(M)\\,u_1 u_2 u_3
-
-    .. math::
-       \\frac{\\partial B_{\\rm 2h}}{\\partial \\delta_L} = \\left(\\frac{47}{21} - \\frac{1}{3}
-       \\frac{d\\ln P}{d\\ln k_1}\\right) P(k_1)\\,I^{1}_{1}(k_1)\\,I^{23}_{1}(k_2, k_3)
-       + P(k_1) \\left[I^{1}_{2}(k_1)\\,I^{23}_{1}(k_2, k_3) + I^{1}_{1}(k_1)\\,I^{23}_{2}(k_2, k_3)\\right] + {\\rm 2\\ perm.}
-
-    .. math::
-       \\frac{\\partial B_{\\rm 3h}}{\\partial \\delta_L} = \\left(\\frac{73}{21} - \\frac{1}{3}
-       \\frac{d\\ln B_{\\rm tree}}{d\\ln k}\\right) B_{\\rm tree}\\,I^{1}_{1} I^{2}_{1} I^{3}_{1}
-       + B_{\\rm tree} \\left[I^{1}_{2} I^{2}_{1} I^{3}_{1} + {\\rm 2\\ perm.}\\right]
-
-    where :math:`d\\ln B_{\\rm tree}/d\\ln k` is for a change of the size of the triangle at fixed shape. The number of
-    halos and their bias change with :math:`\\delta_L`, the large-scale structure grows faster in overdense regions
-    (:math:`26/21` for the power spectrum and :math:`52/21` for the bispectrum), is relative to a different mean density
-    (:math:`1`), and scales are dilated (derivatives). As in pyccl, the profiles of the halos do not change. The terms with
-    :math:`I_2` (second-order bias) are not included by default. If a profile describes number counts (its
-    ``is_number_counts`` is ``True``), its overdensity is relative to the mean in the survey, and
-    :math:`-b_i B` is added for each of these legs, where :math:`b_i` is its large-scale bias. This is not done if galaxies are
-    described by a matter profile and a tracer that contains their bias, see :func:`angular_bispectrum_cov_SSC`.
-
-    This response was compared to simulations of the matter field at :math:`z < 0.2` and :math:`\\ell \\geq 67`. For a wide shell, it
-    is 1-14% too low without the second-order bias, and 5-16% too high with it. For a thinner shell, it is between 1% too low
-    and 16% too high without it, and 19-36% too high with it.
-
-    Parameters
-    ----------
-    cosmo : :class:`~pyccl.cosmology.Cosmology`
-        a Cosmology object.
-    hmc : :class:`~pyccl.halos.halo_model.HMCalculator`
-        a halo model calculator.
-    k1, k2, k3 : float or array_like
-        sides of the triangle in comoving :math:`{\\rm Mpc}^{-1}`, one entry per triangle.
-    a : float or array_like
-        scale factor(s).
-    prof, prof2, prof3 : :class:`~pyccl.halos.profiles.profile_base.HaloProfile`
-        profiles of the three legs. ``prof2`` and ``prof3`` default to ``prof``. See
-        :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization.
-    p_of_k_a : str or :class:`~pyccl.pk2d.Pk2D`
-        power spectrum used in the 2-halo and 3-halo terms. Default is ``'linear'``.
-    halo_bias_2 : callable or None
-        second-order halo bias :math:`b_2(M)`, with signature ``(cosmo, M, a)``, e.g.
-        :class:`~BaryonForge.utils.halomodel.HaloBias2Lazeyras16`. If ``None`` (default), the terms with :math:`I_2` are
-        not included.
-
-    Returns
-    -------
-    dB : float or ndarray
-        the response, with shape ``(N_a, N_triangles)``. Scalar inputs squeeze the corresponding dimension.
-    """
-
-    K     = _check_triangles(k1, k2, k3)
-    a_use = np.atleast_1d(a).astype(float)
-    profs = [prof, prof if prof2 is None else prof2, prof if prof3 is None else prof3]
-    hmc._check_mass_def(*profs)
-    pk2d  = cosmo.parse_pk(p_of_k_a)
-
-    out   = _in_batches(lambda K : _bispectrum_response(cosmo, hmc, K, a_use, profs, pk2d, halo_bias_2), hmc, K)
-    return _squeeze_output(out, a, k1, k2, k3)
-
-
 def _bispectrum_response(cosmo, hmc, K, a_use, profs, pk2d, halo_bias_2):
     #The calculation of halomod_bispectrum_response, for a batch of triangles
     k_unique, inv = np.unique(np.concatenate([*K, _K_ANCHORS]), return_inverse = True)
@@ -1305,100 +1405,3 @@ def _bispectrum_response(cosmo, hmc, K, a_use, profs, pk2d, halo_bias_2):
         out[ia] = dB
 
     return out
-
-
-def angular_bispectrum_cov_SSC(cosmo, tracers, l1, l2, l3, db_of_k_a, *,
-                               tracers_b = None, l1_b = None, l2_b = None, l3_b = None, db_of_k_a_b = None,
-                               sigma2_B = None, fsky = 1.0, chi_min = None, chi_max = None, n_chi = 64):
-
-    """Super-sample covariance of reduced angular bispectra, from density modes larger than the survey, in the Limber
-    approximation. This follows :func:`pyccl.covariances.angular_cl_cov_SSC`,
-
-    .. math::
-       {\\rm Cov}_{\\rm SSC} = \\int \\frac{d\\chi}{\\chi^8}\\,\\sigma^2_B(\\chi)
-       \\left[ W_1 W_2 W_3\\,\\frac{\\partial B}{\\partial \\delta_L} \\right]_t
-       \\left[ W'_1 W'_2 W'_3\\,\\frac{\\partial B'}{\\partial \\delta_L} \\right]_{t'},
-
-    for the triangles of multipoles :math:`t` and :math:`t'`, where :math:`W_i` are the kernels of the tracers (see
-    :func:`angular_bispectrum`). It should be summed to the other parts of the covariance, :func:`angular_bispectrum_cov_G` and
-    :func:`angular_bispectrum_cov_NG`.
-
-    The overdensity of galaxies is measured relative to their mean in the survey, which reduces their response by
-    :math:`b_g B` for each galaxy leg. :func:`halomod_bispectrum_response` only includes this if the profile describes
-    number counts. If the galaxies are instead given by a matter profile and a number counts tracer with a bias
-    :math:`b_g(a)`, subtract it in ``db_of_k_a``. For example, for a bispectrum with two galaxy legs, it should return
-    ``halomod_bispectrum_response(...) - 2 * b_g(a) * halomod_bispectrum(...)``. Otherwise, the covariance is
-    overestimated by a factor of 2 or (much) more.
-
-    Simulations with a periodic box do not have modes larger than the box, so this part of the covariance has only been
-    tested against simulations through the response to the (small) density fluctuations of a shell.
-
-    Parameters
-    ----------
-    cosmo : :class:`~pyccl.cosmology.Cosmology`
-        a Cosmology object.
-    tracers : :class:`~pyccl.tracers.Tracer` or list
-        the tracers of the three legs of the first bispectrum, or a single one for all legs.
-    l1, l2, l3 : int or array_like
-        the multipoles of the triangles of the first bispectrum, with one entry per triangle. They must be integers that
-        close a triangle and have an even sum, since the full-sky bispectrum vanishes otherwise.
-    db_of_k_a : callable
-        the response of the 3D bispectrum to a long-wavelength density mode, with signature ``db_of_k_a(k1, k2, k3, a)``
-        as for ``b_of_k_a`` in :func:`angular_bispectrum`, e.g.
-        ``lambda k1, k2, k3, a : halomod_bispectrum_response(cosmo, hmc, k1, k2, k3, a, prof)``.
-    tracers_b, l1_b, l2_b, l3_b, db_of_k_a_b : object or None
-        the tracers, multipoles and response of the second bispectrum. Default to those of the first.
-    sigma2_B : tuple of arrays or None
-        ``(a, sigma2_B(a))``, the variance of the projected density in the footprint as a function of the scale factor (in
-        increasing order), e.g. from :func:`pyccl.covariances.sigma2_B_from_mask`. If ``None``, a circular footprint with a sky
-        fraction ``fsky`` is assumed (:func:`pyccl.covariances.sigma2_B_disc`). It varies quickly near :math:`a = 1`, so for
-        low-redshift tracers such as tSZ use a fine grid (e.g. ``a_arr = np.linspace(0.15, 1, 300)``) and not the default
-        ``a_arr`` of pyccl, for which the errors exceed 20% at :math:`\\ell < 50`.
-    fsky : float
-        sky fraction. Only used if ``sigma2_B`` is ``None``. Default is 1.
-    chi_min, chi_max : float or None
-        integration range of the Limber integral in comoving Mpc, see :func:`angular_bispectrum`.
-    n_chi : int
-        number of samples across the kernel of each contribution to the tracers, see :func:`angular_bispectrum`.
-        Default is 64.
-
-    Returns
-    -------
-    cov : ndarray
-        the covariance of the reduced bispectra, with shape ``(N_triangles, N_triangles_b)``.
-    """
-
-    LA, LB      = _covariance_multipoles(l1, l2, l3, l1_b, l2_b, l3_b)
-    tracers     = _per_leg(tracers, 'tracers')
-    same        = (tracers_b is None) and (db_of_k_a_b is None) and np.array_equal(LA, LB)
-    tracers_b   = tracers if tracers_b is None else _per_leg(tracers_b, 'tracers_b')
-    db_of_k_a_b = db_of_k_a if db_of_k_a_b is None else db_of_k_a_b
-
-    if (LA.size == 0) or (LB.size == 0): return np.zeros([LA.shape[0], LB.shape[0]])
-    lmin, lmax = min(LA.min(), LB.min()), max(LA.max(), LB.max())
-    chi, wchi  = _limber_grid(cosmo, [(tracers + tracers_b, 8)], lmin, lmax, chi_min, chi_max, n_chi)
-    a    = ccl.scale_factor_of_chi(cosmo, chi)
-
-    if sigma2_B is None:
-        s2B = ccl.sigma2_B_disc(cosmo, a_arr = a[::-1], fsky = fsky)[::-1]
-    else:
-        a_B, s2B = [np.asarray(x, dtype = float) for x in sigma2_B]
-        if (a_B.ndim != 1) or (a_B.shape != s2B.shape) or np.any(np.diff(a_B) <= 0) or np.any(s2B <= 0):
-            raise ValueError("sigma2_B must be a tuple of two 1D arrays (a, sigma2_B(a)), with increasing a and positive "
-                             "sigma2_B.")
-        if (a.min() < a_B[0] * (1 - 1e-6)) or (a.max() > a_B[-1] * (1 + 1e-6)):
-            raise ValueError(f"sigma2_B must cover the range of the Limber integral, a = {a.min():.4f} - {a.max():.4f}.")
-        s2B = np.exp(CubicSpline(a_B, np.log(s2B))(a))
-
-    def response(tracers, L, db):
-        #The product of the kernels and the response of the bispectrum, with shape (N_chi, N_triangles)
-        out = np.zeros([chi.size, L.shape[0]])
-        for j in range(chi.size):
-            W = [_limber_weight(t, l, chi[j], a[j]) for t, l in zip(tracers, L.T)]
-            with _explain_ccl_error(a[j]):
-                out[j] = W[0] * W[1] * W[2] * np.reshape(db(*[(l + 0.5) / chi[j] for l in L.T], a[j]), L.shape[0])
-        return out
-
-    RA = response(tracers, LA, db_of_k_a)
-    RB = RA if same else response(tracers_b, LB, db_of_k_a_b)
-    return (RA.T * (wchi * s2B / chi**8)) @ RB
