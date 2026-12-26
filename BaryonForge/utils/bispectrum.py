@@ -343,9 +343,10 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1, l2, l3, *,
         :func:`~BaryonForge.utils.halomodel.halomod_bispectrum` for their normalization. They must be
         in the units expected by the tracers. For :class:`~pyccl.tracers.tSZTracer`, this is the physical electron pressure in
         :math:`{\\rm eV\\,cm^{-3}}`, but the pressure profiles of BaryonForge are comoving and in erg. Convert the electron
-        pressure with ``bfg.Profiles.misc.ComovingToPhysical(6.242e11 * prof, factor = -6)``: this multiplies the Fourier
-        profile by :math:`a^{-3}`, while a factor of -3 leaves it unchanged. The products of profiles in a halo use the mean
-        profiles, so this is not adequate for discrete tracers such as HOD galaxies.
+        pressure with ``bfg.Profiles.misc.ComovingToPhysical(6.242e11 * prof, factor = -6)``. Here, -3 converts the pressure to
+        physical units, with a Fourier transform over physical volume, and another -3 converts this to the comoving volume
+        used by the halo model. The products of profiles in a halo use the mean profiles, so this is not adequate for
+        discrete tracers such as HOD galaxies.
     cls : array_like
         the total angular power spectra (including noise) with shape ``(3, 3, ell_max + 1)``, where
         ``cls[i, j]`` is the spectrum between leg ``i`` of the first bispectrum and leg ``j`` of the second, as in
