@@ -298,7 +298,9 @@ def angular_bispectrum_cov_NG(cosmo, hmc, tracers, profs, cls, l1, l2, l3, *,
 
       where :math:`y, z` are the other two legs of the triangle, and :math:`I_1` are the bias-weighted mass integrals of
       :func:`~BaryonForge.utils.halomodel.halomod_bispectrum`. This has the 1-halo term, and those where halos of the same
-      triangle are correlated with the one that the two triangles share. It is positive semi-definite by construction,
+      triangle are correlated with the one that the two triangles share. This form is a modification of the standard halo
+      model expansion, made to match simulations (see below) while keeping the computing time reasonable: the 3-halo terms
+      are approximated by the square, instead of being computed individually. It is positive semi-definite by construction,
       which is not the case for a sum of the individual terms. The 2-halo terms where both halos have legs from the two
       triangles are added to it. For a leg :math:`x` of :math:`t` and :math:`x'` of :math:`t'`, with :math:`y, z` and
       :math:`y', z'` the other legs, these are
