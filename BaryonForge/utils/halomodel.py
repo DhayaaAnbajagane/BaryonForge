@@ -8,6 +8,7 @@ from pyccl import unlock_instance
 __all__ = ['FlexibleHMCalculator', 'HaloBias2Lazeyras16', 'bispectrum_tree', 'halomod_bispectrum',
            'bispectrum_bihalofit']
 
+
 class FlexibleHMCalculator(HMCalculator):
 
     """A modified version of CCL's ``HMCalculator`` that implements a set of methods for
@@ -117,93 +118,6 @@ class HaloBias2Lazeyras16(object):
     def __call__(self, cosmo, M, a):
         b1 = self.halo_bias(cosmo, M, a)
         return 0.412 - 2.143*b1 + 0.929*b1**2 + 0.008*b1**3
-
-
-#Wavenumbers [1/Mpc] always included when evaluating Fourier profiles. CCL's FFTLog builds its grid from the range of
-#requested wavenumbers, and is inaccurate if this range is narrow.
-_K_ANCHORS = np.array([1e-4, 1e2])
-
-#Approximate number of (wavenumber, mass) and (triangle, mass) elements per array
-_LOW_MEM_SIZE = 4_000_000
-
-
-def _in_batches(f, hmc, K):
-    #f(K), with shape (N_a, N_triangles), in batches of triangles so that the Fourier profiles are not evaluated for too many
-    #wavenumbers at once. There is a single batch if there are few different wavenumbers, whatever the number of triangles.
-    n = max(1, _LOW_MEM_SIZE // hmc._mass.size)
-    if np.unique(K).size <= n: return f(K)
-    n = max(1, n // 3) #Each triangle has up to three new wavenumbers
-    #Every batch also has two triangles with the smallest and largest wavenumbers, so that all of them use the same grid in
-    #CCL's FFTLog, and the result does not depend on the size of the batches
-    ends = [np.min(K), np.max(K)]
-    return np.concatenate([f([np.r_[k[i:i + n], ends] for k in K])[:, :-2] for i in range(0, K[0].size, n)], axis = 1)
-
-
-def _integrate_legs(integrate, u, inv):
-    #The mass integral of the product of the profiles of one or several legs, for every triangle. Here u has the profile of
-    #each leg, with shape (N_k, N_M), and inv has the indices of the triangles in N_k.
-    if len(u) == 1: return integrate(u[0])[inv[0]]
-    n   = max(1, _LOW_MEM_SIZE // u[0].shape[1])
-    out = []
-    for i in range(0, max(inv[0].size, 1), n):
-        p = u[0][inv[0][i:i + n]]
-        for x, j in zip(u[1:], inv[1:]): p *= x[j[i:i + n]]
-        out.append(integrate(p))
-    return np.concatenate(out)
-
-
-def _check_triangles(k1, k2, k3):
-    #Broadcast the three sides to 1D arrays and verify they close into a triangle.
-    #Folded/collinear triangles (k3 = k1 + k2) are allowed.
-    k1, k2, k3 = np.broadcast_arrays(*[np.atleast_1d(k).astype(float) for k in (k1, k2, k3)])
-    if (k1.ndim > 1):
-        raise ValueError("k1, k2, k3 must be scalars or 1D arrays.")
-    if np.any(k1 <= 0) or np.any(k2 <= 0) or np.any(k3 <= 0):
-        raise ValueError("All wavenumbers must be positive.")
-    ksum = k1 + k2 + k3
-    kmax = np.maximum(np.maximum(k1, k2), k3)
-    if np.any(2*kmax > ksum * (1 + 1e-10)):
-        raise ValueError("(k1, k2, k3) do not form a closed triangle for some configurations.")
-    return k1, k2, k3
-
-
-def _squeeze_output(out, a, k1, k2, k3):
-    #Mimic the pyccl convention: squeeze the scale factor and/or k axis for scalar inputs.
-    if np.ndim(a) == 0:
-        out = np.squeeze(out, axis = 0)
-    if (np.ndim(k1) == 0) and (np.ndim(k2) == 0) and (np.ndim(k3) == 0):
-        out = np.squeeze(out, axis = -1)
-    return out
-
-
-def _F2(k1, k2, k3):
-    #Tree-level SPT kernel F2(q1, q2) written in terms of the triangle sides, with |q1 + q2| = k3.
-    mu = np.clip(0.5 * (k3**2 - k1**2 - k2**2) / (k1 * k2), -1, 1)
-    return 5/7 + 0.5 * mu * (k1/k2 + k2/k1) + 2/7 * mu**2
-
-
-def _Btree(k1, k2, k3, P1, P2, P3):
-    return 2 * (_F2(k1, k2, k3) * P1 * P2 + _F2(k2, k3, k1) * P2 * P3 + _F2(k3, k1, k2) * P3 * P1)
-
-
-def _fourier_profiles(cosmo, hmc, profs, k, a):
-    #Normalized Fourier profiles on a sorted array of unique wavenumbers, with shape (N_k, N_M) for each profile.
-    #Identical profile objects are only evaluated once. The array should include _K_ANCHORS.
-    out = {}
-    for p in profs:
-        if id(p) not in out:
-            norm = p.get_normalization(cosmo, a, hmc = hmc)
-            out[id(p)] = np.reshape(p.fourier(cosmo, k, hmc._mass, a) / norm, (hmc._mass.size, k.size)).T
-    return [out[id(p)] for p in profs]
-
-
-def _integrator_b2(cosmo, hmc, halo_bias_2, a):
-    #The mass integral with weight n(M) b_2(M), for arrays whose last axis is the mass. The counterterm makes
-    #int dM n b2 M_tot = 0, using the same low-mass lumping as the mf0/mbf0 terms of the calculator.
-    b2    = halo_bias_2(cosmo, hmc._mass, a)
-    mtot  = getattr(hmc, '_mtot', hmc._mass)
-    mb2f0 = -hmc._integrator(hmc._mf * b2 * mtot, hmc._lmass) / mtot[0]
-    return lambda f : hmc._integrator(hmc._mf * b2 * f, hmc._lmass) + mb2f0 * f[..., 0]
 
 
 def bispectrum_tree(cosmo, k1, k2, k3, a, p_of_k_a = 'linear', extrap_pk = False):
@@ -445,33 +359,6 @@ def halomod_bispectrum(cosmo, hmc, k1, k2, k3, a, prof, *, prof2 = None, prof3 =
     return _squeeze_output(out, a, k1, k2, k3)
 
 
-def _bihalofit_ingredients(cosmo, a):
-    #Nonlinear scale, effective index, sigma8(z) and Omega_m(z) entering BiHalofit.
-    #Everything here is in h-units, as in the reference implementation.
-    h   = cosmo['h']
-    kh  = np.geomspace(1e-5, 1e4, 8000)                         #[h/Mpc]
-    pkh = ccl.linear_matter_power(cosmo, kh * h, a) * h**3      #[(Mpc/h)^3]
-    lnk = np.log(kh)
-
-    def sigma(R, j):
-        x = kh * R
-        if j == 1: W = np.exp(-0.5 * x**2)       #gaussian
-        if j == 2: W = x * np.exp(-0.5 * x**2)   #1st derivative of gaussian
-        return np.sqrt(simpson(kh**3 * pkh * W**2, x = lnk) / (2 * np.pi**2))
-
-    #r_sigma = 1/k_sigma, defined by sigma_gauss(r_sigma) = 1 (Eq. B1 of Takahashi+2020)
-    r_sigma = np.exp(brentq(lambda lnR : np.log(sigma(np.exp(lnR), 1)), np.log(1e-4), np.log(1e3), xtol = 1e-10))
-    n_eff   = -3 + 2 * sigma(r_sigma, 2)**2
-    sig8z   = ccl.sigmaR(cosmo, 8 / h, a)
-
-    om  = cosmo['Omega_m']
-    w   = cosmo['w0']
-    omz = om / (om + (1 - om) * a**(-3 * w))
-
-    return dict(h = h, r_sigma = r_sigma, n_eff = n_eff, logsigma8z = np.log10(sig8z), omz = omz,
-                kh = kh, pkh = pkh)
-
-
 def bispectrum_bihalofit(cosmo, k1, k2, k3, a):
 
     """Nonlinear matter bispectrum (without baryons) from the BiHalofit fitting
@@ -554,3 +441,119 @@ def bispectrum_bihalofit(cosmo, k1, k2, k3, a):
         out[ia] = (BS1h + BS3h) / h**6                  #(Mpc/h)^6 -> Mpc^6
 
     return _squeeze_output(out, a, k1, k2, k3)
+
+
+#Internal settings and helper functions of the routines above
+
+#Wavenumbers [1/Mpc] always included when evaluating Fourier profiles. CCL's FFTLog builds its grid from the range of
+#requested wavenumbers, and is inaccurate if this range is narrow.
+_K_ANCHORS = np.array([1e-4, 1e2])
+
+#Approximate number of (wavenumber, mass) and (triangle, mass) elements per array
+_LOW_MEM_SIZE = 4_000_000
+
+
+def _in_batches(f, hmc, K):
+    #f(K), with shape (N_a, N_triangles), in batches of triangles so that the Fourier profiles are not evaluated for too many
+    #wavenumbers at once. There is a single batch if there are few different wavenumbers, whatever the number of triangles.
+    n = max(1, _LOW_MEM_SIZE // hmc._mass.size)
+    if np.unique(K).size <= n: return f(K)
+    n = max(1, n // 3) #Each triangle has up to three new wavenumbers
+    #Every batch also has two triangles with the smallest and largest wavenumbers, so that all of them use the same grid in
+    #CCL's FFTLog, and the result does not depend on the size of the batches
+    ends = [np.min(K), np.max(K)]
+    return np.concatenate([f([np.r_[k[i:i + n], ends] for k in K])[:, :-2] for i in range(0, K[0].size, n)], axis = 1)
+
+
+def _integrate_legs(integrate, u, inv):
+    #The mass integral of the product of the profiles of one or several legs, for every triangle. Here u has the profile of
+    #each leg, with shape (N_k, N_M), and inv has the indices of the triangles in N_k.
+    if len(u) == 1: return integrate(u[0])[inv[0]]
+    n   = max(1, _LOW_MEM_SIZE // u[0].shape[1])
+    out = []
+    for i in range(0, max(inv[0].size, 1), n):
+        p = u[0][inv[0][i:i + n]]
+        for x, j in zip(u[1:], inv[1:]): p *= x[j[i:i + n]]
+        out.append(integrate(p))
+    return np.concatenate(out)
+
+
+def _check_triangles(k1, k2, k3):
+    #Broadcast the three sides to 1D arrays and verify they close into a triangle.
+    #Folded/collinear triangles (k3 = k1 + k2) are allowed.
+    k1, k2, k3 = np.broadcast_arrays(*[np.atleast_1d(k).astype(float) for k in (k1, k2, k3)])
+    if (k1.ndim > 1):
+        raise ValueError("k1, k2, k3 must be scalars or 1D arrays.")
+    if np.any(k1 <= 0) or np.any(k2 <= 0) or np.any(k3 <= 0):
+        raise ValueError("All wavenumbers must be positive.")
+    ksum = k1 + k2 + k3
+    kmax = np.maximum(np.maximum(k1, k2), k3)
+    if np.any(2*kmax > ksum * (1 + 1e-10)):
+        raise ValueError("(k1, k2, k3) do not form a closed triangle for some configurations.")
+    return k1, k2, k3
+
+
+def _squeeze_output(out, a, k1, k2, k3):
+    #Mimic the pyccl convention: squeeze the scale factor and/or k axis for scalar inputs.
+    if np.ndim(a) == 0:
+        out = np.squeeze(out, axis = 0)
+    if (np.ndim(k1) == 0) and (np.ndim(k2) == 0) and (np.ndim(k3) == 0):
+        out = np.squeeze(out, axis = -1)
+    return out
+
+
+def _F2(k1, k2, k3):
+    #Tree-level SPT kernel F2(q1, q2) written in terms of the triangle sides, with |q1 + q2| = k3.
+    mu = np.clip(0.5 * (k3**2 - k1**2 - k2**2) / (k1 * k2), -1, 1)
+    return 5/7 + 0.5 * mu * (k1/k2 + k2/k1) + 2/7 * mu**2
+
+
+def _Btree(k1, k2, k3, P1, P2, P3):
+    return 2 * (_F2(k1, k2, k3) * P1 * P2 + _F2(k2, k3, k1) * P2 * P3 + _F2(k3, k1, k2) * P3 * P1)
+
+
+def _fourier_profiles(cosmo, hmc, profs, k, a):
+    #Normalized Fourier profiles on a sorted array of unique wavenumbers, with shape (N_k, N_M) for each profile.
+    #Identical profile objects are only evaluated once. The array should include _K_ANCHORS.
+    out = {}
+    for p in profs:
+        if id(p) not in out:
+            norm = p.get_normalization(cosmo, a, hmc = hmc)
+            out[id(p)] = np.reshape(p.fourier(cosmo, k, hmc._mass, a) / norm, (hmc._mass.size, k.size)).T
+    return [out[id(p)] for p in profs]
+
+
+def _integrator_b2(cosmo, hmc, halo_bias_2, a):
+    #The mass integral with weight n(M) b_2(M), for arrays whose last axis is the mass. The counterterm makes
+    #int dM n b2 M_tot = 0, using the same low-mass lumping as the mf0/mbf0 terms of the calculator.
+    b2    = halo_bias_2(cosmo, hmc._mass, a)
+    mtot  = getattr(hmc, '_mtot', hmc._mass)
+    mb2f0 = -hmc._integrator(hmc._mf * b2 * mtot, hmc._lmass) / mtot[0]
+    return lambda f : hmc._integrator(hmc._mf * b2 * f, hmc._lmass) + mb2f0 * f[..., 0]
+
+
+def _bihalofit_ingredients(cosmo, a):
+    #Nonlinear scale, effective index, sigma8(z) and Omega_m(z) entering BiHalofit.
+    #Everything here is in h-units, as in the reference implementation.
+    h   = cosmo['h']
+    kh  = np.geomspace(1e-5, 1e4, 8000)                         #[h/Mpc]
+    pkh = ccl.linear_matter_power(cosmo, kh * h, a) * h**3      #[(Mpc/h)^3]
+    lnk = np.log(kh)
+
+    def sigma(R, j):
+        x = kh * R
+        if j == 1: W = np.exp(-0.5 * x**2)       #gaussian
+        if j == 2: W = x * np.exp(-0.5 * x**2)   #1st derivative of gaussian
+        return np.sqrt(simpson(kh**3 * pkh * W**2, x = lnk) / (2 * np.pi**2))
+
+    #r_sigma = 1/k_sigma, defined by sigma_gauss(r_sigma) = 1 (Eq. B1 of Takahashi+2020)
+    r_sigma = np.exp(brentq(lambda lnR : np.log(sigma(np.exp(lnR), 1)), np.log(1e-4), np.log(1e3), xtol = 1e-10))
+    n_eff   = -3 + 2 * sigma(r_sigma, 2)**2
+    sig8z   = ccl.sigmaR(cosmo, 8 / h, a)
+
+    om  = cosmo['Omega_m']
+    w   = cosmo['w0']
+    omz = om / (om + (1 - om) * a**(-3 * w))
+
+    return dict(h = h, r_sigma = r_sigma, n_eff = n_eff, logsigma8z = np.log10(sig8z), omz = omz,
+                kh = kh, pkh = pkh)
