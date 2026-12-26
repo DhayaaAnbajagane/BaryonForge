@@ -1288,7 +1288,8 @@ def _ring_small(nside, ring):
 
 #=======================================================================================================================
 #Elementary functions inlined in the correction's kernels (Cephes' approximations, within ~1 ulp of libm's): their calls are a
-#large part of the per-pair cost. Not used where results must equal healpy's (pixel centres, query_disc, whole pixels)
+#large part of the per-pair cost. Not used for the pixel centres (which equal healpy's to round-off, ~1e-16; the runners do not
+#need more than that), nor for query_disc and the whole pixels (whose pixel indices must be healpy's)
 #=======================================================================================================================
 
 

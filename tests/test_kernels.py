@@ -56,12 +56,12 @@ def _pixels(nside, rng):
 
 @pytest.mark.parametrize("nside", [1, 2, 8, 64, 1024])
 def test_pixel_geometry_matches_healpy(nside):
-    """Pixel centres and neighbours of the numba HEALPix ports equal healpy's (RING), including the polar caps, and corners agree
-    to 1e-15 (inline sin and cos)."""
+    """Neighbours of the numba HEALPix ports equal healpy's (RING), including the polar caps, and pixel centres and corners agree
+    to 1e-15 (round-off, which depends on the compiler and on the sin and cos)."""
 
     pix = _pixels(nside, np.random.default_rng(1))
 
-    assert np.array_equal(_pix2vec_many(nside, pix), np.stack(hp.pix2vec(nside, pix), axis = 1))
+    assert np.allclose(_pix2vec_many(nside, pix), np.stack(hp.pix2vec(nside, pix), axis = 1), rtol = 0, atol = 1e-15)
     assert np.array_equal(_neighbours_many(nside, pix), hp.get_all_neighbours(nside, pix))
     assert np.allclose(_corners_many(nside, pix), np.asarray(hp.boundaries(nside, pix, step = 1)).reshape(-1, 3, 4), rtol = 0, atol = 1e-15)
 

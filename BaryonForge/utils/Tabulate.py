@@ -657,6 +657,10 @@ def _set_parameter_recursive(obj, key, value, seen):
         elif isinstance(getattr(obj, k), (ccl.halos.profiles.HaloProfile,)):
             _set_parameter_recursive(getattr(obj, k), key, value, seen)
 
+    #A CachedProfile's cache is keyed by the call arguments, so it must be cleared once the
+    #profile it wraps is modified (CachedProfile is defined in Cache.py, which imports this module).
+    if callable(getattr(type(obj), 'clear_cache', None)): obj.clear_cache()
+
 
 def _record_parameters(obj, keys):
     """
@@ -666,7 +670,8 @@ def _record_parameters(obj, keys):
     Returns
     -------
     records : list of (object, str, any)
-        The (sub-)profile, the attribute name, and its current value.
+        The (sub-)profile, the attribute name, and its current value. Profiles with a cache (`CachedProfile`)
+        also have an entry with None as the name, since their cache must be cleared once the values are restored.
     """
 
     records = []
@@ -686,11 +691,17 @@ def _record_parameter_recursive(obj, key, records, seen):
         elif isinstance(getattr(obj, k), (ccl.halos.profiles.HaloProfile,)):
             _record_parameter_recursive(getattr(obj, k), key, records, seen)
 
+    if callable(getattr(type(obj), 'clear_cache', None)): records.append((obj, None, None))
+
 
 def _restore_parameters(records):
     """Restores the attribute values saved by `_record_parameters`."""
 
-    for obj, key, value in records: setattr(obj, key, value)
+    for obj, key, value in records:
+        if key is not None: setattr(obj, key, value)
+
+    for obj, key, value in records:
+        if key is None: obj.clear_cache()
 
 
 _NOT_FOUND = object()

@@ -8,9 +8,13 @@ needed; no full tabulated profile is generated here.
 Test index:
     test_pressure_temperature_and_dmb_construct: checks pressure/temperature wiring.
     test_temperature_rejects_pressure_keyword: checks Temperature and ThermalSZ only take ``thermalpressure``.
+    test_schneider25_pressure_of_rare_halos: checks the total pressure does not jump for high-mass, high-redshift halos.
 """
 
+import numpy as np
+import pyccl as ccl
 import pytest
+from scipy.integrate import trapezoid
 
 import BaryonForge as bfg
 
@@ -21,7 +25,7 @@ from BaryonForge.Profiles import Schneider19 as S19
 from BaryonForge.Profiles import Schneider25 as S25
 from BaryonForge.Profiles import Thermodynamic as thermo
 
-from defaults import bpar_A20, bpar_HyDif, bpar_S19, bpar_S25
+from defaults import bpar_A20, bpar_HyDif, bpar_S19, bpar_S25, ccl_dict
 
 
 FAST_SETTINGS = {
@@ -159,3 +163,15 @@ def test_temperature_rejects_pressure_keyword():
     assert thermo.ThermalSZ(thermalpressure=pressure).Pressure is pressure
     with pytest.raises(TypeError, match="thermalpressure"):
         thermo.ThermalSZ(pressure=pressure)
+
+
+def test_schneider25_pressure_of_rare_halos():
+    # The truncation radius shrinks with peak height. Without a sensible minimum the pressure
+    # of these halos is about 500 times larger than the self-similar M^(5/3) scaling.
+    pressure, _, _ = _schneider25()
+    cosmo = ccl.Cosmology(**ccl_dict)
+    r = np.geomspace(1e-3, 20, 300)
+    M = np.array([1e14, 1e15, 5e15])
+    P = pressure.real(cosmo, r, M, 1 / 3)
+    Y = trapezoid(4 * np.pi * r**3 * P, np.log(r), axis=-1) / M ** (5 / 3)
+    assert np.all((Y / Y[0] > 0.5) & (Y / Y[0] < 3))

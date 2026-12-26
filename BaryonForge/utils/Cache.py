@@ -131,6 +131,10 @@ class _CachedFunction:
         self.cache.set(copy.deepcopy(value), key)
         return value
 
+    def cache_clear(self):
+        """Remove all cached entries."""
+        self.cache.clear()
+
 
 class SimpleArrayCache:
     """
@@ -266,6 +270,10 @@ class SimpleArrayCache:
             pass #Evicted by another thread in the meantime
         return True, value
 
+    def clear(self):
+        """Remove all cached entries."""
+        self._store.clear()
+
     def set(self, value, *args):
         k = self._key(*args)
         self._store[k] = value
@@ -275,6 +283,12 @@ class SimpleArrayCache:
                 self._store.popitem(last=False)
         except KeyError:
             pass #Another thread evicted/emptied entries in the meantime
+
+
+    def __getstate__(self):
+        #Copies (pickle, deepcopy) start empty. The keys hold the inputs, e.g. a cosmology, which cannot always be pickled,
+        #and identify them by their id, which is different in the copy.
+        return {**self.__dict__, '_store' : OrderedDict()}
 
 
     def __call__(self, func):
@@ -289,10 +303,28 @@ class CachedProfile(BaseBFGProfiles):
     useful for halo model P(k) calculations, where the same masses, redshifts, wavenumbers/radii
     are evaluated many times. See also `TabulatedProfile` if you want to only store a sparser grid.
 
+    Methods that are not cached are forwarded to the input profile, including ``get_normalization``
+    and ``is_number_counts`` (so, e.g., CCL matter profiles keep their normalization by the mean matter
+    density). ``get_normalization`` can also be cached by adding it to ``methods``.
+
+    The cache is keyed by the arguments of each call, not by the parameters of the profile. It is cleared
+    when the profile is changed through this object, i.e. with ``update_parameters`` (CCL profiles),
+    ``set_parameter`` (BaryonForge profiles) or ``update_precision_fftlog``. If the input profile is modified
+    directly, call ``clear_cache`` afterwards. Setting an attribute on this object does not modify the input
+    profile, and ``model_params`` / ``hyper_params`` describe this wrapper rather than the input profile, so
+    use the input profile (or ``set_parameter``) for those.
+
+    Arithmetic with this object (e.g. ``2 * profile``) returns a BaryonForge profile that does not have the
+    normalization of the input profile.
+
     Parameters
     ----------
     Profile : object
         A profile that we want to cache. Can either be a vanilla CCL profile or a BaryonForge Profile.
+    maxsize : int
+        maximum number of cached evaluations per method. Default is 64.
+    methods : list of str
+        the methods to cache. Default is ``['real', 'projected', 'fourier']``.
 
     """
 
@@ -309,7 +341,9 @@ class CachedProfile(BaseBFGProfiles):
 
         #Profile methods that are not cached are forwarded to the input profile directly.
         #Otherwise, they would be computed by this wrapper with its own (default) settings.
-        for m in ['real', 'projected', 'fourier']:
+        #This includes get_normalization, which this class otherwise inherits from the CCL
+        #base class (returning 1), since __getattr__ only applies to missing attributes.
+        for m in ['real', 'projected', 'fourier', 'get_normalization']:
             if m not in self.methods: setattr(self, m, getattr(self.Profile, m))
 
         #We just set this to the same as the inputted profile.
@@ -318,6 +352,39 @@ class CachedProfile(BaseBFGProfiles):
         super().__init__(mass_def = self.Profile.mass_def, **cutoffs)
 
         ccl.halos.profiles.HaloProfile.update_precision_fftlog(self, **self.Profile.precision_fftlog.to_dict())
+
+
+    @property
+    def is_number_counts(self):
+        #Defined on the CCL base class, so it must be forwarded explicitly
+        return self.Profile.is_number_counts
+
+
+    def __eq__(self, other):
+        #CCL compares profiles in its halo model functions. Its own comparison would use the attributes of one input
+        #profile for the other, which may not have them.
+        return (self is other) or ((type(self) is type(other)) and (self.Profile == other.Profile))
+
+    __hash__ = BaseBFGProfiles.__hash__
+
+
+    def clear_cache(self):
+        """Remove all cached evaluations, e.g. after the input profile was modified directly."""
+        for m in self.methods:
+            f = object.__getattribute__(self, m)
+            if isinstance(f, _CachedFunction): f.cache_clear()
+
+
+    def update_parameters(self, **kwargs):
+        """Update the parameters of the input profile (for CCL profiles) and clear the cache."""
+        self.Profile.update_parameters(**kwargs)
+        self.clear_cache()
+
+
+    def update_precision_fftlog(self, _seen = None, **pars):
+        """Update the FFTLog precision of this object and the input profile, and clear the cache."""
+        BaseBFGProfiles.update_precision_fftlog(self, _seen = _seen, **pars)
+        self.clear_cache()
 
 
     def __getattr__(self, key):
@@ -340,9 +407,13 @@ class CachedProfile(BaseBFGProfiles):
 
     def __str_prf__(self):
 
-        return f"Cached[{self.Profile.__str_prf__()}]"
+        #CCL profiles do not have these methods, only a name
+        name = self.Profile.__str_prf__() if isinstance(self.Profile, BaseBFGProfiles) else type(self.Profile).__name__
+        return f"Cached[{name}]"
     
-    def __str_par__(self): return self.Profile.__str_par__()
+    def __str_par__(self):
+
+        return self.Profile.__str_par__() if isinstance(self.Profile, BaseBFGProfiles) else ""
 
 
 class CachedHODProfile(CachedProfile, ccl.halos.profiles.hod.HaloProfileHOD):
