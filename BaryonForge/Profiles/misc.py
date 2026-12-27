@@ -472,8 +472,9 @@ class ComovingToPhysical(BaseBFGProfiles):
     ccl.halo.HaloProfile object
         A halo profile class with `real`, `projected`, and `fourier` routines that have been
         rescaled by scale factor `a` to the appropriate power. The Fourier profile is rescaled
-        by ``a^(factor + 3)``, since it is an integral over (comoving) volume, and is evaluated
-        at comoving wavenumbers.
+        by ``a^(factor + 3)``, since it is converted to an integral over physical volume, and is
+        evaluated at comoving wavenumbers. With ``factor = -3`` it is therefore unchanged (eg. the
+        total mass or energy of the halo as k -> 0).
     """
 
     hyper_param_names = hyper_params + ['profile', 'factor']
