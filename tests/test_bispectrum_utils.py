@@ -483,14 +483,13 @@ def test_covariance_with_baryonforge_profiles(cosmo, monkeypatch):
     DMO  = bfg.Profiles.Schneider19.DarkMatter(**par)
     DMB  = bfg.Profiles.Schneider19.DarkMatterBaryon(twohalo = bfg.Profiles.misc.Zeros(), **par)
     PRS  = bfg.Profiles.ElectronPressure(gas = bfg.Profiles.Schneider19.Gas(**par), darkmatterbaryon = DMB, **par)
-    PRS  = PRS * 6.24e11    #Comoving pressure in eV/cm^3
     for q in (DMO, PRS): q.update_precision_fftlog(padding_lo_fftlog = 1e-8, padding_hi_fftlog = 1e8, n_per_decade = 200)
     Mtot = bfg.Profiles.misc.Mdelta_to_Mtot(DMO, r_min = 1e-6, r_max = 1e2, N_int = 200)
     hmc  = bfg.utils.FlexibleHMCalculator(mass_function = 'Tinker08', halo_bias = 'Tinker10', halo_m_to_mtot = Mtot,
                                           mass_def = ccl.halos.massdef.MassDef200c, log10M_min = 11, log10M_max = 16, nM = 24)
     m, y = bfg.utils.CachedProfile(DMO / ccl.rho_x(cosmo, 1.0, 'matter', is_comoving = True)), bfg.utils.CachedProfile(PRS)
     WL   = _wl_nc_tsz(cosmo)[0]
-    tSZ  = ccl.Tracer.from_z_power(cosmo, A = 4.01710079e-06, alpha = -2, z_max = 3)    #tSZ tracer that takes in the comoving pressure
+    tSZ  = ccl.Tracer.from_z_power(cosmo, A = 4.01710079e-06 * 6.2415e11, alpha = -2, z_max = 3)    #Takes in the comoving pressure in erg/cm^3
     trs, profs = [WL, WL, tSZ], [m, m, y]
 
     #Spectra of the order of the halo model ones, for a positive-definite Gaussian covariance
